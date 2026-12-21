@@ -38,15 +38,6 @@ func LocalProviderSources(report *ValidationReport) map[string]string {
 	for _, connector := range report.Connectors {
 		register(connector.ProviderAddress, "connector:"+connector.Key)
 	}
-	for _, module := range report.Modules {
-		for _, provider := range module.Manifest.Provides.Providers {
-			address, err := moduleProviderAddress(module, provider.ProviderKey)
-			if err != nil {
-				continue
-			}
-			register(address, "module:"+module.Key)
-		}
-	}
 	return sources
 }
 
@@ -76,19 +67,6 @@ func LocalCapabilitySources(report *ValidationReport) map[string]LocalCapability
 		register(workflow.CapabilityAddress, LocalCapabilitySource{Facet: "workflows", Key: workflow.Key})
 		register(workflow.ScriptCapabilityAddress, LocalCapabilitySource{Facet: "workflows", Key: workflow.Key})
 	}
-	for _, module := range report.Modules {
-		for _, capability := range module.Manifest.Provides.Capabilities {
-			providerAddress, err := moduleProviderAddress(module, capability.ProviderKey)
-			if err != nil {
-				continue
-			}
-			address, err := capabilities.NormalizeAddress(providerAddress + "." + capability.EndpointName)
-			if err != nil {
-				continue
-			}
-			register(address, LocalCapabilitySource{Facet: "modules", Key: module.Key, ProviderAddress: providerAddress})
-		}
-	}
 	return sources
 }
 
@@ -97,25 +75,21 @@ func validateCrossFacetDependencies(report *ValidationReport, add func(Diagnosti
 		return
 	}
 	localProviders := map[string]bool{}
-	providerSources := map[string]string{}
-	registerProvider := func(address, source string) {
+	registerProvider := func(address string) {
 		address = strings.TrimSpace(address)
 		if address == "" {
 			return
 		}
 		localProviders[address] = true
-		if providerSources[address] == "" {
-			providerSources[address] = source
-		}
 	}
 	for _, provider := range report.DerivedProviders {
-		registerProvider(provider.CompactAddress, provider.Kind)
+		registerProvider(provider.CompactAddress)
 	}
 	for _, connector := range report.Connectors {
 		if connector.ProviderAddress != "" {
 			if localProviders[connector.ProviderAddress] {
 				add(Diagnostic{
-					Severity:   SeverityError,
+					Severity:   SeverityWarning,
 					Code:       "connector.provider_collides_with_project_provider",
 					Message:    "connector provider address collides with a project-derived provider: " + connector.ProviderAddress,
 					File:       connector.ManifestPath,
@@ -123,7 +97,7 @@ func validateCrossFacetDependencies(report *ValidationReport, add func(Diagnosti
 					Suggestion: "use a connector provider key that is distinct from the project scripts/workflows provider.",
 				})
 			}
-			registerProvider(connector.ProviderAddress, "connector:"+connector.Key)
+			registerProvider(connector.ProviderAddress)
 		}
 	}
 
@@ -159,46 +133,6 @@ func validateCrossFacetDependencies(report *ValidationReport, add func(Diagnosti
 		}
 		if workflow.ScriptCapabilityAddress != "" {
 			registerCapability(workflow.ScriptCapabilityAddress, "workflows")
-		}
-	}
-	for _, module := range report.Modules {
-		for _, provider := range module.Manifest.Provides.Providers {
-			address, err := moduleProviderAddress(module, provider.ProviderKey)
-			if err != nil {
-				continue
-			}
-			if previous := providerSources[address]; previous != "" {
-				add(Diagnostic{
-					Severity:   SeverityError,
-					Code:       "module.provider_collides_with_local_provider",
-					Message:    "module provider address collides with another project provider: " + address,
-					File:       module.ManifestPath,
-					Field:      "provides.providers.provider_key",
-					Suggestion: "use a module provider key that is distinct from project scripts, workflows, connectors, and other module providers; previous source was " + previous + ".",
-				})
-			}
-			registerProvider(address, "module:"+module.Key)
-		}
-		for _, capability := range module.Manifest.Provides.Capabilities {
-			providerAddress, err := moduleProviderAddress(module, capability.ProviderKey)
-			if err != nil {
-				continue
-			}
-			address, err := capabilities.NormalizeAddress(providerAddress + "." + capability.EndpointName)
-			if err != nil {
-				continue
-			}
-			if previous := localCapabilities[address]; previous != "" {
-				add(Diagnostic{
-					Severity:   SeverityError,
-					Code:       "module.capability_collides_with_local_capability",
-					Message:    "module capability address collides with another project capability: " + address,
-					File:       module.ManifestPath,
-					Field:      "provides.capabilities.endpoint_name",
-					Suggestion: "use a distinct module provider key or endpoint name; previous source was " + previous + ".",
-				})
-			}
-			registerCapability(address, "modules")
 		}
 	}
 
@@ -248,14 +182,6 @@ func validateCrossFacetDependencies(report *ValidationReport, add func(Diagnosti
 	}
 }
 
-func moduleProviderAddress(module ModuleFacetItem, providerKey string) (string, error) {
-	targetNode := strings.TrimSpace(module.InstallPlan.TargetNode)
-	if targetNode == "" {
-		targetNode = "main"
-	}
-	return capabilities.NormalizeProviderAddress(targetNode + "@" + strings.TrimSpace(providerKey))
-}
-
 type targetCheckInput struct {
 	Target            string
 	File              string
@@ -280,7 +206,7 @@ func validateTargetCapability(add func(Diagnostic), input targetCheckInput) {
 			Message:    input.Facet + " target capability is not a valid capability URL: " + err.Error(),
 			File:       input.File,
 			Field:      input.Field,
-			Suggestion: "use the node@provider.capability format, for example main@project-name.run.",
+			Suggestion: "Historical addresses use node@provider.capability. Configure new triggers in the owning program or service.",
 		})
 		return
 	}
@@ -292,7 +218,7 @@ func validateTargetCapability(add func(Diagnostic), input targetCheckInput) {
 			Message:    input.Facet + " target points to a first-class workflow placeholder: " + normalized,
 			File:       input.File,
 			Field:      input.Field,
-			Suggestion: "target a script-backed workflow shim or script/connector capability until the workflow runtime exists; workflow declared in " + file,
+			Suggestion: "Run the workflow through its own program or service. Historical workflow declaration: " + file,
 		})
 		return
 	}
@@ -307,7 +233,7 @@ func validateTargetCapability(add func(Diagnostic), input targetCheckInput) {
 			Message:    input.Facet + " target capability uses a project-local provider but was not declared in the local contract: " + normalized,
 			File:       input.File,
 			Field:      input.Field,
-			Suggestion: "expose the target under scripts/ or connectors/ if it is project-owned; otherwise doctor will verify it against backend state.",
+			Suggestion: "Check the historical declaration if you need to trace the old target. Configure new triggers in the owning program or service.",
 		})
 	}
 }

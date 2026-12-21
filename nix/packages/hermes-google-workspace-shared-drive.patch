@@ -1,0 +1,125 @@
+--- a/skills/productivity/google-workspace/scripts/google_api.py
++++ b/skills/productivity/google-workspace/scripts/google_api.py
+@@ -634,36 +634,49 @@
+ def drive_search(args):
+-    query = args.query if args.raw_query else f"fullText contains '{args.query}'"
+-    if _gws_binary():
+-        results = _run_gws(
+-            ["drive", "files", "list"],
+-            params={
+-                "q": query,
+-                "pageSize": args.max,
+-                "fields": "files(id, name, mimeType, modifiedTime, webViewLink)",
+-            },
+-        )
+-        print(json.dumps(results.get("files", []), indent=2, ensure_ascii=False))
+-        return
+-
+-    service = build_service("drive", "v3")
+-    results = service.files().list(
+-        q=query, pageSize=args.max, fields="files(id, name, mimeType, modifiedTime, webViewLink)",
+-    ).execute()
+-    files = results.get("files", [])
+-    print(json.dumps(files, indent=2, ensure_ascii=False))
+-
+-
+-def drive_get(args):
+-    """Get metadata for a single Drive file by ID."""
+-    fields = "id, name, mimeType, modifiedTime, size, webViewLink, parents, owners(emailAddress)"
+-    if _gws_binary():
+-        result = _run_gws(
+-            ["drive", "files", "get"],
+-            params={"fileId": args.file_id, "fields": fields},
+-        )
+-        print(json.dumps(result, indent=2, ensure_ascii=False))
+-        return
+-
+-    service = build_service("drive", "v3")
+-    result = service.files().get(fileId=args.file_id, fields=fields).execute()
++    if args.max < 1:
++        raise ValueError("--max must be positive")
++    escaped = args.query.replace("\\", "\\\\").replace("'", "\\'")
++    query = args.query if args.raw_query else f"fullText contains '{escaped}'"
++    params = {
++        "q": query,
++        "fields": "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,webViewLink,driveId)",
++        "supportsAllDrives": True,
++        "includeItemsFromAllDrives": True,
++    }
++    if getattr(args, "drive_id", ""):
++        params.update(corpora="drive", driveId=args.drive_id)
++    use_gws = bool(_gws_binary())
++    service = None if use_gws else build_service("drive", "v3")
++    files, seen_tokens = [], set()
++    for _ in range(10):
++        params["pageSize"] = min(args.max - len(files), 1000)
++        results = (_run_gws(["drive", "files", "list"], params=params) if use_gws
++                   else service.files().list(**params).execute())
++        files.extend(results.get("files", [])[:args.max - len(files)])
++        if results.get("incompleteSearch"):
++            print("WARNING: Drive search is incomplete; select --drive-id to narrow it.", file=sys.stderr)
++        token = results.get("nextPageToken")
++        if not token or len(files) >= args.max:
++            break
++        if token in seen_tokens:
++            raise RuntimeError("Drive repeated a pagination token; search stopped")
++        seen_tokens.add(token)
++        params["pageToken"] = token
++    else:
++        print("WARNING: Drive search stopped at its ten-page bound; narrow the query.", file=sys.stderr)
++    print(json.dumps(files, indent=2, ensure_ascii=False))
++
++
++def drive_get(args):
++    """Get metadata for a single Drive file by ID."""
++    fields = "id,name,mimeType,modifiedTime,size,webViewLink,parents,owners(emailAddress),driveId,capabilities(canEdit,canDownload,canListChildren)"
++    if _gws_binary():
++        result = _run_gws(
++            ["drive", "files", "get"],
++            params={"fileId": args.file_id, "fields": fields, "supportsAllDrives": True},
++        )
++        print(json.dumps(result, indent=2, ensure_ascii=False))
++        return
++
++    service = build_service("drive", "v3")
++    result = service.files().get(fileId=args.file_id, fields=fields, supportsAllDrives=True).execute()
+     print(json.dumps(result, indent=2, ensure_ascii=False))
+@@ -712,6 +725,8 @@
+     # Look up the file to decide download vs export.
+-    meta = service.files().get(fileId=args.file_id, fields="id, name, mimeType").execute()
+-    mime = meta.get("mimeType", "")
+-    name = meta.get("name", args.file_id)
+-
++    meta = service.files().get(fileId=args.file_id, fields="id, name, mimeType", supportsAllDrives=True).execute()
++    mime = meta.get("mimeType", "")
++    name = meta.get("name", args.file_id)
++    if not args.output and (not isinstance(name, str) or not name or name in (".", "..") or Path(name).name != name or "\\" in name):
++        raise ValueError("Unsafe Drive filename; specify --output explicitly")
++
+     # Map Google-native MIME types to a sensible export default.
+@@ -733,12 +748,11 @@
+     else:
+-        request = service.files().get_media(fileId=args.file_id)
+-
+-    out_path.parent.mkdir(parents=True, exist_ok=True)
+-    fh = io.FileIO(str(out_path), "wb")
+-    downloader = MediaIoBaseDownload(fh, request)
+-    done = False
+-    while not done:
+-        _, done = downloader.next_chunk()
+-    fh.close()
+-
++        request = service.files().get_media(fileId=args.file_id, supportsAllDrives=True)
++
++    out_path.parent.mkdir(parents=True, exist_ok=True)
++    with io.FileIO(str(out_path), "wb" if args.output else "xb") as fh:
++        downloader = MediaIoBaseDownload(fh, request)
++        done = False
++        while not done:
++            _, done = downloader.next_chunk()
++
+     print(json.dumps({
+@@ -1223,2 +1237,3 @@
+     p.add_argument("--raw-query", action="store_true", help="Use query as raw Drive API query")
++    p.add_argument("--drive-id", default="", help="Search only this Shared drive (not an ordinary folder ID)")
+     p.set_defaults(func=drive_search)

@@ -88,7 +88,7 @@ func TestWorkerRepairStaleCommand(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "worker", "repair-stale", "--yes")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newWorkerCommand), "--socket", socketPath, "worker", "repair-stale", "--yes")
 	if err != nil {
 		t.Fatalf("worker repair-stale returned error: %v stderr=%s", err, stderr)
 	}
@@ -164,7 +164,7 @@ func TestWorkerPolicyInspectAndDryRunCommands(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "worker", "policy", "inspect", "main.main_backup")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newWorkerCommand), "--socket", socketPath, "worker", "policy", "inspect", "main.main_backup")
 	if err != nil {
 		t.Fatalf("inspect returned error: %v stderr=%s", err, stderr)
 	}
@@ -173,7 +173,7 @@ func TestWorkerPolicyInspectAndDryRunCommands(t *testing.T) {
 			t.Fatalf("inspect output missing %q:\n%s", want, stdout)
 		}
 	}
-	stdout, stderr, err = executeRootCommand("--socket", socketPath, "worker", "policy", "set", "main.main_backup", "--dry-run", "--mode", "interval", "--every", "30s", "--expected-policy-fingerprint", manualFingerprint)
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newWorkerCommand), "--socket", socketPath, "worker", "policy", "set", "main.main_backup", "--dry-run", "--mode", "interval", "--every", "30s", "--expected-policy-fingerprint", manualFingerprint)
 	if err != nil {
 		t.Fatalf("dry-run returned error: %v stderr=%s", err, stderr)
 	}
@@ -182,7 +182,7 @@ func TestWorkerPolicyInspectAndDryRunCommands(t *testing.T) {
 			t.Fatalf("dry-run output missing %q:\n%s", want, stdout)
 		}
 	}
-	stdout, stderr, err = executeRootCommand("--socket", socketPath, "worker", "policy", "set", "main.main_backup", "--dry-run", "--mode", "daily_local", "--local-time", "03:15", "--timezone", "Europe/Amsterdam", "--expected-policy-fingerprint", manualFingerprint)
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newWorkerCommand), "--socket", socketPath, "worker", "policy", "set", "main.main_backup", "--dry-run", "--mode", "daily_local", "--local-time", "03:15", "--timezone", "Europe/Amsterdam", "--expected-policy-fingerprint", manualFingerprint)
 	if err != nil {
 		t.Fatalf("daily dry-run returned error: %v stderr=%s", err, stderr)
 	}
@@ -213,7 +213,7 @@ func TestWorkerPolicyApplyRequiresAndSendsSafetyEvidence(t *testing.T) {
 		"malformed fingerprint":  {"worker", "policy", "set", "main.main_backup", "--dry-run", "--mode", "manual", "--expected-policy-fingerprint", "sha256:not-a-digest"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := executeRootCommand(args...)
+			_, _, err := executeOwnerCommand(ownerTestRoot(newWorkerCommand), args...)
 			if err == nil {
 				t.Fatal("unsafe apply unexpectedly succeeded")
 			}
@@ -238,7 +238,7 @@ func TestWorkerPolicyApplyRequiresAndSendsSafetyEvidence(t *testing.T) {
 		}))
 	})
 	defer shutdown()
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "worker", "policy", "set", "main.main_backup", "--yes", "--mode", "manual", "--expected-policy-fingerprint", oldFingerprint, "--reason", "restore captured policy", "--idempotency-key", "idem-restore")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newWorkerCommand), "--socket", socketPath, "worker", "policy", "set", "main.main_backup", "--yes", "--mode", "manual", "--expected-policy-fingerprint", oldFingerprint, "--reason", "restore captured policy", "--idempotency-key", "idem-restore")
 	if err != nil {
 		t.Fatalf("apply returned error: %v stderr=%s", err, stderr)
 	}
@@ -265,7 +265,7 @@ func TestWorkerPolicyRejectsManualIntervalFlagsBeforeTransport(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			args := []string{"--socket", socketPath, "worker", "policy", "set", "main.main_backup", "--dry-run", "--mode", "manual", "--expected-policy-fingerprint", fingerprint}
 			args = append(args, extra...)
-			_, stderr, err := executeRootCommand(args...)
+			_, stderr, err := executeOwnerCommand(ownerTestRoot(newWorkerCommand), args...)
 			if err == nil || !strings.Contains(stderr, "Manual mode cannot be combined") {
 				t.Fatalf("error=%v stderr=%q", err, stderr)
 			}

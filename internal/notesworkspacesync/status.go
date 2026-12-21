@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -338,7 +339,7 @@ func inventoryPublication(progress InventoryProgress) InventoryPublication {
 
 // ReadWorkspaceProgress performs only SELECTs. WithInventory is intentionally
 // not used: that producer API creates missing rows and takes a writer lock.
-func ReadWorkspaceProgress(ctx context.Context, db *sql.DB, now time.Time) (WorkspaceProgress, error) {
+func ReadWorkspaceProgress(ctx context.Context, db *sql.DB, replica string, now time.Time) (WorkspaceProgress, error) {
 	out := WorkspaceProgress{SchemaVersion: "notes_workspace.publication_progress.v1", ObservedAt: now,
 		SelectionScope: "last_committed_worker_checkpoint", WorkerKey: "main.notes_workspace_sync", Inventory: []InventoryPublication{},
 		Unknown: map[string]string{
@@ -355,12 +356,25 @@ func ReadWorkspaceProgress(ctx context.Context, db *sql.DB, now time.Time) (Work
 	var finished, next, checkpointAt sql.NullTime
 	var summary, cursorRaw, selectionSummary []byte
 	var schema string
-	err := db.QueryRowContext(ctx, `SELECT COALESCE(i.current_run_id,''),COALESCE(r.worker_run_id,''),COALESCE(r.run_status,''),r.finished_at,i.next_run_after,
+	err := sql.ErrNoRows
+	if replica != "" {
+		err = db.QueryRowContext(ctx, `SELECT cursor, last_result, observed_at FROM notes_workspace.runtime_progress
+			WHERE replica_id = $1`, replica).Scan(&cursorRaw, &summary, &finished)
+		if err == nil {
+			out.SelectionScope = "last_committed_owner_cursor"
+			out.Unknown["selection_current"] = "last committed owner selection; current enrollment may have changed"
+			out.RunStatus = "succeeded"
+			checkpointAt, schema, selectionSummary = finished, "notes_workspace.cursor.v1", summary
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		err = db.QueryRowContext(ctx, `SELECT COALESCE(i.current_run_id,''),COALESCE(r.worker_run_id,''),COALESCE(r.run_status,''),r.finished_at,i.next_run_after,
 	 COALESCE(c.worker_checkpoint_id,''),COALESCE(c.updated_by_run_id,''),c.updated_at,COALESCE(c.schema_version,''),r.result_summary_json,c.checkpoint_json,cr.result_summary_json
 	 FROM workers.worker_instances i LEFT JOIN workers.worker_runs r ON r.worker_run_id=i.last_run_id
 	 LEFT JOIN workers.worker_checkpoints c ON c.worker_instance_id=i.worker_instance_id AND c.checkpoint_key='sources'
 	 LEFT JOIN workers.worker_runs cr ON cr.worker_run_id=c.updated_by_run_id
 	 WHERE i.worker_key='main.notes_workspace_sync'`).Scan(&out.CurrentRunID, &out.RunID, &out.RunStatus, &finished, &next, &out.CheckpointID, &out.CheckpointRunID, &checkpointAt, &schema, &summary, &cursorRaw, &selectionSummary)
+	}
 	if err != nil {
 		return out, err
 	}
@@ -442,7 +456,7 @@ func ReadInventoryProgress(ctx context.Context, db *sql.DB, collection, generati
 	var scanCount int
 	var textAge, assetAge, textRetry, assetRetry sql.NullTime
 	var textReason, assetReason sql.NullString
-	err := db.QueryRowContext(ctx, `SELECT g.record-'scans',g.record->'scans'->0,COALESCE(jsonb_array_length(g.record->'scans'),0),t.waiting_since,t.reason,a.waiting_since,a.reason,tr.retry_at,ar.retry_at
+	err := db.QueryRowContext(ctx, `SELECT g.record-'scans'-'verified_changes',g.record->'scans'->0,COALESCE(jsonb_array_length(g.record->'scans'),0),t.waiting_since,t.reason,a.waiting_since,a.reason,tr.retry_at,ar.retry_at
 	 FROM notes_workspace.source_inventory_generations g
 	 LEFT JOIN LATERAL (`+inventoryProgressLaneSQL("text", "waiting_since,reason", "waiting_since,relative_path")+`) t ON true
 	 LEFT JOIN LATERAL (`+inventoryProgressLaneSQL("asset", "waiting_since,reason", "waiting_since,relative_path")+`) a ON true

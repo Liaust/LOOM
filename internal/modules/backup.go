@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/requestctx"
 )
@@ -48,6 +47,26 @@ func (s Service) ExportModuleBackup(ctx context.Context, req requestctx.Context,
 	if err != nil {
 		return ModuleBackupExportDetail{}, err
 	}
+	namespaces, err := listNamespaces(ctx, s.DB, installationID, true)
+	if err != nil {
+		return ModuleBackupExportDetail{}, err
+	}
+	providers, err := listInstalledProviders(ctx, s.DB, installationID)
+	if err != nil {
+		return ModuleBackupExportDetail{}, err
+	}
+	capabilities, err := listInstalledCapabilities(ctx, s.DB, installationID)
+	if err != nil {
+		return ModuleBackupExportDetail{}, err
+	}
+	health, found, err := getLatestHealth(ctx, s.DB, installationID)
+	if err != nil {
+		return ModuleBackupExportDetail{}, err
+	}
+	var backupHealth any = detail.Health
+	if found {
+		backupHealth = health
+	}
 	versionDetail, err := s.InspectModuleVersion(ctx, detail.Version.ModuleVersionID)
 	if err != nil {
 		return ModuleBackupExportDetail{}, err
@@ -71,10 +90,10 @@ func (s Service) ExportModuleBackup(ctx context.Context, req requestctx.Context,
 		},
 		"installation": detail.Installation,
 		"runtime": map[string]any{
-			"namespaces":    detail.Namespaces,
-			"providers":     detail.Providers,
-			"capabilities":  detail.Capabilities,
-			"health":        detail.Health,
+			"namespaces":    namespaces,
+			"providers":     providers,
+			"capabilities":  capabilities,
+			"health":        backupHealth,
 			"compatibility": detail.Compatibility,
 		},
 		"declarations": map[string]any{
@@ -127,27 +146,6 @@ func (s Service) ExportModuleBackup(ctx context.Context, req requestctx.Context,
 	)
 	export, err := scanModuleBackupExport(row)
 	if err != nil {
-		return ModuleBackupExportDetail{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeModuleBackupExported,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         detail.Installation.InstallScopeID,
-		TargetKind:      "module_installation",
-		TargetID:        detail.Installation.ModuleInstallationID,
-		Status:          BackupExportStatusCompleted,
-		Result:          "exported",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"module_backup_export_id": export.ModuleBackupExportID,
-			"module_installation_id":  detail.Installation.ModuleInstallationID,
-			"module_version_id":       detail.Version.ModuleVersionID,
-			"export_kind":             export.ExportKind,
-			"payload_hash":            export.PayloadHash,
-			"storage_uri":             export.StorageURI,
-		},
-	}); err != nil {
 		return ModuleBackupExportDetail{}, err
 	}
 	if err := tx.Commit(); err != nil {

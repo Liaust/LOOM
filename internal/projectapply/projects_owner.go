@@ -183,10 +183,7 @@ func (o ProjectsOwner) Apply(ctx context.Context, call ActionCall) (Observation,
 	if err != nil {
 		return Observation{}, err
 	}
-	current, err := o.Resolver.currentPrerequisitesFor(ctx, call.Principal, x, call.Expected)
-	if err != nil {
-		return Observation{}, err
-	}
+	current := currentPrerequisitesFor(call.Principal, x, call.Expected)
 	if !same(current, call.Expected) {
 		return Observation{}, fail(pc.DeclarationPlanStale, "registration_prerequisite_changed")
 	}
@@ -242,10 +239,7 @@ func (f declarationSourceFence) Check(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	current, err := f.Resolver.currentPrerequisitesFor(ctx, f.Call.Principal, x, f.Call.Expected)
-	if err != nil {
-		return err
-	}
+	current := currentPrerequisitesFor(f.Call.Principal, x, f.Call.Expected)
 	if !same(current.Sources, f.Call.Expected.Sources) || current.Target != f.Call.Target {
 		return fail(pc.DeclarationPlanStale, "source_changed_before_registration_commit")
 	}

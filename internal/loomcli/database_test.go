@@ -44,7 +44,7 @@ func TestDatabaseCompactDryRunWritesPlanFile(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "database", "compact", "--dry-run", "--out", planPath)
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newDatabaseCommand), "--socket", socketPath, "database", "compact", "--dry-run", "--out", planPath)
 	if err != nil {
 		t.Fatalf("database compact dry-run returned error: %v stderr=%s", err, stderr)
 	}
@@ -66,7 +66,7 @@ func TestDatabaseCompactDryRunWritesPlanFile(t *testing.T) {
 
 func TestDatabaseCompactPlanConfirmSendsReviewedPlan(t *testing.T) {
 	planPath := filepath.Join(t.TempDir(), "compact-plan.json")
-	planJSON := `{"status":"planned","plan_hash":"sha256:test","cutoff_at":"2026-07-01T12:00:00Z","recent_success_days":14}`
+	planJSON := `{"status":"dry_run","plan_version":"database_compact.noop.v1","dry_run":true,"plan_hash":"sha256:test","cutoff_at":"2026-07-01T12:00:00Z","recent_success_days":14}`
 	if err := os.WriteFile(planPath, []byte(planJSON+"\n"), 0o600); err != nil {
 		t.Fatalf("write plan fixture: %v", err)
 	}
@@ -78,31 +78,30 @@ func TestDatabaseCompactPlanConfirmSendsReviewedPlan(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			t.Fatalf("decode compact apply request: %v", err)
 		}
-		if input.DryRun || !input.Confirm || len(input.Plan) == 0 {
-			t.Fatalf("apply request missing confirm/reviewed plan: %#v", input)
+		if !input.DryRun || input.Confirm || !input.VerifyOnly || len(input.Plan) == 0 {
+			t.Fatalf("expected read-only plan verification: %#v", input)
 		}
 		if !strings.Contains(string(input.Plan), `"plan_hash":"sha256:test"`) {
 			t.Fatalf("reviewed plan not sent in request: %s", input.Plan)
 		}
 		response.WriteJSON(w, http.StatusOK, response.Success("corr_test", maintenance.DatabaseCompactResult{
-			Status:         "applied",
-			PlanID:         "dbcompact_test",
-			PlanHash:       "sha256:test",
-			DryRun:         false,
-			Confirmed:      true,
-			Deleted:        map[string]int64{"events.events": 3},
-			CompletedAt:    ptrTime(time.Date(2026, 7, 1, 12, 5, 0, 0, time.UTC)),
-			EvidenceStatus: "recorded",
+			Status:      "no_op",
+			PlanVersion: "database_compact.noop.v1",
+			PlanID:      "dbcompact_test",
+			PlanHash:    "sha256:test",
+			DryRun:      false,
+			Confirmed:   true,
+			CompletedAt: ptrTime(time.Date(2026, 7, 1, 12, 5, 0, 0, time.UTC)),
 		}))
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "database", "compact", "--plan", planPath, "--confirm")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newDatabaseCommand), "--socket", socketPath, "database", "compact", "--plan", planPath, "--confirm")
 	if err != nil {
 		t.Fatalf("database compact apply returned error: %v stderr=%s", err, stderr)
 	}
-	if !strings.Contains(stdout, "Database compaction: applied") || !strings.Contains(stdout, "Evidence: recorded") {
-		t.Fatalf("apply output missing status/evidence:\n%s", stdout)
+	if !strings.Contains(stdout, "Database compaction: no_op") || !strings.Contains(stdout, "Mutates database: false") {
+		t.Fatalf("plan verification output missing status:\n%s", stdout)
 	}
 }
 

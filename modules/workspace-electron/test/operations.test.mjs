@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Operations } from '../src/operations.mjs';
+import {BoxRoots} from '../src/box-roots.mjs';
 
 const time = '2026-11-01T12:00:00Z';
 const privatePayload = 'private-payload-must-not-reach-renderer';
@@ -21,7 +22,7 @@ function mockRemote(routes) {
   };
 }
 
-test('project list is compact, bounded, classified and cached for 30 seconds', async t => {
+test('project list is compact, bounded, location-oriented and cached for 30 seconds', async t => {
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
   const remote = mockRemote({ 'GET /v1/projects': [
@@ -31,8 +32,8 @@ test('project list is compact, bounded, classified and cached for 30 seconds', a
   ] });
   const operations = new Operations(remote);
   const first = await operations.overview({ section: 'projects' });
-  assert.deepEqual(first.items.map(p => p.posture), ['working', 'archived', 'unspecified']);
-  assert.equal(first.items[2].legacyActive,true);
+  assert.deepEqual(first.items.map(p => p.name), ['One', 'Two', 'Three']);
+  assert.ok(first.items.every(p => !('posture' in p) && !('status' in p) && !('legacyActive' in p)));
   assert.equal(remote.calls[0].query.limit, 50);
   assert.ok(!JSON.stringify(first).includes(privatePayload));
   first.items[0].name = 'renderer mutation';
@@ -59,7 +60,7 @@ test('project detail uses exact Box containment, bounded resources and no guesse
   assert.equal(result.path, 'Projects/one');
   assert.equal(result.facts.Focus, 'A focus');
   assert.equal(result.facts.Progress,'A complete paragraph.\n'.repeat(60).trim());
-  assert.equal(result.facts['Work state'], 'passive');
+  assert.equal(result.facts['Work state'], undefined);
   assert.equal(result.groups[0].items[0].path, 'Projects/one/repos/source');
   assert.equal(result.groups[0].items[1].path, undefined);
   assert.equal(result.groups[1].items[0].path, undefined);
@@ -71,20 +72,21 @@ test('project detail uses exact Box containment, bounded resources and no guesse
   assert.equal((await operations.overview({ section: 'project', ref: 'project_one' })).cached, true);
 });
 
-test('long project detail uses only captured prose with matching project and development digest',async()=>{
-  const snapshot={project_id:'project_one',context:{development:{source_digest:'old',purpose:'Detailed purpose. '.repeat(60),private:privatePayload}}};
+test('long project detail comes from the current authorized declaration',async()=>{
+  const development={posture:'ready',purpose:'Detailed purpose. '.repeat(60),private:privatePayload,truncated_fields:['purpose']};
   const remote=mockRemote({
-    'GET /v1/projects/project_one':{project:{name:'One',status:'active'}},
-    'GET /v1/projects/project_one/declaration-status':{target:{project_root:'/srv/loom/box/Projects/one'},development:{posture:'present',source_digest:'current',truncated_fields:['purpose'],purpose:'Summary...'}},
+    'GET /v1/projects/project_one':{project:{project_id:'project_one',name:'One',status:'active'}},
+    'GET /v1/projects/project_one/declaration-status':({query})=>{
+      assert.equal(query.development,'full');
+      return {target:{project_id:'project_one',project_root:'/srv/loom/box/Projects/one'},development};
+    },
     'GET /v1/projects/project_one/repos':{repositories:[]},'GET /v1/services':[],
     'GET /v1/files/roots':[{ref:'box',source_path:'/srv/loom/box'}],
-    'GET /v1/provenance/projects/project_one':()=>snapshot,
   });
   const operations=new Operations(remote),first=await operations.overview({section:'project',ref:'project_one'});
-  assert.equal(first.facts.Purpose,'Summary...');assert.match(first.facts['Context scope'],/Summary only/);
-  snapshot.context.development.source_digest='current';
-  const second=await operations.overview({section:'project',ref:'project_one',refresh:true});
-  assert.equal(second.facts.Purpose,snapshot.context.development.purpose.trim());assert.ok(!JSON.stringify(second).includes(privatePayload));
+  assert.equal(first.facts.Purpose,development.purpose.trim());assert.match(first.facts['Context scope'],/excerpts/);
+  assert.ok(!JSON.stringify(first).includes(privatePayload));
+  assert.ok(remote.calls.every(c=>!c.route.startsWith('/v1/provenance/')));
 });
 
 test('unmapped or outside-Box project roots never become reconstructed navigation paths', async () => {
@@ -96,23 +98,68 @@ test('unmapped or outside-Box project roots never become reconstructed navigatio
   });
   const result = await new Operations(remote).overview({ section: 'project', ref: 'project_one' });
   assert.equal(result.path, undefined);
-  assert.equal(result.facts.Status,'active');
+  assert.equal(result.facts.Status,undefined);
   assert.equal(result.groups[0].items[0].path, undefined);
 });
 
-test('project context reads exact captured provenance and a bounded verified Basecamp mapping',async()=>{
+test('project context reads fresh Box-scoped source and a bounded verified Basecamp mapping',async()=>{
+  const account=['9000','005'].join(''),project=['9000','0012'].join('');
+  const projectURL=`https://app.basecamp.com/${account}/buckets/${project}`;
+  let currentFocus='A focus\n\nWith current details.';
   const remote=mockRemote({
     'GET /v1/projects/project_one':{project:{project_id:'project_one',name:'One',status:'active',metadata:{v0_3_project_contract:{project_root:'/srv/loom/box/Projects/one'}}}},
-    'GET /v1/provenance/projects/project_one':{project_id:'project_one',snapshot_id:'snapshot_one',observed_at:time,context:{development:{purpose:'A purpose',current_focus:'A focus',documents:[{content:privatePayload}]}}},
-    'GET /v1/files/roots':[{ref:'box',source_path:'/srv/loom/box'}],
+    'GET /v1/projects/project_one/declaration-status':({query})=>{
+      assert.equal(query.development,'full');assert.equal(query.box_id,'company');
+      return {target:{project_id:'project_one'},observed_at:time,development:{posture:'ready',purpose:'A purpose',current_focus:currentFocus,truncated_fields:['current_focus'],documents:[{content:privatePayload}]}};
+    },
+    'GET /v1/files/roots':[{ref:'box:company',source_path:'/srv/loom/box'}],
   });
-  remote.smallText=async(root,path)=>{assert.equal(root,'box');assert.equal(path,'Projects/one/.basecamp/project-url');return 'https://app.basecamp.com/300001/buckets/48479304';};
-  const result=await new Operations(remote).inspect({kind:'project-context',ref:'project_one'});
-  assert.match(result.summary,/A purpose/);assert.match(result.summary,/not a fresh observation/);
-  assert.equal(result.basecamp,'https://app.basecamp.com/300001/buckets/48479304');
+  remote.smallText=async(root,path)=>{assert.equal(root,'box:company');assert.equal(path,'Projects/one/.basecamp/project-url');return projectURL;};
+  const operations=new Operations(remote,{boxes:new BoxRoots([{box_id:'company',box_key:'company',root_ref:'box:company'}])});
+  const input={kind:'project-context',ref:'project_one',box:'box:company'};
+  const result=await operations.inspect(input);
+  assert.match(result.summary,/Development source: ready/);
+  assert.match(result.qualification,/excerpts/);
+  assert.equal(result.sections.find(s=>s.title==='Current focus').text,currentFocus);
+  assert.equal(result.basecamp,projectURL);
   assert.ok(!JSON.stringify(result).includes(privatePayload));
-  remote.smallText=async()=> 'https://app.basecamp.com.evil.invalid/300001/buckets/48479304';
-  assert.equal((await new Operations(remote).inspect({kind:'project-context',ref:'project_one'})).basecamp,undefined);
+  currentFocus='Changed on disk.';
+  assert.equal((await operations.inspect(input)).sections.find(s=>s.title==='Current focus').text,currentFocus);
+  for(const url of [
+    'https://example.invalid/project',
+    `https://app.basecamp.com.evil.invalid/${account}/buckets/${project}`,
+    `https://app.basecamp.com/${account}/unsupported/${project}`,
+  ]){
+    remote.smallText=async()=>url;
+    assert.equal((await operations.inspect(input)).basecamp,undefined);
+  }
+  assert.ok(remote.calls.every(c=>!c.route.startsWith('/v1/provenance/')));
+});
+
+test('project overview refresh clears development text when the owner cannot read it',async()=>{
+  let development={posture:'ready',current_focus:'First line\n\nRecent file text.'};
+  let failure;
+  const remote=mockRemote({
+    'GET /v1/projects/project_one':{project:{project_id:'project_one',name:'One',status:'active'}},
+    'GET /v1/projects/project_one/declaration-status':({query})=>{
+      assert.equal(query.development,'full');
+      if(failure) throw Object.assign(Error('Development unavailable'),{status:failure});
+      return {target:{project_id:'project_one'},development};
+    },
+    'GET /v1/projects/project_one/repos':{repositories:[]},
+    'GET /v1/services':[], 'GET /v1/files/roots':[],
+  });
+  const operations=new Operations(remote),input={section:'project',ref:'project_one'};
+  assert.equal((await operations.overview(input)).facts.Focus,development.current_focus);
+  development={posture:'ready',current_focus:'Changed source.'};
+  assert.equal((await operations.overview({...input,refresh:true})).facts.Focus,development.current_focus);
+  failure=503;
+  const missing=await operations.overview({...input,refresh:true});
+  assert.equal(missing.facts.Focus,'');assert.equal(missing.facts['Development evidence'],'unavailable');
+  assert.match((await operations.inspect({kind:'project-context',ref:'project_one'})).summary,/Development source: Unavailable/);
+  failure=403;
+  await assert.rejects(operations.inspect({kind:'project-context',ref:'project_one'}),{status:403});
+  assert.ok(remote.calls.every(c=>!c.route.startsWith('/v1/provenance/')));
 });
 
 test('archived project opens its verified current payload, not the old signed path',async()=>{
@@ -123,7 +170,7 @@ test('archived project opens its verified current payload, not the old signed pa
       'GET /v1/files/roots':[{ref:'storage',source_path:'/srv/loom/storage',available:true,read_only:true}],
     });
     const result=await new Operations(remote).overview({section:'project',ref:'project_one'});
-    assert.equal(result.facts.Status,'archived');assert.equal(result.path,match?'Projects/one':undefined);
+    assert.equal(result.facts.Status,undefined);assert.equal(result.path,match?'Projects/one':undefined);
     assert.equal(result.facts.Folder,match?'/srv/loom/storage/Projects/one':'Archive location unavailable');
     assert.equal(remote.calls.length,3);assert.ok(!remote.calls.some(c=>/repos|declaration/.test(c.route)));
   }
@@ -148,7 +195,7 @@ test('completed inactive restore is shown as inactive rather than an unavailable
     'GET /v1/files/roots':[{ref:'box',source_path:'/srv/loom/box',available:true}],
   });
   const result=await new Operations(remote).overview({section:'project',ref:'project_one'});
-  assert.equal(result.path,'Projects/one');assert.equal(result.facts.Runtime,'Restored; inactive');assert.deepEqual(result.errors,[]);
+  assert.equal(result.path,'Projects/one');assert.equal(result.facts.Runtime,'Inactive');assert.deepEqual(result.errors,[]);
   assert.ok(!remote.calls.some(c=>/declaration|reactivate|repos/.test(c.route)));
 });
 
@@ -161,23 +208,23 @@ test('activity reads bounded inventories without pipeline status, logs or raw pa
   const result = await new Operations(remote).overview({ section: 'activity' });
   assert.equal(result.items.length, 3);
   assert.deepEqual(result.items.map(i => i.owner), ['jobs', 'notes', 'index']);
-  assert.equal(result.items[0].status, 'requires_manual_action');
+  assert.equal(result.items[0].status, 'running');
   assert.ok(result.limited);
   assert.deepEqual(remote.calls.map(c => c.query.limit), [30, 10, 10]);
   assert.ok(!JSON.stringify(result).includes(privatePayload));
 });
 
-test('schedule owners retain native unknowns without prompt or title reads', async () => {
+test('native inventory does not poll the retired clock or read private prompts', async () => {
   const remote = mockRemote({ 'GET /v1/schedules': [schedule], 'GET /v1/schedules/hermes': native });
   const result = await new Operations(remote).overview({ section: 'schedules' });
-  assert.equal(result.items[0].owner, 'loom');
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].owner, 'hermes');
+  assert.equal(result.items[0].name, 'mina · native_one');
+  assert.equal(result.items[0].profile, 'mina');
+  assert.equal(result.items[0].timezone, null);
   assert.equal(result.items[0].result, 'unknown');
-  assert.equal(result.items[1].name, 'mina \u00b7 native_one');
-  assert.equal(result.items[1].profile,'mina');
-  assert.equal(result.items[1].timezone, null);
-  assert.equal(result.items[1].result, 'unknown');
   assert.ok(!JSON.stringify(result).includes(privatePayload));
-  assert.deepEqual(remote.calls[1].query, {});
+  assert.deepEqual(remote.calls.map(c=>c.route), ['/v1/schedules/hermes']);
 });
 
 test('Hermes rows and inspection preserve profile/host identity when native IDs repeat',async()=>{
@@ -190,27 +237,24 @@ test('Hermes rows and inspection preserve profile/host identity when native IDs 
   await assert.rejects(operations.inspect({kind:'schedule',owner:'hermes',ref:'native_one'}),/ambiguous/);
 });
 
-test('sources fail independently, preserve qualified snapshots and never refresh stale timestamps', async () => {
-  let failHermes = false, failAll = false;
+test('Hermes outages preserve qualified snapshots without refreshing stale timestamps', async () => {
+  let offline = false;
   const remote = mockRemote({
-    'GET /v1/schedules': () => { if (failAll) throw new Error('offline'); return [{ ...schedule, display_name: failHermes ? 'Fresh LOOM' : 'Original' }]; },
-    'GET /v1/schedules/hermes': () => { if (failAll) throw new Error('offline'); if (failHermes) throw Object.assign(new Error(privatePayload), { status: 503 }); return native; },
+    'GET /v1/schedules/hermes': () => {
+      if (offline) throw Object.assign(new Error(privatePayload), {status:503});
+      return native;
+    },
   });
   const operations = new Operations(remote);
-  await operations.overview({ section: 'schedules' });
-  failHermes = true;
-  const partial = await operations.overview({ section: 'schedules', refresh: true });
-  assert.equal(partial.items[0].name, 'Fresh LOOM');
-  assert.equal(partial.items[1].id, 'native_one');
-  assert.equal(partial.cached, true);
-  assert.equal(partial.offline, false);
-  assert.match(partial.errors[0], /Hermes schedules unavailable.*503.*previous snapshot/);
-  assert.ok(!JSON.stringify(partial).includes(privatePayload));
-  failAll = true;
-  const offline = await operations.overview({ section: 'schedules', refresh: true });
-  assert.equal(offline.offline, true);
-  assert.equal(offline.cached, true);
-  assert.equal(offline.observedAt, partial.observedAt);
+  const first = await operations.overview({section:'schedules'});
+  offline = true;
+  const stale = await operations.overview({section:'schedules', refresh:true});
+  assert.equal(stale.items[0].id, 'native_one');
+  assert.equal(stale.cached, true);
+  assert.equal(stale.offline, false);
+  assert.equal(stale.observedAt, first.observedAt);
+  assert.match(stale.errors[0], /Hermes schedules unavailable.*503.*previous snapshot/);
+  assert.ok(!JSON.stringify(stale).includes(privatePayload));
 });
 
 test('unavailable Hermes inventory is not represented as an empty healthy source', async () => {
@@ -319,155 +363,22 @@ test('Hermes inspection never requests a prompt or native mutation', async () =>
   assert.equal(remote.calls.length, 1);
 });
 
-test('project creation previews before publishing and checks retained registration state', async () => {
-  const remote = mockRemote({ 'POST /v1/project-scaffolds': ({ body }) => ({ ok: true, validation: body.dry_run ? {state:'planned_only',errors:0,warnings:0} : {state:'passed',ok:true,errors:0,warnings:0}, project_root: '/srv/loom/box/Projects/example', project_id: 'project_new', ...(body.dry_run ? {} : { context_state: 'registered_refresh_pending' }) }) });
-  const result = await new Operations(remote).action({ kind: 'project-create', name: 'Example', slug: 'example' });
-  assert.equal(result.ref, 'project_new');
-  assert.deepEqual(remote.calls.map(c => c.body.dry_run), [true, false]);
-  assert.deepEqual(remote.calls[0].body, { mode: 'declaration', name: 'Example', slug: 'example', dry_run: true });
-});
-
-test('invalid project inputs and failed preview cannot publish', async () => {
-  const remote = mockRemote({ 'POST /v1/project-scaffolds': { ok: false, validation: { ok: false } } });
-  const operations = new Operations(remote);
-  for (const input of [{ name: '', slug: 'example' }, { name: 'Example', slug: '../elsewhere' }, { name: 'Example', slug: 'example', description: 'Unsupported description' }]) await assert.rejects(operations.action({ kind: 'project-create', ...input }));
-  assert.equal(remote.calls.length, 0);
-  await assert.rejects(operations.action({ kind: 'project-create', name: 'Example', slug: 'example' }), /preview did not validate/);
-  assert.equal(remote.calls.length, 1);
-});
-
-test('schedule creation is paused, previewed and stable across a lost response', async () => {
-  let loseResponse = true;
-  const remote = mockRemote({ 'POST /v1/schedules': ({ body }) => {
-    if (!body.dry_run && loseResponse) { loseResponse = false; throw new Error('connection lost'); }
-    return { schedule: { ...schedule, schedule_id: 'schedule_new', status: body.status } };
-  } });
-  const operations = new Operations(remote);
-  const input = { kind: 'schedule-create', name: 'Future example', capability: 'main.example.query', expression: '0 9 * * *', timezone: 'Europe/Amsterdam', input: '{"count":1}', project: 'project_one' };
-  await assert.rejects(operations.action(input), /connection lost/);
-  const result = await operations.action(input);
-  assert.equal(result.ref, 'schedule_new');
-  const writes = remote.calls.filter(c => !c.body.dry_run);
-  assert.equal(writes[0].headers['X-Loom-Idempotency-Key'], writes[1].headers['X-Loom-Idempotency-Key']);
-  assert.deepEqual(writes[0].body, writes[1].body);
-  assert.equal(writes[0].body.status, 'paused');
-  assert.equal(writes[0].body.schedule_kind, 'cron');
-  assert.equal(writes[0].body.project_ref, 'project_one');
-  assert.deepEqual(writes[0].body.input_json, { count: 1 });
-  assert.ok(remote.calls.every(c => !c.signal));
+test('retired project creation never calls the source owner', async () => {
+  const remote = mockRemote({});
+  await assert.rejects(new Operations(remote).action({
+    kind:'project-create',name:'Example',slug:'example',
+  }), /Unsupported operation/);
+  assert.deepEqual(remote.calls, []);
 });
 
 test('invalid schedule input and unbound Hermes actions perform no writes', async () => {
   const remote = mockRemote({});
   const operations = new Operations(remote);
-  const input = { kind: 'schedule-create', name: 'Example', capability: 'example.query', expression: '0 9 * * *', timezone: 'UTC' };
-  for (const override of [{ input: '[]' }, { input: 'bad-json' }, { timezone: 'Not/AZone' }, { expression: 'bad' }]) await assert.rejects(operations.action({ ...input, ...override }));
+  for (const kind of ['schedule-create','schedule-pause','schedule-resume','schedule-timing','schedule-edit']) {
+    await assert.rejects(operations.action({kind, owner:'loom', ref:'schedule_one'}), /Unsupported operation/);
+  }
   await assert.rejects(operations.action({ kind: 'schedule-resume', owner: 'hermes', ref: 'native_one' }), /exact registered native profile/);
   await assert.rejects(operations.action({ kind: 'arbitrary', route: '/v1/workers/repair-stale' }), /Unsupported operation/);
   await assert.rejects(operations.inspect({ kind: 'activity', ref: '../secrets' }), /Invalid resource/);
   assert.equal(remote.calls.length, 0);
-});
-
-test('timing edit requires a freshly read paused cron and preserves paused state', async () => {
-  let current = { ...schedule };
-  const remote = mockRemote({
-    'GET /v1/schedules/schedule_one': () => ({ schedule: current }),
-    'POST /v1/schedules/schedule_one/timing': ({ body }) => ({ schedule: { ...schedule, schedule_expr: body.cron, timezone: body.timezone } }),
-  });
-  const operations = new Operations(remote);
-  const input = { kind: 'schedule-timing', ref: 'schedule_one', expression: '0 10 * * *', timezone: 'Europe/Amsterdam', misfirePolicy: 'run_if_late_within', latenessWindowSeconds: 120 };
-  await operations.action(input);
-  const write = remote.calls[1];
-  assert.equal(write.body.lateness_window_seconds, 120);
-  assert.equal(write.body.misfire_policy, 'run_if_late_within');
-  assert.ok(write.headers['X-Loom-Idempotency-Key']);
-  current = { ...schedule, status: 'active' };
-  await assert.rejects(operations.action(input), /Only a paused LOOM cron/);
-  current = { ...schedule, schedule_kind: 'interval' };
-  await assert.rejects(operations.action(input), /Only a paused LOOM cron/);
-  assert.equal(remote.calls.filter(c => c.method === 'POST').length, 1);
-});
-
-test('new timing edits do not replay a prior confirmed edit to the same expression', async () => {
-  let current = { ...schedule };
-  const remote = mockRemote({
-    'GET /v1/schedules/schedule_one': () => ({ schedule: current }),
-    'POST /v1/schedules/schedule_one/timing': ({ body }) => ({ schedule: current = { ...current, schedule_expr: body.cron } }),
-  });
-  const operations = new Operations(remote);
-  for (const expression of ['0 10 * * *', '0 11 * * *', '0 10 * * *']) await operations.action({ kind: 'schedule-timing', ref: 'schedule_one', expression, timezone: 'Europe/Amsterdam' });
-  const keys = remote.calls.filter(c => c.method === 'POST').map(c => c.headers['X-Loom-Idempotency-Key']);
-  assert.equal(new Set(keys).size, 3);
-  assert.equal(current.schedule_expr, '0 10 * * *');
-});
-
-test('concurrent identical create requests share one mutation, subsequent requests get new intent', async () => {
-  const remote = mockRemote({ 'POST /v1/schedules': ({ body }) => ({ schedule: { ...schedule, schedule_id: 'schedule_new', status: body.status } }) });
-  const operations = new Operations(remote);
-  const input = { kind: 'schedule-create', name: 'Example', capability: 'example.query', expression: '0 9 * * *', timezone: 'UTC' };
-  await Promise.all([operations.action(input), operations.action(input)]);
-  assert.equal(remote.calls.length, 2);
-  const firstKey = remote.calls[1].headers['X-Loom-Idempotency-Key'];
-  await operations.action(input);
-  assert.notEqual(remote.calls[3].headers['X-Loom-Idempotency-Key'], firstKey);
-});
-
-test('schedule lifecycle checks actual state, supports pause/resume and refuses completed', async () => {
-  let current = { ...schedule };
-  const remote = mockRemote({
-    'GET /v1/schedules/schedule_one': () => ({ schedule: current }),
-    'POST /v1/schedules/schedule_one/resume': () => ({ schedule: current = { ...current, status: 'active' } }),
-    'POST /v1/schedules/schedule_one/pause': () => ({ schedule: current = { ...current, status: 'paused' } }),
-  });
-  const operations = new Operations(remote);
-  await operations.action({ kind: 'schedule-resume', ref: 'schedule_one' });
-  await operations.action({ kind: 'schedule-pause', ref: 'schedule_one' });
-  await operations.action({ kind: 'schedule-pause', ref: 'schedule_one' });
-  assert.equal(remote.calls.filter(c => c.method === 'POST').length, 2);
-  current.status = 'completed';
-  await assert.rejects(operations.action({ kind: 'schedule-resume', ref: 'schedule_one' }), /does not support/);
-});
-
-test('job retry and cancellation check fresh supported state, not cached renderer claims', async () => {
-  let status = 'running';
-  const remote = mockRemote({
-    'GET /v1/jobs/job_one': () => ({ job: { status, attempt_count: 1, max_attempts: 2 } }),
-    'POST /v1/jobs/job_one/retry': { status: 'queued' },
-    'POST /v1/jobs/job_one/cancel': { status: 'cancelled' },
-  });
-  const operations = new Operations(remote);
-  await assert.rejects(operations.action({ kind: 'job-cancel', ref: 'job_one', status: 'queued' }), /Only queued/);
-  await assert.rejects(operations.action({ kind: 'job-retry', ref: 'job_one' }), /Only failed/);
-  status = 'failed';
-  await operations.action({ kind: 'job-retry', ref: 'job_one' });
-  status = 'queued';
-  await operations.action({ kind: 'job-cancel', ref: 'job_one' });
-  assert.deepEqual(remote.calls.filter(c => c.method === 'POST').map(c => c.route), ['/v1/jobs/job_one/retry', '/v1/jobs/job_one/cancel']);
-});
-
-test('exhausted job attempts require an explicit boolean force', async () => {
-  const remote = mockRemote({
-    'GET /v1/jobs/job_one': { job: { status: 'timed_out', attempt_count: 2, max_attempts: 2 } },
-    'POST /v1/jobs/job_one/retry': { status: 'queued' },
-  });
-  const operations = new Operations(remote);
-  await assert.rejects(operations.action({ kind: 'job-retry', ref: 'job_one', force: 'true' }), /exhausted/);
-  await operations.action({ kind: 'job-retry', ref: 'job_one', force: true });
-  assert.deepEqual(remote.calls.at(-1).body, { force: true });
-});
-
-test('mutations invalidate cached overviews and hidden cancellation never cancels their writes', async () => {
-  const remote = mockRemote({
-    'GET /v1/projects': [],
-    'GET /v1/jobs/job_one': { job: { status: 'queued' } },
-    'POST /v1/jobs/job_one/cancel': { status: 'cancelled' },
-  });
-  const operations = new Operations(remote);
-  await operations.overview({ section: 'projects' });
-  const result = operations.action({ kind: 'job-cancel', ref: 'job_one' });
-  operations.cancel();
-  await result;
-  await operations.overview({ section: 'projects' });
-  assert.equal(remote.calls.filter(c => c.route === '/v1/projects').length, 2);
-  assert.equal(remote.calls.find(c => c.method === 'POST').signal, undefined);
 });

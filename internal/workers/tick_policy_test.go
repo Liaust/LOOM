@@ -22,6 +22,26 @@ func TestParseTickPolicyDefaultsToManual(t *testing.T) {
 	}
 }
 
+func TestPolicyTimezoneReusesImmutableLocationAndDoesNotCacheFailures(t *testing.T) {
+	first, err := policyLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := policyLocation("Europe/Amsterdam")
+	if err != nil || first != second {
+		t.Fatal("repeated policy validation reloaded timezone data", err)
+	}
+	if _, err = policyLocation("not/a/real/location"); err == nil {
+		t.Fatal("invalid timezone accepted")
+	}
+	policyLocations.RLock()
+	_, cached := policyLocations.values["not/a/real/location"]
+	policyLocations.RUnlock()
+	if cached {
+		t.Fatal("failed timezone lookup was cached")
+	}
+}
+
 func TestParseTickPolicyInterval(t *testing.T) {
 	now := time.Date(2026, 5, 24, 12, 0, 0, 0, time.UTC)
 	policy, err := ParseTickPolicy(json.RawMessage(`{"mode":"interval","interval_seconds":60,"run_on_startup":true}`))

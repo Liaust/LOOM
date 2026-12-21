@@ -8,18 +8,24 @@ import (
 )
 
 func unixRootPeer(connection net.Conn) bool {
-	c, ok := connection.(*net.UnixConn)
-	if !ok {
-		return false
+	uid, ok := healthPeerUID(connection)
+	return ok && uid == 0
+}
+
+func healthPeerUID(connection net.Conn) (uid uint32, ok bool) {
+	c, isUnix := connection.(*net.UnixConn)
+	if !isUnix {
+		return 0, false
 	}
 	raw, err := c.SyscallConn()
 	if err != nil {
-		return false
+		return 0, false
 	}
-	root := false
 	err = raw.Control(func(fd uintptr) {
-		credential, e := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-		root = e == nil && credential.Uid == 0
+		credential, err := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+		if err == nil {
+			uid, ok = credential.Uid, true
+		}
 	})
-	return err == nil && root
+	return uid, err == nil && ok
 }

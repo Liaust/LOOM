@@ -87,7 +87,6 @@ const (
 	ApprovalCreateAndWait       = "create_approval_and_wait"
 	ApprovalFailIfRequired      = "fail_if_approval_required"
 	defaultSchedulerActorRef    = "scheduler:loom"
-	defaultSchedulerOriginNode  = "main"
 	defaultSchedulerScope       = "system"
 	defaultScheduleListLimit    = 50
 	maxScheduleListLimit        = 200
@@ -295,14 +294,6 @@ type UpdateScheduleStatusInput struct {
 	Metadata json.RawMessage `json:"metadata,omitempty"`
 }
 
-// ScheduleTimingInput changes only the timing of an existing paused cron schedule.
-type ScheduleTimingInput struct {
-	Cron                  string `json:"cron"`
-	Timezone              string `json:"timezone"`
-	MisfirePolicy         string `json:"misfire_policy"`
-	LatenessWindowSeconds int    `json:"lateness_window_seconds,omitempty"`
-}
-
 type ScheduleStatus struct {
 	ActiveScheduleCount       int64      `json:"active_schedule_count"`
 	PausedScheduleCount       int64      `json:"paused_schedule_count"`
@@ -314,62 +305,8 @@ type ScheduleStatus struct {
 	FailedInvocationCount     int64      `json:"failed_invocation_count"`
 	NextFireAt                *time.Time `json:"next_fire_at,omitempty"`
 	OldestPendingInvocationAt *time.Time `json:"oldest_pending_invocation_at,omitempty"`
-	SchedulerWorkerKey        string     `json:"scheduler_worker_key"`
+	SchedulerWorkerKey        string     `json:"scheduler_worker_key,omitempty"`
 	DispatcherWorkerKey       string     `json:"dispatcher_worker_key"`
-}
-
-type FireScheduleInput struct {
-	Reason      string          `json:"reason,omitempty"`
-	Metadata    json.RawMessage `json:"metadata,omitempty"`
-	DispatchNow bool            `json:"dispatch_now,omitempty"`
-}
-
-type FireScheduleResult struct {
-	Schedule      Schedule             `json:"schedule"`
-	Fire          ScheduleFire         `json:"fire"`
-	Invocation    Invocation           `json:"invocation"`
-	Dispatch      *DispatcherRunResult `json:"dispatch,omitempty"`
-	DispatchError string               `json:"dispatch_error,omitempty"`
-}
-
-type SchedulerRunInput struct {
-	Now             time.Time     `json:"now,omitempty"`
-	BatchSize       int           `json:"batch_size,omitempty"`
-	LookaheadWindow time.Duration `json:"lookahead_window,omitempty"`
-	WorkerRunID     string        `json:"worker_run_id,omitempty"`
-}
-
-type SchedulerRunResult struct {
-	ScannedSchedules   int64      `json:"scanned_schedules"`
-	CreatedFires       int64      `json:"created_fires"`
-	CreatedInvocations int64      `json:"created_invocations"`
-	MissedFires        int64      `json:"missed_fires"`
-	SkippedFires       int64      `json:"skipped_fires"`
-	FailedSchedules    int64      `json:"failed_schedules"`
-	NextDueAt          *time.Time `json:"next_due_at,omitempty"`
-	ScheduleFireIDs    []string   `json:"schedule_fire_ids,omitempty"`
-	InvocationIDs      []string   `json:"invocation_ids,omitempty"`
-}
-
-type DispatcherRunInput struct {
-	Now           time.Time     `json:"now,omitempty"`
-	BatchSize     int           `json:"batch_size,omitempty"`
-	LeaseDuration time.Duration `json:"lease_duration,omitempty"`
-	WorkerRunID   string        `json:"worker_run_id,omitempty"`
-	InvocationRef string        `json:"invocation_ref,omitempty"`
-}
-
-type DispatcherRunResult struct {
-	Claimed            int64  `json:"claimed"`
-	Succeeded          int64  `json:"succeeded"`
-	Failed             int64  `json:"failed"`
-	WaitingApproval    int64  `json:"waiting_approval"`
-	Retrying           int64  `json:"retrying"`
-	ManualAction       int64  `json:"manual_action"`
-	LastInvocationID   string `json:"last_invocation_id,omitempty"`
-	LastCapabilityCall string `json:"last_capability_call,omitempty"`
-	LastRouteID        string `json:"last_route_id,omitempty"`
-	LastJobID          string `json:"last_job_id,omitempty"`
 }
 
 type TargetProfile struct {

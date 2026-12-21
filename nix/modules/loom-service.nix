@@ -14,17 +14,18 @@ let
   embeddingsCfg = cfg.embeddings;
   notesAICfg = cfg.notesAI;
   workspaceArchiveCfg = cfg.workspaceArchive;
-  applicationCfg = cfg.projectApplications or { enable = false; };
-  applicationDataBackupRoot =
-    if applicationCfg.enable && applicationCfg.provisioning.enable && applicationCfg.provisioning.cloudBackup
-    then applicationCfg.provisioning.dataRoot
-    else "";
+  applicationDataBackupRoot = serviceCfg.applicationDataBackupRoot;
+  applicationDataBackupEnabled = applicationDataBackupRoot != "";
   serviceManagerCfg = cfg.serviceManager or {
     enable = false;
     allowlistPath = "";
     package = null;
   };
   system = pkgs.stdenv.hostPlatform.system;
+  activitySiblingServices =
+    lib.optional cfg.postgres.enable "postgresql.service"
+    ++ lib.optional nodeAgentCfg.enable "loom-node-agent.service"
+    ++ lib.optional (cfg.postgres.search.enable && config.systemd.services ? loom-search-postgres) "loom-search-postgres.service";
   dbURL = "user=${cfg.postgres.user} dbname=${cfg.postgres.database} host=/run/postgresql sslmode=disable";
   systemdPath = path: ''"${path}"'';
   boxDocumentsPath = if cfg.boxPath == null then "" else "${cfg.boxPath}/Documents";
@@ -204,11 +205,21 @@ let
   '';
 in
 {
+  imports = [ ./loom-protection.nix ];
+
   options.loom.service = {
     enable = lib.mkOption {
       type = lib.types.bool;
       default = false;
       description = "Enable the real LOOM daemon systemd service.";
+    };
+
+    activityObservation = lib.mkEnableOption "Host and job observation for the local Activity reader";
+
+    applicationDataBackupRoot = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = "Existing application data directory included in cloud history. An empty value disables the root. Setting it grants loomd read access to private files via CAP_DAC_READ_SEARCH without changing their ownership or modes.";
     };
 
     package = lib.mkOption {
@@ -267,6 +278,14 @@ in
       {
         assertion = cfg.postgres.enable;
         message = "The real LOOM service requires loom.postgres.enable = true for Slice 1.";
+      }
+      {
+        assertion = !applicationDataBackupEnabled || (
+          builtins.match "/[A-Za-z0-9_/-]+" applicationDataBackupRoot != null
+          && !(lib.hasSuffix "/" applicationDataBackupRoot)
+          && !(lib.hasInfix "//" applicationDataBackupRoot)
+        );
+        message = "loom.service.applicationDataBackupRoot must be empty or an exact non-root absolute directory.";
       }
       {
         assertion = cfg.bootstrapMode != "production" || cfg.boxPath != null;
@@ -374,6 +393,8 @@ in
 
     systemd.services.loomd = {
       description = "LOOM daemon";
+      startLimitIntervalSec = 60;
+      startLimitBurst = 5;
       wantedBy = [
         "multi-user.target"
       ];
@@ -390,12 +411,10 @@ in
         "loom-box-layout-preflight.service"
       ] ++ lib.optionals (embeddingsCfg.enable && embeddingsCfg.ollama.enableService) [
         "ollama.service"
-      ];
+      ] ++ lib.optional applicationDataBackupEnabled "systemd-tmpfiles-setup.service";
       unitConfig = {
-        RequiresMountsFor = lib.optionals (cfg.boxPath != null) [
-          boxDocumentsPath
-          boxNotesPath
-        ];
+        RequiresMountsFor = lib.optional applicationDataBackupEnabled applicationDataBackupRoot
+          ++ lib.optionals (cfg.boxPath != null) [ boxDocumentsPath boxNotesPath ];
       };
       path = [
         pkgs.git
@@ -417,8 +436,13 @@ in
         RuntimeDirectory = "loom";
         RuntimeDirectoryMode = "0750";
         RuntimeDirectoryPreserve = "yes";
-        StateDirectory = "loom";
+        StateDirectory = [ "loom" ] ++ lib.optional serviceCfg.activityObservation "loom-activity";
         StateDirectoryMode = "0750";
+        Environment = lib.optionals serviceCfg.activityObservation (
+          [ "LOOM_ACTIVITY_STATE_DIRECTORY=%S/loom-activity" ]
+          ++ lib.optional (activitySiblingServices != [])
+            "LOOM_ACTIVITY_SIBLING_SERVICES=${lib.concatStringsSep "," activitySiblingServices}"
+        );
         UMask = "0027";
         NoNewPrivileges = lib.mkDefault true;
         PrivateTmp = lib.mkDefault true;
@@ -427,6 +451,9 @@ in
         RestrictSUIDSGID = lib.mkDefault true;
         LockPersonality = lib.mkDefault true;
         SystemCallArchitectures = lib.mkDefault "native";
+        AmbientCapabilities = lib.optional applicationDataBackupEnabled "CAP_DAC_READ_SEARCH";
+        # StateDirectory includes historical build workspaces owned by loom.
+        InaccessiblePaths = [ "-/var/lib/loom/application-builds" ];
         ReadWritePaths = [
           cfg.dataDir
           "/run/loom"
@@ -440,6 +467,8 @@ in
 
     systemd.services."loom-node-agent" = lib.mkIf nodeAgentCfg.enable {
       description = "LOOM node agent";
+      startLimitIntervalSec = 60;
+      startLimitBurst = 5;
       wantedBy = [
         "multi-user.target"
       ];

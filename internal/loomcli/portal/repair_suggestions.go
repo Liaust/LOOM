@@ -80,7 +80,7 @@ func repairSuggestionForAttention(item AttentionItem) repairSuggestion {
 	case FailureClassWorkerFailed:
 		return repairSuggestion{FailureClass: class, Suggestion: "open Background and inspect the worker before running it once", TargetScreen: ScreenBackground, InspectID: "background.open"}
 	case FailureClassJobFailed:
-		return repairSuggestion{FailureClass: class, Suggestion: "open Jobs, inspect logs, retry only when retryable", TargetScreen: ScreenJobs, InspectID: "jobs_search.open"}
+		return repairSuggestion{FailureClass: class, Suggestion: "open Jobs and inspect the captured logs", TargetScreen: ScreenJobs, InspectID: "jobs_search.open"}
 	case FailureClassNodeOffline:
 		return repairSuggestion{FailureClass: class, Suggestion: "bring the node online and verify heartbeat", TargetScreen: ScreenNodes, InspectID: "nodes_watched_roots.open"}
 	case FailureClassDatabaseMigration:

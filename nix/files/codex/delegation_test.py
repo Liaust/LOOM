@@ -5,13 +5,13 @@ import unittest
 spec = importlib.util.spec_from_file_location("delegation", Path(__file__).with_name("delegation.py"))
 sender = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sender)
-THREAD = "00000000-0000-4000-8000-000000000004"
-SOURCE = "00000000-0000-4000-8000-000000000005"
+THREAD = "00000000-0000-7000-8000-8955141230b7"
+SOURCE = "00000000-0000-7000-8000-89f49c655091"
 
 
 class DeliveryTest(unittest.TestCase):
     def test_explicit_modes_and_no_settings_overrides(self):
-        task = sender.turn_params("task", THREAD, SOURCE, "the operator's exact request", "Read only.")
+        task = sender.turn_params("task", THREAD, SOURCE, "Operator's exact request", "Read only.")
         self.assertEqual(set(task), {"threadId", "input"})
         self.assertIn(SOURCE, task["input"][0]["text"])
         self.assertIn("not personally typed", task["input"][0]["text"])

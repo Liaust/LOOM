@@ -1,5 +1,7 @@
-import { app, BrowserWindow, ipcMain, protocol, dialog, Menu, shell, clipboard,nativeImage,autoUpdater,powerMonitor } from 'electron';
+import { app, BrowserWindow, ipcMain, protocol, dialog, Menu, shell, clipboard,nativeImage,autoUpdater,powerMonitor,globalShortcut,screen } from 'electron';
 import { Dashboard, chronological } from './dashboard.mjs';
+import { desktopWork } from './work-request.mjs';
+import { DesktopInbox } from './inbox.mjs';
 import { readFile, mkdir, writeFile, rename, mkdtemp, rm, stat } from 'node:fs/promises';
 import { createReadStream, watch } from 'node:fs';
 import { Readable } from 'node:stream';
@@ -23,14 +25,16 @@ import { retargetDrafts, draftFor, storeDraft, clearSavedDraft } from './path-dr
 import { isEditableText } from './file-formats.mjs';
 import { nativeDirectoryMover } from './tree-moves.mjs';
 import {NoteGraph} from './note-graph.mjs';
+import {invalidateNoteDirectories} from './note-cache-invalidation.mjs';
 import {WorkspaceHistory} from './history.mjs';
 import {WindowLifecycle} from './window-lifecycle.mjs';
 import {UploadQueue,interruptedAttachment} from './uploads.mjs';
-import {AppUpdates,privateReleaseAccess} from './app-updates.mjs';
+import {AppUpdates} from './app-updates.mjs';
 import {exportProjectSnapshot} from './project-export.mjs';
 import {makeDirectoryCopy,importWorkingCopy} from './directory-copy.mjs';
 import {WorkspacePaths} from './workspace-paths.mjs';
-import {applicationRoot,applicationGroup,applicationRoots,archivePage,cachedArchiveMember,archiveCacheKey} from './application-data.mjs';
+import {applicationRoot,applicationGroup} from './application-data.mjs';
+import {ApplicationCatalogue,applicationDisconnected} from './application-views.mjs';
 import {downloadFileCopy,cachedFileStream} from './file-download.mjs';
 import {MacBox,localFileAction} from './mac-box.mjs';
 import {Attachments} from './attachments.mjs';
@@ -41,21 +45,30 @@ import {relocateWorkingRoot} from './working-root.mjs';
 import {CopyReviews,copySnapshot,guardCopyDestination,checkCopyDrafts} from './copy-review.mjs';
 import {InterfaceZoom,zoomShortcut} from './interface-zoom.mjs';
 import {InteractiveSearch} from './interactive-search.mjs';
-import {BoxRoots,isBoxRef,isWritableBox} from './box-roots.mjs';
+import {filenameFailurePage} from './search-results.mjs';
+import {BoxRoots,isBoxRef,isFilingRoot,isWritableFileRoot} from './box-roots.mjs';
+import {verifyFileBox} from './file-read-status.mjs';
 import {DirectoryWatch} from './directory-watch.mjs';
+import {LocalThemes} from './local-themes.mjs';
+import {docxPreview,readPreviewResponse,DOCX_LIMITS} from './docx-preview.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const rendererFile = path.join(directory, '../dist/renderer/index.html');
 const rendererURL = pathToFileURL(rendererFile).href;
+const captureFile = path.join(directory,'../dist/renderer/capture.html');
+const captureURL = pathToFileURL(captureFile).href;
+const captureShortcut = 'Command+Shift+L';
+let capture, captureLifecycle;
 // Display identity changes must not move existing drafts, replicas or outbox.
 app.setName('Loom');
-app.setPath('userData',path.join(app.getPath('appData'),'LOOM Files'));
-protocol.registerSchemesAsPrivileged([{ scheme: 'loom-file', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
+app.setPath('userData',path.join(app.getPath('appData'),'LOOM Files Source'));
+protocol.registerSchemesAsPrivileged([{ scheme: 'loom-file', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },{scheme:'loom-theme',privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true}}]);
 
 let window, remote, cache, socketDirectory, local, notes, operations, offlineFolders, selections, noteGraph,dashboard,windowLifecycle,starting,uploads,appUpdates;
 let nativeOwner,recoveryServer,recoveryActive=false,macBox,macGraph;
 let filenameController;
-let interfaceZoom,interactiveSearch,explorerWatch,attachments;
+let interfaceZoom,interactiveSearch,explorerWatch,attachments,inbox;
+let localThemes;
 const activeHandlers=new Set();
 const activeHandlerNames=new Map();
 let closingRuntime=false;
@@ -69,6 +82,8 @@ const drafts = new Map();
 const copyReviews=new CopyReviews();
 const assertNoCopyDraft=(root,relative)=>checkCopyDrafts(drafts,root,relative,p=>macBox.read(p));
 let draftWrites = Promise.resolve();
+let rootWrites = Promise.resolve();
+let applicationCatalogue;
 let noteEvents = Promise.resolve();
 let localWatcher, watchTimer;
 let roots = [{ ref: 'local', label: 'Local recovery', node: 'mac', source_path: '', available: true, read_only: true, hidden: true }];
@@ -79,11 +94,19 @@ function record(operation, origin, ms, detail = '') {
   timings.unshift({ operation, origin, ms: Math.round(ms * 10) / 10, detail, at: new Date().toISOString() });
   timings.splice(50);
 }
-function emit(type, data) { if(type==='note-sync')noteGraph?.invalidate(data.root);if (window && !window.isDestroyed()) window.webContents.send('workspace:event', { type, ...data }); }
+function emit(type, data) {
+  if(type==='note-sync')noteGraph?.noteChanged(data);
+  if (window && !window.isDestroyed()) window.webContents.send('workspace:event', { type, ...data });
+  if (capture && !capture.isDestroyed() && (type==='inbox-changed'||type==='connection'&&data.state==='connected')) {
+    capture.webContents.send('workspace:event',{type});
+  }
+}
 function resource(input) {
-  if (!input || !roots.some(root => root.ref === input.root)) throw new Error('Unknown file root.');
+  if(applicationRoot(input?.root) && !applicationCatalogue.has(input.root))throw Error('The selected application data view is no longer available. Reopen its source.');
+  if (!input || !applicationRoot(input.root) && !roots.some(root => root.ref === input.root)) throw new Error('Unknown file root.');
   return { root: input.root, relative: normalize(input.path, { allowHidden: !['local','mac'].includes(input.root) }) };
 }
+const applicationOffline=()=>connectionState!=='connected' && !applicationCatalogue.online;
 function draftKey(root, relative) { return JSON.stringify([root === 'local' ? local.root : root, relative]); }
 function persistDrafts() {
   const snapshot = JSON.stringify([...drafts]);
@@ -95,34 +118,49 @@ function persistDrafts() {
   return draftWrites;
 }
 
-async function rememberApplicationRoots(values) {
-  for(const value of values){const prior=roots.find(root=>root.ref===value.ref);if(prior)Object.assign(prior,value);else roots.push(value);}
-  remote.setApplicationViews(roots);
-  await writeFile(path.join(app.getPath('userData'),'roots.json'),JSON.stringify(roots.slice(1)),{mode:0o600});
+function persistRoots() {
+  const saved=roots.slice(1).filter(root=>!applicationRoot(root.ref)).concat(applicationCatalogue.savedRoots());
+  const snapshot=JSON.stringify(saved), destination=path.join(app.getPath('userData'),'roots.json');
+  rootWrites=rootWrites.catch(()=>{}).then(async()=>{
+    await writeFile(destination+'.tmp',snapshot,{mode:0o600});
+    await rename(destination+'.tmp',destination);
+  });
+  return rootWrites;
+}
+
+async function publishApplicationCatalogue() {
+  roots=roots.filter(root=>!applicationRoot(root.ref)).concat(applicationCatalogue.roots());
+  await persistRoots();
   emit('roots-changed',{});
 }
 
 async function connect() {
+  applicationCatalogue.disconnect();
   try {
     const catalog=(await remote.api('/v1/boxes')).data;
     boxes.replace(catalog);
+    applicationCatalogue.workspaceChanged();
+    await writeFile(path.join(app.getPath('userData'),'boxes.json'),JSON.stringify(catalog),{mode:0o600});
+    await publishApplicationCatalogue();
     const result = await remote.json('roots');
     roots = [roots[0], ...roots.filter(r=>r.ref==='mac'), ...result.data.map(root => ({ ...root, hidden: root.ref === 'archive' }))];
-    roots.push({...applicationGroup});
-    try{const page=await applicationRoots(remote,{selection:{all_boxes:true}});roots.push(...page.roots);}catch(error){roots.at(-1).reason=error.message;}
-    remote.setApplicationViews(roots);
-    await writeFile(path.join(app.getPath('userData'), 'roots.json'), JSON.stringify(roots.slice(1)), { mode: 0o600 });
-    await writeFile(path.join(app.getPath('userData'),'boxes.json'),JSON.stringify(catalog),{mode:0o600});
+    boxes.setStorage(roots.find(root=>root.ref==='storage'));
+    const group={...applicationGroup};
+    roots.push(group);
+    try { await applicationCatalogue.read(); }
+    catch(error) { group.reason=error.message; await publishApplicationCatalogue(); }
     connectionState = 'connected';
     explorerWatch?.reconnect();
-    notes?.pump();for(const box of boxes.boxes.values())if(box.available!==false)selections?.sourceChanged([],true,box.ref);notes?.startWatch();
+    notes?.pump();notes?.stopWatches();notes?.startWatch();
     for(const v of attachments?.rows()||[])if(v.uploadID&&v.state==='pending'){const upload=uploads.get(v.uploadID);if(interruptedAttachment(upload))void uploads.control({id:v.uploadID,action:'resume'});}
     record('connect', 'main', result.ms);
     emit('connection', { state: connectionState });
+    void inbox?.pump();
     remote.lane('content').catch(() => {});
     return roots;
   } catch (error) {
     connectionState = 'offline';
+    applicationCatalogue.disconnect();
     emit('connection', { state: connectionState, error: error.message });
     throw error;
   }
@@ -130,8 +168,39 @@ async function connect() {
 
 async function list(input) {
   const { root, relative } = resource(input);
-  if(root===applicationGroup.ref){const page=await applicationRoots(remote,{cursor:Number(input.cursor)||0,selection:{all_boxes:true}});await rememberApplicationRoots(page.roots);return {root,path:'',entries:page.roots.map(r=>({name:r.label,relative_path:'',kind:'directory',root_ref:r.ref,source:r})),has_more:Boolean(page.next_cursor),next_cursor:page.next_cursor?String(page.next_cursor):'',ms:0};}
-  if(applicationRoot(root)&&/\.zip$/i.test(relative)&&roots.find(r=>r.ref===root)?.format==='zotero-webdav')return archivePage(remote,root,relative);
+  if(root===applicationGroup.ref){if(input.cacheOnly)return null;const page=await applicationCatalogue.read({cursor:Number(input.cursor)||0});return {root,path:'',entries:page.roots.map(r=>({name:r.label,relative_path:'',kind:'directory',root_ref:r.ref,source:r})),has_more:Boolean(page.next_cursor),next_cursor:page.next_cursor?String(page.next_cursor):'',ms:0};}
+  if(applicationRoot(root)) {
+    const source=applicationCatalogue.file(cache,root,relative,input);
+    if (/\.zip$/i.test(relative) && source.descriptor.format==='zotero-webdav') {
+      if(input.cacheOnly)return null;
+      return {...await source.archivePage(),root};
+    }
+    const cursor=input.cursor||'';
+    const retained=()=>{
+      source.assertCached();
+      return offlineFolders.page(source.cacheRoot,relative,cursor);
+    };
+    let page;
+    if(input.cacheOnly || applicationOffline()) {
+      if(input.cacheOnly && !applicationOffline())return null;
+      page=retained();
+      if(!page && !input.cacheOnly)throw Error('This application folder has no retained listing. Reconnect to Main.');
+    } else {
+      try {
+        const result=await source.json('entries',{limit:100,...(cursor ? {cursor} : {})});
+        page={...result.data,ms:result.ms};
+        offlineFolders.remember(source.cacheRoot,relative,cursor,page);
+      } catch(error) {
+        if(!applicationDisconnected(error))throw error;
+        page=retained();
+        if(!page)throw error;
+      }
+    }
+    if(!page)return null;
+    source.assertCached();
+    return {...page,root,entries:page.entries.filter(entry=>(input.showHidden||!entry.name.startsWith('.')) &&
+      (input.showRaw||source.descriptor.format!=='zotero-webdav'||!entry.name.endsWith('.prop')))};
+  }
   const started = performance.now();
   const key = JSON.stringify([root, relative, input.cursor || '', Boolean(input.showHidden),Boolean(input.showRaw)]);
   if (input.cached && directoryCache.has(key)) return { ...directoryCache.get(key), cached: true, ms: 0 };
@@ -169,7 +238,7 @@ async function list(input) {
     if(!page.offline)connectionState = 'connected';
   }
   const value = { ...page, entries: page.entries.filter(entry => (input.showHidden || !entry.name.startsWith('.'))&&(input.showRaw||roots.find(r=>r.ref===root)?.format!=='zotero-webdav'||!entry.name.endsWith('.prop'))), cached: false, ms: Math.round(ms * 10) / 10, observedAt: Date.now() };
-  if (isBoxRef(root)) {
+  if (isFilingRoot(root)) {
     for (const replica of notes.records.values()) {
       const target = replica.path;
       if (replica.root !== root) continue;
@@ -188,21 +257,29 @@ async function list(input) {
 }
 
 const imageExtensions = /\.(png|jpe?g|gif|webp|avif|bmp)$/i;
+const enhancedFileRevision={'X-Loom-File-Revision':'stat-v2'};
 
 async function openFile(input) {
   const { root, relative } = resource(input);
+  const application=applicationRoot(root) ? applicationCatalogue.file(cache,root,relative,input) : null;
   const started = performance.now();
   if(input.member){
-    if(!applicationRoot(root))throw Error('Archive attachments require an approved application data source.');
-    const result=await cachedArchiveMember(remote,cache,root,relative,input.member,{offline:connectionState!=='connected'});
-    const token=randomUUID();previews.set(token,{root,relative,metadata:result.metadata,cacheRelative:result.cacheKey,member:true});while(previews.size>64)previews.delete(previews.keys().next().value);
+    if(!application)throw Error('Archive attachments require an approved application data source.');
+    const result=await application.member(input.member,applicationOffline());
+    const token=randomUUID();previews.set(token,{root,relative,metadata:result.metadata,application,member:result.member});trimPreviews();
     const kind=/\.pdf$/i.test(result.metadata.name)?'pdf':imageExtensions.test(result.metadata.name)?'image':'binary';
     return {root,path:relative,member:result.member,entry:result.metadata,kind,mode:'cached',origin:'cached',offline:result.offline,editable:false,pinned:false,url:`loom-file://preview/${token}/${encodeURIComponent(result.metadata.name)}`,ms:Math.round(performance.now()-started),writeQualification:'Read-only archive attachment - source ZIP unchanged'};
   }
+  const searchPDF=Boolean(input.pdfCitation)&&!application&&/\.pdf$/i.test(relative);
+  const inboxRevision=typeof input.inboxRevision==='string' ? input.inboxRevision : '';
+  const revisionOptions=(searchPDF||inboxRevision)?{headers:enhancedFileRevision}:undefined;
+  const inboxMetadata=inboxRevision ? (await remote.json('stat',{root,path:relative},revisionOptions)).data : null;
+  if(inboxMetadata && inboxMetadata.revision!==inboxRevision)throw Error('This Inbox file has changed at its recorded path.');
   let metadata, cached, mode, writeQualification, offline = false;
-  let replica = isBoxRef(root) ? notes.get(root, relative) : null;
-  if(replica && (input.refresh||replica.restoreReady) && !replica.pending)await notes.refresh(relative,root);
-  if (isBoxRef(root) && !replica && isEditableText(relative) && connectionState === 'connected') {
+  const writable = isWritableFileRoot(roots.find(value=>value.ref===root));
+  let replica = isFilingRoot(root)&&!inboxRevision ? notes.get(root, relative) : null;
+  if(replica && (input.refresh||replica.restoreReady) && !replica.pending && (root!=='storage'||writable))await notes.refresh(relative,root);
+  if (!inboxRevision && (isBoxRef(root)||root==='storage'&&writable) && !replica && isEditableText(relative) && connectionState === 'connected') {
     replica = await notes.adopt(root, relative).catch(error => {writeQualification=error.message;return null;});
   }
   const localOwner = root === 'mac'?macBox:root === 'local' ? local : notes.local;
@@ -213,9 +290,14 @@ async function openFile(input) {
   if (localPath !== undefined) {
     mode = 'local';
     offline = !['local','mac'].includes(root) && connectionState !== 'connected';
+  } else if(inboxMetadata) {
+    metadata=inboxMetadata;cached=cache.get(root,relative,inboxRevision);mode=cached?'cached':'remote';
+  } else if(application) {
+    ({metadata,cached,offline}=await application.open(applicationOffline()));
+    mode=cached ? 'cached' : 'remote';
   } else {
     const retained = cache.get(root, relative);
-    if (retained && !input.refresh && !staleCopies.has(draftKey(root, relative))) {
+    if (retained && !input.refresh && !searchPDF && !staleCopies.has(draftKey(root, relative))) {
       cached = retained;
       metadata = { name: path.posix.basename(relative), relative_path: relative, size: cached.size, revision: cached.revision, modified_at: cached.modifiedAt };
       mode = 'cached';
@@ -227,7 +309,7 @@ async function openFile(input) {
       }).catch(error => emit('source-current', { root, path: relative, current: false, error: error.message }));
     } else {
       try {
-        const result = await remote.json('stat', { root, path: relative });
+        const result = await remote.json('stat', { root, path: relative }, revisionOptions);
         metadata = result.data;
         cached = cache.get(root, relative, metadata.revision);
         staleCopies.delete(draftKey(root, relative));
@@ -247,28 +329,36 @@ async function openFile(input) {
   let kind = isEditableText(relative) ? 'text' : /\.pdf$/i.test(relative) ? 'pdf' : imageExtensions.test(relative) ? 'image' : 'binary';
   if (kind === 'text' && metadata.size > TEXT_LIMIT) kind = 'binary';
   const lifecycleBlocked=isBoxRef(root)&&notes.lifecycle?.blocked(relative,root);
-  const result = { root, path: relative, entry: metadata, kind, mode, offline, pinned: Boolean(cached?.pinned), editable: Boolean(replica) && notes.available(root) && !replica.retainedProject && !lifecycleBlocked && replica.pathOperation?.kind !== 'delete' && isEditableText(relative), local_path: localPath, binding_id: replica?.id, pending: replica?.pending, held: replica?.held, pendingTarget:replica?.pathOperation?.target, localRecoveryNeeded:replica?.localRecoveryNeeded, writeQualification:lifecycleBlocked?'Project operation awaiting review · local copy preserved':replica?.retainedProject?(replica.retainedProjectKind==='retain_child'?'Folder retained in Storage · local copy preserved':'Archived project · retained local copy'):writeQualification, annotations: annotationCache.get(draftKey(root, relative)) };
+  const result = { root, path: relative, entry: metadata, kind, mode, offline, pinned: Boolean(cached?.pinned), editable: Boolean(replica) && notes.available(root) && (root!=='storage' || writable) && !replica.retainedProject && !lifecycleBlocked && replica.pathOperation?.kind !== 'delete' && isEditableText(relative), local_path: localPath, binding_id: replica?.id, pending: replica?.pending, held: replica?.held, pendingTarget:replica?.pathOperation?.target, localRecoveryNeeded:replica?.localRecoveryNeeded, writeQualification:lifecycleBlocked?'Project operation awaiting review · local copy preserved':replica?.retainedProject?(replica.retainedProjectKind==='retain_child'?'Folder retained in Storage · local copy preserved':'Archived project · retained local copy'):writeQualification, annotations: annotationCache.get(draftKey(root, relative)) };
+  if(replica?.recoveredCopy)result.recoveredCopy=replica.recoveredCopy;
   if (kind === 'text') {
     if (localPath !== undefined) Object.assign(result, await localOwner.read(localPath));
     else {
-      cached ||= await cache.fetch(root, relative, metadata, () => remote.content(root, relative));
+      cached ||= await (application ? application.fetch(metadata) : cache.fetch(root, relative, metadata, () => remote.content(root, relative,inboxRevision?revisionOptions:undefined)));
       const bytes = await readFile(cached.diskPath);
+      application?.assertCached();
       if (bytes.includes(0)) throw new Error('Binary data cannot be opened as a note.');
       result.text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
       result.mode = 'cached';
     }
     if(root==='mac'){result.editable=isEditableText(relative)&&!macBox.blocked(relative);result.writeQualification=macBox.blocked(relative)?'Local operation needs review · files and drafts preserved':'Mac-owned file · Workspace does not sync this root';}
-    result.draft = draftFor(drafts,root,relative,result.binding_id);
+    if(!inboxRevision)result.draft = draftFor(drafts,root,relative,result.binding_id);
   } else {
     // Small assets share one complete download; larger ones remain ranged streams
     // until the user explicitly asks to keep a complete offline copy.
-    if (localPath === undefined && !cached && metadata.size <= 8 * 1024 ** 2) cached = await cache.fetch(root, relative, metadata, () => remote.content(root, relative));
+    if (!searchPDF && localPath === undefined && !cached && metadata.size <= 8 * 1024 ** 2) cached = await (application ? application.fetch(metadata) : cache.fetch(root, relative, metadata, () => remote.content(root, relative,inboxRevision?revisionOptions:undefined)));
     if (cached) result.mode = 'cached';
     const token = randomUUID();
-    previews.set(token, { root, relative, metadata, offline, localPath, localOwner,leased:input.attachmentLease===true });
+    application?.assertCached();
+    previews.set(token, { root, relative, metadata, offline, localPath, localOwner,application,enhancedRevision:searchPDF||Boolean(inboxRevision),rangeOnly:searchPDF,leased:input.attachmentLease===true });
     trimPreviews();
     if(input.attachmentLease)result.lease=token;
     result.url = `loom-file://preview/${token}/${encodeURIComponent(metadata.name)}`;
+    if(searchPDF&&kind==='pdf'&&localPath===undefined&&!offline){
+      result.citedPDFPage=await interactiveSearch.currentPDFPage(input.pdfCitation,{
+        root,path:relative,box_id:input.box_id,modified_at:metadata.modified_at
+      }).catch(()=>null);
+    }
   }
   result.ms = Math.round((performance.now() - started) * 10) / 10;
   result.origin = mode;
@@ -322,9 +412,10 @@ async function mutate(input) {
     if(target)for(const key of drafts.keys()){const [r,p]=JSON.parse(key);if(r==='mac'&&(p===target||p.startsWith(target+'/')))throw Error('The destination has a recovery draft. No move was made.');}
     const result=await macBox.mutate({...input,path:relative});directoryCache.clear();return result;
   }
-  if (!isWritableBox(roots.find(r=>r.ref===root))) throw new Error('File changes require an available writable Box. Storage remains read-only.');
-  if (!['create_note', 'create_folder', 'rename', 'trash', 'confirm_folder_move'].includes(input.operation)) throw new Error('Unknown file action.');
-  if (input.operation === 'confirm_folder_move') return notes.trees.confirm(input.operation_id);
+  if (input.operation !== 'dismiss_folder_move' && (!isWritableFileRoot(roots.find(r=>r.ref===root)) || root==='storage' && input.operation==='trash')) throw new Error('This location does not allow the requested file change.');
+  if (!['create_note', 'create_folder', 'rename', 'trash', 'confirm_folder_move','dismiss_folder_move'].includes(input.operation)) throw new Error('Unknown file action.');
+  if (input.operation === 'confirm_folder_move') return notes.trees.confirm(input.operation_id,{root});
+  if (input.operation === 'dismiss_folder_move') return notes.trees.dismiss(input.operation_id,{root});
   const destination = input.operation === 'rename' ? input.target || path.posix.join(path.posix.dirname(relative), input.name || '') : null;
   if (destination && drafts.has(draftKey(root, destination))) throw new Error('The destination has a recovery draft. No move was made.');
   let directory=false;
@@ -340,10 +431,21 @@ async function mutate(input) {
 }
 
 async function physicalPaths(input){
-  const {root,relative}=resource(input),descriptor=roots.find(value=>value.ref===root);
+  const {root,relative}=resource(input);
+  if(applicationRoot(root)) {
+    const source=applicationCatalogue.file(cache,root,relative,input);
+    const offline=applicationOffline();
+    const metadata=input.member ? await source.memberMetadata(input.member,offline) : (await source.open(offline)).metadata;
+    const cached=source.cached(metadata.revision,input.member);
+    const localPath=cached && (await stat(cached.diskPath).catch(()=>null))?.isFile() ? cached.diskPath : null;
+    source.assertCached();
+    return {remote:source.descriptor.source_path ? path.posix.join(source.descriptor.source_path,relative) : null,
+      local:localPath,...(input.member ? {member:input.member.name,cached:Boolean(cached)} : {})};
+  }
+  if(input.member)throw Error('Archive attachments require an approved application data source.');
+  const descriptor=roots.find(value=>value.ref===root);
   const result={remote:!['local','mac'].includes(root)&&descriptor?.source_path?path.posix.join(descriptor.source_path,relative):null,local:null};
-  if(input.member){const cached=cache.get(root,archiveCacheKey(relative,input.member));return {...result,member:input.member.name,local:cached?.diskPath||null,cached:true};}
-  const owner=root==='mac'?macBox:root==='local'?local:notes.local,localPath=['local','mac'].includes(root)?relative:isBoxRef(root)?notes.get(root,relative)?.localPath||notes.localPath(root,relative):path.posix.join(root,relative);
+  const owner=root==='mac'?macBox:root==='local'?local:notes.local,localPath=['local','mac'].includes(root)?relative:isFilingRoot(root)?notes.get(root,relative)?.localPath||notes.localPath(root,relative):path.posix.join(root,relative);
   try{await owner.stat(localPath);result.local=await owner.resolve(localPath);}catch(error){if(error.code!=='ENOENT'&&error.code!=='ENOTDIR')throw error;}
   if(!result.local&&!['local','mac'].includes(root)){const cached=cache.get(root,relative);if(cached&&(await stat(cached.diskPath).catch(()=>null))?.isFile())result.local=cached.diskPath;}
   return result;
@@ -358,7 +460,8 @@ async function search(input) {
 }
 
 async function findFiles(input={}){
-  filenameController?.abort();filenameController=null;if(input.cancel)return true;
+  if(input.phase!=='known'||input.cancel){filenameController?.abort();filenameController=null;}
+  if(input.cancel)return true;
   const {root,relative}=resource(input);if(root==='local')throw Error('Filename discovery uses Box or Storage on Main.');
   if(input.phase==='known'){
     if(typeof input.query!=='string'||input.query.trim().length<2||input.query.length>160)throw Error('Enter 2–160 filename characters.');
@@ -378,11 +481,20 @@ async function findFiles(input={}){
   }
   if(applicationRoot(root)||root==='application-data'){
     if(typeof input.query!=='string'||input.query.trim().length<2||input.cursor)throw Error('Filter the currently loaded application folder; deeper discovery is not automatic.');
-    const page=await list({root,path:relative,cached:true});return {...page,entries:page.entries.filter(v=>v.name.toLowerCase().includes(input.query.trim().toLowerCase())),examined:page.entries.length,coverage:'loaded_folder',has_more:false,next_cursor:'',notice:'Matches in the loaded folder only.'};
+    const page=await list({...input,root,path:relative,cached:true});return {...page,entries:page.entries.filter(v=>v.name.toLowerCase().includes(input.query.trim().toLowerCase())),examined:page.entries.length,coverage:'loaded_folder',has_more:false,next_cursor:'',notice:'Matches in the loaded folder only.'};
   }
   if(typeof input.query!=='string'||input.query.trim().length<2||input.query.length>160)throw Error('Enter 2–160 filename characters.');
   const controller=new AbortController();filenameController=controller;
-  try{return (await remote.json('search',{root,path:relative,query:input.query,limit:60,...input.cursor?{cursor:input.cursor}:{}},{signal:controller.signal})).data;}
+  const descriptor=roots.find(value=>value.ref===root);
+  try{
+    const {data}=await remote.json('search',{root,path:relative,query:input.query,limit:60,...input.cursor?{cursor:input.cursor}:{}},{signal:controller.signal,lane:'metadata'});
+    const current=roots.find(value=>value.ref===root);
+    if(controller.signal.aborted||current?.available===false||current?.box_id!==descriptor?.box_id||current?.box_key!==descriptor?.box_key||current?.source_path!==descriptor?.source_path){
+      throw Error('Search scope changed or was cancelled. Run the search again.');
+    }
+    return data;
+  }
+  catch(error){const page=filenameFailurePage(error);if(page)return page;throw error;}
   finally{if(filenameController===controller)filenameController=null;}
 }
 
@@ -425,12 +537,18 @@ async function preview(request) {
   const url = new URL(request.url);
   const value = previews.get(url.pathname.split('/')[1]);
   if (url.host !== 'preview' || !value || !['GET', 'HEAD'].includes(request.method)) return new Response('Unknown preview.', { status: 404 });
-  const { root, relative, metadata } = value;
+  const { root, relative, metadata, application } = value;
   try {
     const range = byteRange(request.headers.get('range'), metadata.size);
+    if(value.rangeOnly&&!range.partial)return new Response('PDF search previews require a byte range.',{status:416});
     const headers = { 'Content-Type': mime(metadata.name), 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Access-Control-Allow-Origin': 'null', 'Access-Control-Expose-Headers': 'Content-Range, Content-Length', 'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(metadata.name).replaceAll("'", '%27')}` };
     const localPath = value.localPath ?? (root === 'local' ? relative : undefined);
-    const cached = localPath !== undefined ? null : cache.get(root, value.cacheRelative||relative, metadata.revision);
+    if(application?.needsConfirmation() && !applicationOffline()) {
+      const current=value.member ? await application.memberMetadata(value.member,false) : await application.stat();
+      if(current.revision!==metadata.revision)return new Response('File changed. Reopen it.',{status:409});
+    }
+    const cached = application ? application.cached(metadata.revision,value.member) :
+      localPath !== undefined ? null : cache.get(root, relative, metadata.revision);
     if(value.member&&!cached)return new Response('Attachment cache was evicted. Reopen the attachment.',{status:410});
     if (localPath !== undefined || cached) {
       const owner = value.localOwner || local;
@@ -443,7 +561,8 @@ async function preview(request) {
       request.signal.addEventListener('abort', () => stream.destroy(), { once: true });
       return new Response(Readable.toWeb(stream), { headers, status: range.partial ? 206 : 200 });
     }
-    const response = await remote.content(root, relative, { signal: request.signal, headers: range.partial ? { Range: `bytes=${range.start}-${range.end}` } : {} });
+    const options={signal:request.signal,headers:{...value.enhancedRevision?enhancedFileRevision:{},...range.partial?{Range:`bytes=${range.start}-${range.end}`}:{}}};
+    const response = await (application ? application.content(options) : remote.content(root, relative, options));
     if (response.headers.etag !== metadata.revision) { response.destroy(); return new Response('Remote file changed. Reopen it.', { status: 409 }); }
     for (const key of ['content-length', 'content-range']) if (response.headers[key]) headers[key] = response.headers[key];
     record('stream headers', 'main', response.loomMs, relative);
@@ -452,20 +571,42 @@ async function preview(request) {
 }
 
 function register(name, handler) {
+  const fileRead=['open','list','history'].includes(name);
   ipcMain.handle(`workspace:${name}`, async (event, input) => {
-    if (event.senderFrame !== window?.webContents.mainFrame || event.senderFrame.url !== rendererURL) throw new Error('Untrusted application frame.');
+    const capturing = name==='inbox';
+    const owner = capturing ? capture : window;
+    if (!owner || owner.isDestroyed() || event.senderFrame !== owner.webContents.mainFrame ||
+        event.senderFrame.url !== (capturing ? captureURL : rendererURL)) throw new Error('Untrusted application frame.');
     try {
       if(recoveryActive&&name!=='state')throw Error('Recovery capture is in progress. Your work is preserved; try again shortly.');
       if(closingRuntime&&name!=='state')throw Error('Workspace is closing; local work has been preserved.');
+      const verifyRead=()=>{
+        if(fileRead&&input?.box_id){
+          verifyFileBox(input.root,input.box_id,boxes.get(input.root));
+          verifyFileBox(input.root,input.box_id,roots.find(root=>root.ref===input.root));
+        }
+      };
+      verifyRead();
       const work=Promise.resolve(handler(input));activeHandlers.add(work);activeHandlerNames.set(work,name);
-      try{return {ok:true,data:await work};}finally{activeHandlers.delete(work);activeHandlerNames.delete(work);}
+      try{const data=await work;verifyRead();return {ok:true,data};}finally{activeHandlers.delete(work);activeHandlerNames.delete(work);}
     }
-    catch (error) { return { ok: false, error: error.message }; }
+    catch (error) {
+      const readCode = fileRead && typeof error.code === 'string' ? error.code : undefined;
+      return { ok: false, error: error.message, code: readCode };
+    }
   });
 }
 
 async function start() {
+  const host = process.env.LOOM_FILES_SSH_HOST?.trim();
+  if (!host || host.startsWith('-') || /\s/.test(host)) {
+    dialog.showErrorBox('Configure LOOM', 'Set LOOM_FILES_SSH_HOST to your SSH alias before starting this source build.');
+    app.quit();
+    return;
+  }
   await mkdir(app.getPath('userData'), { recursive: true, mode: 0o700 });
+  localThemes=new LocalThemes(path.join(app.getPath('userData'),'appearance','vira'));
+  await localThemes.load();
   interfaceZoom=await new InterfaceZoom(path.join(app.getPath('userData'),'interface.json'),value=>{if(process.platform==='darwin')window?.setWindowButtonPosition({x:12,y:Math.round(Math.max(42,42*value.factor)/2-7)});emit('interface-zoom',value);}).init();
   const moveHelper = app.isPackaged ? path.join(process.resourcesPath, 'loom-workspace-fs') : path.resolve(directory, '../../../.loom-acceptance/workspace-desktop-v1/loom-workspace-fs');
   nativeOwner=await acquireNativeOwner(moveHelper,app.getPath('userData'));
@@ -473,19 +614,21 @@ async function start() {
   socketDirectory = await mkdtemp(path.join(os.tmpdir(), 'loom-files-'));
   const retainedBoxes=await readFile(path.join(app.getPath('userData'),'boxes.json'),'utf8').then(JSON.parse).catch(error=>{if(error.code!=='ENOENT')throw error;return undefined;});
   boxes.replace(retainedBoxes);
-  remote = new MainFiles(socketDirectory, { host: process.env.LOOM_FILES_SSH_HOST || 'loom-main',boxes });
-  local = new LocalFiles(process.env.LOOM_FILES_LOCAL_ROOT || path.join(os.homedir(), 'Obsidian Vaults', 'LOOM NOTES'));
+  remote = new MainFiles(socketDirectory, { host, boxes });
+  applicationCatalogue=new ApplicationCatalogue(remote,publishApplicationCatalogue,()=>explorerWatch?.refreshApplications());
+  local = new LocalFiles(process.env.LOOM_FILES_LOCAL_ROOT || path.join(app.getPath('userData'), 'local-notes'));
   roots[0].source_path = local.root;
   roots[0].available = await stat(local.root).then(info => info.isDirectory()).catch(() => false);
   const retainedRoots = await readFile(path.join(app.getPath('userData'), 'roots.json'), 'utf8').then(JSON.parse).catch(() => []);
-    roots.push(...retainedRoots.filter(root => isBoxRef(root.ref)&&boxes.get(root.ref)||['storage', 'archive','application-data'].includes(root.ref)||applicationRoot(root.ref)));
+  boxes.setStorage(retainedRoots.find(root=>root.ref==='storage'));
+  applicationCatalogue.restore(retainedRoots);
+  roots.push(...retainedRoots.filter(root => isBoxRef(root.ref)&&boxes.get(root.ref)||['storage', 'archive','application-data'].includes(root.ref)),...applicationCatalogue.roots());
   roots = roots.map(root => ({ ...root, hidden: root.ref === 'local' || root.ref === 'archive' }));
-  remote.setApplicationViews(roots);
   const savedDrafts = await readFile(path.join(app.getPath('userData'), 'drafts.json'), 'utf8').then(JSON.parse).catch(() => []);
   for (const [key, draft] of savedDrafts) if (typeof draft.text === 'string' && Buffer.byteLength(draft.text) <= TEXT_LIMIT) drafts.set(key, draft);
-  const workingRoot=await relocateWorkingRoot(app.getPath('userData'),path.join(os.homedir(),'loom-main'),{home:os.homedir(),move:async(root,from,to,identity)=>nativeDirectoryMover(moveHelper)({root},{from,to,identity})});
+  const workingRoot=await relocateWorkingRoot(app.getPath('userData'),path.join(os.homedir(),'loom-source-workspace'),{home:os.homedir(),move:async(root,from,to,identity)=>nativeDirectoryMover(moveHelper)({root},{from,to,identity})});
   notes = new NotesSync(path.join(app.getPath('userData'), 'native-client'), remote, { workingRoot, boxes, moveDirectory: nativeDirectoryMover(moveHelper), emit: (type, data) => {
-    directoryCache.clear();
+    if(type==='note-sync'||type==='asset-sync')invalidateNoteDirectories(directoryCache,data);
     noteEvents = noteEvents.catch(() => {}).then(async () => {
       if ((type === 'note-sync'||type==='asset-sync') && data.previousPath && data.previousPath !== data.path) {
         if(data.pathAccepted)selections?.followMove(data.previousPath,data.path,data.root);
@@ -498,20 +641,36 @@ async function start() {
     void noteEvents.catch(error=>emit('sync-error',{error:`Draft handover needs attention: ${error.message}`}));
     return noteEvents;
   } }); await notes.init();noteGraph=new NoteGraph(notes,remote,{online:()=>connectionState==='connected'}).init();
-  macBox=await new MacBox(path.join(os.homedir(),'loom-box'),moveHelper,{db:notes.db,emit:async(type,data)=>{
-    directoryCache.clear();
+  macBox=await new MacBox(path.join(app.getPath('userData'),'local-box'),moveHelper,{db:notes.db,emit:async(type,data)=>{
+    invalidateNoteDirectories(directoryCache,{...data,root:'mac'});
     if(type==='mac-path'&&!data.deleted){const result=retargetDrafts(drafts,'mac',data.previousPath,data.path);if(result.collisions)data={...data,draftRecoveryNeeded:true};if(result.moved)await persistDrafts();}
     macGraph?.invalidate('mac');emit(type,data);
   }}).init();
   macGraph=new NoteGraph({db:notes.db,records:macBox.records},null,{online:()=>false,localOnly:true}).init();
-  explorerWatch=new DirectoryWatch(remote,{localRoot:(root,p)=>(root==='mac'?macBox:local).resolve(p),emit:(type,data)=>{
+  explorerWatch=new DirectoryWatch(remote,{localRoot:(root,p)=>(root==='mac'?macBox:local).resolve(p),
+    applicationView:(root,paths)=>applicationCatalogue.watchView(root,paths),
+    watchPositions:{get:(binding,source)=>notes.watchPosition(binding,source),set:(binding,source,cursor)=>notes.saveWatchPosition(binding,source,cursor)},
+    onReplayReset:(root,folder)=>invalidateNoteDirectories(directoryCache,{root,path:folder}),
+    applyVerified:async(binding,changes,current)=>{
+      await notes.refreshVerifiedChanges(binding,changes,current);
+      if(current())for(const change of changes)if(change.kind==='directory'&&!change.present)invalidateNoteDirectories(directoryCache,{root:binding.root,path:change.path});
+    },
+    visible:()=>Boolean(window&&!window.isDestroyed()&&window.isVisible()&&!window.isMinimized()),emit:(type,data)=>{
     if(type==='explorer-changed')for(const key of directoryCache.keys()){const [root,p]=JSON.parse(key);if(root===data.root&&data.paths.includes(p))directoryCache.delete(key);}
     emit(type,data);
   }});
-  powerMonitor.on('resume',()=>explorerWatch?.reconnect());
+  notes.replayWatch=(state,current,signal)=>state.root==='storage'?new Set():explorerWatch.replay(state,current,signal,{
+    consumer:'working-set',onPaths:paths=>selections?.sourceChanged(paths.map(p=>p||'.'),false,state.root),
+  });
+  powerMonitor.on('resume',()=>{
+    explorerWatch?.reconnect();
+    emit('dashboard-resume',{});
+    void appUpdates?.checkIfDue().catch(()=>{});
+  });
   register('watch-directories',input=>{
     if(!Array.isArray(input)||input.length>4096)throw Error('Invalid explorer subscriptions.');
-    const scopes=input.map(value=>{const {root,relative}=resource(value);return {root,path:relative};}).filter(value=>{
+    const scopes=input.filter(value=>!applicationRoot(value?.root)||applicationCatalogue.has(value.root)).map(value=>{const {root,relative}=resource(value);return {root,path:relative};}).filter(value=>{
+      if(applicationRoot(value.root))return applicationCatalogue.watchDirectory(value.root,value.path);
       const root=roots.find(r=>r.ref===value.root);
       return root.ref!==applicationGroup.ref&&root.available!==false&&!(root.format==='zotero-webdav'&&value.path.split('/').some(p=>/\.zip$/i.test(p)));
     });
@@ -521,18 +680,29 @@ async function start() {
   roots.push({ref:'mac',label:'Box',node:'mac',source_path:macBox.root,available:true,read_only:false});
   operations = new Operations(remote,{db:notes.db,boxes});
   dashboard=new Dashboard(remote,{boxes});
+  register('work', input => input?.action === 'scope'
+    ? { scope: JSON.stringify([remote.host, remote.remoteSocket]) }
+    : desktopWork(remote, input));
   register('dashboard',async input=>{
     if(!window?.isVisible()||window.isMinimized())return {section:input.section,token:input.token,blocks:{},hidden:true};
-    const result=await dashboard.read(input,event=>window?.webContents.send('workspace:event',event));
-    if(input.section==='activity'){const root=boxes.selection(input).root;result.local={summary:notes.activitySummary(root),items:notes.activity(root)};}
-    return result;
+    return dashboard.read(input,event=>window?.webContents.send('workspace:event',event));
   });
   cache = new FileCache(path.join(app.getPath('userData'), 'file-cache'));
   await cache.init();
-  let build={kind:'local-development'};try{build=JSON.parse(await readFile(path.join(directory,'../build.json'),'utf8'));}catch{}
-  const access=privateReleaseAccess({arch:process.arch,appPath:path.dirname(path.dirname(path.dirname(process.execPath)))});
-  appUpdates=new AppUpdates({native:autoUpdater,build,version:app.getVersion(),emit,...access,prepareInstall:async()=>{quitting=true;try{await drainRuntime();windowLifecycle.allowClose();}catch(error){quitting=false;closingRuntime=false;await window?.webContents.executeJavaScript('window.endRecovery?.()');throw error;}}});
+  // Source builds have no distribution feed, even if signed locally.
+  const build = {kind:'local-development'};
+  appUpdates=new AppUpdates({native:autoUpdater,build,version:app.getVersion(),emit,prepareInstall:async()=>{
+    quitting=true;
+    try { await drainRuntime(); windowLifecycle.allowClose(); captureLifecycle.allowClose(); }
+    catch(error) {
+      quitting=false; closingRuntime=false;
+      await window?.webContents.executeJavaScript('window.endRecovery?.()');
+      await resumeCapture();
+      throw error;
+    }
+  }});
   register('updates',input=>{switch(input?.action){case 'check':return appUpdates.check();case 'download':return appUpdates.download();case 'install':return appUpdates.install();case 'status':return appUpdates.status();default:throw Error('Unknown update action.');}});
+  appUpdates.start();
   notes.binary=new BinaryActions(notes,cache);await notes.binary.init();
   offlineFolders=new OfflineFolders(notes,cache,remote,{emit});
   selections=new SelectedFolders(notes,cache,remote,{emit,remember:(...args)=>offlineFolders.remember(...args)});
@@ -560,6 +730,68 @@ async function start() {
     await macBox.exclusive(()=>localFileAction(moveHelper,macBox.root,{id:v.id,root_identity:macBox.identity,kind:'import_attachment',path:v.destination,source:v.stagePath,sha256:v.hash,size:v.size}));
     directoryCache.clear();emit('directory-changed',{root:'mac',path:folder});
   }}).init();
+  inbox = new DesktopInbox({
+    db:notes.db, remote, uploads, boxes,
+    staging:path.join(app.getPath('userData'),'native-client','inbox'),
+    connected:()=>connectionState==='connected'&&!recoveryActive&&!closingRuntime,
+    changed:()=>emit('inbox-changed',{})
+  });
+  register('capture',openCapture);
+  register('show-inbox',input=>inbox.request({...input,action:'show'}));
+  register('inbox',async input=>{
+    if (input.action==='appearance') return localThemes.status();
+    if (input.action==='draft') return {...inbox.publicDraft(inbox.draft(input.taskSheet)),roots:roots
+      .filter(root=>isBoxRef(root.ref)&&root.box_id&&root.available!==false&&!root.read_only)
+      .map(({ref,label,box_id,writable})=>({ref,label,box_id,writable}))};
+    if (input.action==='thumbnail') {
+      const file=inbox.draft(input.taskSheet).attachments.find(item=>item.id===input.id);
+      if (!file || file.stagePath!==path.join(inbox.staging,file.id)) return {};
+      // Staged filenames are opaque IDs. Quick Look returns a generic document icon for those.
+      const image=nativeImage.createFromBuffer(await readFile(file.stagePath));
+      if (image.isEmpty()) return {};
+      const {width,height}=image.getSize();
+      const size=width>height?{width:128}:{height:128};
+      return {src:image.resize(size).toDataURL()};
+    }
+    if (input.action==='external') {
+      const url=new URL(input.url);
+      if (['https:','http:'].includes(url.protocol)) await shell.openExternal(url.href);
+      return;
+    }
+    if (input.action==='preview') {
+      const {path,root,revision}=input.file;
+      return (await openFile({path,root,inboxRevision:revision})).url;
+    }
+    if (input.action==='ready') { capture.show(); capture.focus(); return; }
+    if (input.action==='split') return sizeCapture(capture,input.open===true);
+    if (input.action==='fit') {
+      if (Number.isFinite(input.height)) capture.naturalHeight=Math.ceil(input.height);
+      return sizeCapture(capture,capture.joined);
+    }
+    if (input.action==='passthrough') {
+      capture.setIgnoreMouseEvents(input.enabled===true,{forward:true});
+      return;
+    }
+    if (input.action==='reveal') {
+      const target=await windowLifecycle.open();
+      if (target.webContents.isLoadingMainFrame()) await new Promise(resolve=>target.webContents.once('did-finish-load',resolve));
+      emit('inbox-reveal',{file:input.file,task:input.task});
+      return;
+    }
+    if (input.action === 'paste') {
+      const image = await clipboardImage(clipboard,bytes=>nativeImage.createFromBuffer(bytes).toPNG());
+      return image ? inbox.stage(image,input.taskSheet) : inbox.publicDraft(inbox.draft(input.taskSheet));
+    }
+    if (input.action === 'pick' || input.action === 'drop') {
+      const sources = input.action === 'pick'
+        ? (await dialog.showOpenDialog(capture,{title:'Attach to Inbox',properties:['openFile','multiSelections']})).filePaths
+        : input.sources;
+      if (!Array.isArray(sources) || sources.length > 16) throw Error('Select up to sixteen attachments.');
+      for (const source of sources) await inbox.stage({source},input.taskSheet);
+      return inbox.publicDraft(inbox.draft(input.taskSheet));
+    }
+    return inbox.request(input);
+  });
   register('attachment-preview',attachmentPreview);
   register('attachment-release',input=>{if(typeof input==='string'&&previews.get(input)?.leased)previews.delete(input);return true;});
   register('attachments',async input=>{
@@ -589,7 +821,16 @@ async function start() {
     if(result.data.state.startsWith('complete'))noteGraph.invalidate(payload.root);
     return result.data;
   });
-  register('availability',()=>({copies:[...notes.records.values()].filter(v=>!v.deleted&&!v.directory).length,cache:cache.summary(),selections:selections.list(),downloads:offlineFolders.jobs(),pending:notes.activitySummary(),pins:[...cache.entries.values()].filter(v=>v.pinned&&(isBoxRef(v.root)||v.root==='storage')).slice(0,50).map(v=>({root:v.root,path:v.relative,size:v.size}))}));
+  register('availability',input=>{
+    if(input?.box!==undefined){
+      const selection=boxes.selection({box:input.box});
+      if(!selection.root)throw Error('Choose a workspace Box.');
+      const root=selection.root;
+      return {box:root,cache:cache.summary(),summary:notes.activitySummary(root),items:notes.activity(root),
+        pins:[...cache.entries.values()].filter(v=>v.pinned&&(v.root===root||v.root==='storage')).slice(0,50).map(v=>({root:v.root,path:v.relative,size:v.size}))};
+    }
+    return {copies:[...notes.records.values()].filter(v=>!v.deleted&&!v.directory).length,cache:cache.summary(),selections:selections.list(),downloads:offlineFolders.jobs(),pending:notes.activitySummary(),pins:[...cache.entries.values()].filter(v=>v.pinned&&(isBoxRef(v.root)||v.root==='storage')).slice(0,50).map(v=>({root:v.root,path:v.relative,size:v.size}))};
+  });
   register('upload-pick',async input=>{
     const target=resource(input);boxes.identity(target.root);
     const selection=await dialog.showOpenDialog(window,{title:'Upload to Main',properties:['openFile','openDirectory','multiSelections']});
@@ -599,7 +840,7 @@ async function start() {
   });
   async function checkUploadSources(sources){
     if(!Array.isArray(sources)||!sources.length||sources.length>100)throw Error('Choose up to 100 original files or folders.');
-    for(const source of sources){await guardCopyDestination(source,[app.getPath('userData'),path.join(os.homedir(),'loom-main')],{source:true});if(source===macBox.root)throw Error('Choose a smaller Mac Box folder, not the whole Box.');if(source.startsWith(macBox.root+path.sep))await assertNoCopyDraft('mac',path.relative(macBox.root,source).split(path.sep).join('/'));}
+    for(const source of sources){await guardCopyDestination(source,[app.getPath('userData'),path.join(os.homedir(),'loom-source-workspace')],{source:true});if(source===macBox.root)throw Error('Choose a smaller Mac Box folder, not the whole Box.');if(source.startsWith(macBox.root+path.sep))await assertNoCopyDraft('mac',path.relative(macBox.root,source).split(path.sep).join('/'));}
   }
   register('upload-drop',async input=>{const target=resource(input);await checkUploadSources(input.sources);return uploads.enqueue(input.sources,{root:target.root,path:target.relative,collision:'keep_both'});});
   register('send-mac',async input=>{
@@ -670,6 +911,7 @@ async function start() {
     if(closingRuntime||quitting)throw Error('Workspace is closing; capture was not started.');
     try{
       await window?.webContents.executeJavaScript('window.beginRecovery?.()');
+      await flushCapture();
       recoveryActive=true;notes.suspended=true;selections.suspended=true;offlineFolders.suspended=true;uploads.suspended=true;
       notes.stopWatches();
       await Promise.allSettled([...activeHandlers]);
@@ -679,46 +921,73 @@ async function start() {
       recoveryActive=false;notes.suspended=false;selections.suspended=false;offlineFolders.suspended=false;uploads.suspended=false;
       if(!quitting){notes.watchConnected=false;notes.startWatch();notes.pump();selections.pump();selections.flushLocal();offlineFolders.pump();uploads.pump();}
       await window?.webContents.executeJavaScript('window.endRecovery?.()');
+      await resumeCapture();
     }
   }});
   protocol.handle('loom-file', preview);
+  protocol.handle('loom-theme',request=>localThemes.response(request));
+  register('appearance',input=>{
+    if(input?.action==='import')return localThemes.importInstalled();
+    if(!input?.action||input.action==='status')return localThemes.status();
+    throw Error('Unknown appearance action');
+  });
   register('state', () => ({ roots, connectionState, cache: cache.summary(), timings,zoomFactor:interfaceZoom.factor }));
   register('zoom',input=>interfaceZoom.change(input?.action||'status',window?.webContents));
   register('connect', connect);
-  register('application-data',async input=>{const selection=boxes.selection(input);const page=await applicationRoots(remote,{project:input?.project||'',cursor:input?.cursor||0,selection});await rememberApplicationRoots(page.roots);return page;});
+  register('application-data',input=>applicationCatalogue.read({project:input?.project||'',cursor:input?.cursor||0,selection:boxes.selection(input)}));
   register('list', list);
   register('open', openFile);
+  register('document-preview',async input=>{
+    const url=new URL(input.url),value=previews.get(url.pathname.split('/')[1]);
+    if(url.protocol!=='loom-file:'||url.host!=='preview'||!value||!/\.docx$/i.test(value.metadata.name))throw Error('Reopen a supported Word document first.');
+    if(value.metadata.size>DOCX_LIMITS.input)throw Error('Word preview supports documents up to 20 MiB. Save the original to open externally.');
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
+    try{return await docxPreview(await readPreviewResponse(await preview(new Request(url,{signal:controller.signal})),value.metadata.size));}
+    finally{clearTimeout(timer);controller.abort();}
+  });
   register('preview-text',async input=>{
     const {root,relative}=resource(input);if(!isEditableText(relative)||input.member)throw Error('Text previews are available for notes and source files only.');
-    const replica=isBoxRef(root)?notes.get(root,relative):null,owner=root==='mac'?macBox:root==='local'?local:notes.local;
+    const application=applicationRoot(root) ? applicationCatalogue.file(cache,root,relative,input) : null;
+    const replica=isFilingRoot(root)?notes.get(root,relative):null,owner=root==='mac'?macBox:root==='local'?local:notes.local;
     const localPath=['mac','local'].includes(root)?relative:replica?.localPath;
     if(localPath!==undefined)return {...await owner.preview(localPath),root,path:relative,origin:root==='mac'?'Mac':'local working copy'};
-    if(connectionState!=='connected')throw Error('No local preview is available while Main is offline.');
-    const metadata=(await remote.json('stat',{root,path:relative})).data;if(metadata.kind!=='file')throw Error('Choose a text file.');
+    if(application ? applicationOffline() : connectionState!=='connected')throw Error('No local preview is available while Main is offline.');
+    const metadata=application ? await application.stat() : (await remote.json('stat',{root,path:relative})).data;
+    if(metadata.kind!=='file')throw Error('Choose a text file.');
     const limit=16384,end=Math.min(metadata.size,limit)-1;if(end<0)return {root,path:relative,text:'',origin:'Main'};
-    const response=await remote.content(root,relative,{signal:AbortSignal.timeout(5000),headers:{Range:`bytes=0-${end}`}}),chunks=[];let bytes=0;
+    const options={signal:AbortSignal.timeout(5000),headers:{Range:`bytes=0-${end}`}};
+    const response=await (application ? application.content(options) : remote.content(root,relative,options)),chunks=[];let bytes=0;
     try{for await(const chunk of response){bytes+=chunk.length;if(bytes>limit)throw Error('Main exceeded the bounded preview.');chunks.push(chunk);}}finally{response.destroy();}
     if(response.headers.etag!==metadata.revision||bytes!==end+1)throw Error('The note changed during preview.');
+    application?.assertCached();
     const payload=Buffer.concat(chunks);if(payload.includes(0))throw Error('Binary content has no text preview.');
     return {root,path:relative,text:new TextDecoder('utf-8',{fatal:true}).decode(payload,{stream:metadata.size>bytes}),truncated:metadata.size>bytes,origin:'Main · on-demand preview'};
   });
   register('download-file',async input=>{
     const {root,relative}=resource(input);
-    if(input.member&&!applicationRoot(root))throw Error('Archive attachments require an approved application data source.');
-    const member=input.member?await cachedArchiveMember(remote,cache,root,relative,input.member,{offline:connectionState!=='connected'}):null;
-    const replica=isBoxRef(root)?notes.get(root,relative):null,owner=root==='mac'?macBox:root==='local'?local:notes.local;
+    const verifyDestination=output=>guardCopyDestination(output,[app.getPath('userData'),path.join(os.homedir(),'loom-source-workspace'),notes.local.root]);
+    if(applicationRoot(root)) {
+      const source=applicationCatalogue.file(cache,root,relative,input), offline=applicationOffline();
+      const selected=input.member ? await source.member(input.member,offline) : await source.open(offline);
+      if(!input.member && selected.metadata.kind!=='file')throw Error('Choose a single regular file.');
+      const destination=await dialog.showSaveDialog(window,{title:input.member?'Save attachment copy':'Download original',
+        defaultPath:path.join(app.getPath('downloads'),selected.metadata.name),properties:['createDirectory']});
+      if(destination.canceled||!destination.filePath)return {cancelled:true};
+      return source.exportCopy({...selected,output:destination.filePath,verifyDestination});
+    }
+    if(input.member)throw Error('Archive attachments require an approved application data source.');
+    const replica=isFilingRoot(root)?notes.get(root,relative):null,owner=root==='mac'?macBox:root==='local'?local:notes.local;
     const localPath=['local','mac'].includes(root)?relative:replica?.localPath;
-    const cached=!member&&localPath===undefined?cache.get(root,relative):null;
-    const metadata=member?.metadata||(localPath!==undefined?await owner.stat(localPath):cached?{name:path.posix.basename(relative),size:cached.size,revision:cached.revision,kind:'file'}:(await remote.json('stat',{root,path:relative})).data);
-    if(!member&&metadata.kind!=='file')throw Error('Choose a single regular file.');
-    const destination=await dialog.showSaveDialog(window,{title:member?'Save attachment copy':'Download original',defaultPath:path.join(app.getPath('downloads'),metadata.name),properties:['createDirectory']});
+    const cached=localPath===undefined?cache.get(root,relative):null;
+    const metadata=localPath!==undefined?await owner.stat(localPath):cached?{name:path.posix.basename(relative),size:cached.size,revision:cached.revision,kind:'file'}:(await remote.json('stat',{root,path:relative})).data;
+    if(metadata.kind!=='file')throw Error('Choose a single regular file.');
+    const destination=await dialog.showSaveDialog(window,{title:'Download original',defaultPath:path.join(app.getPath('downloads'),metadata.name),properties:['createDirectory']});
     if(destination.canceled||!destination.filePath)return {cancelled:true};
-    const verifyDestination=output=>guardCopyDestination(output,[app.getPath('userData'),path.join(os.homedir(),'loom-main'),notes.local.root]);
     await verifyDestination(destination.filePath);
     return downloadFileCopy({output:destination.filePath,metadata,
       verifyDestination,
-      load:async()=>member?cachedFileStream(member.cached.diskPath):localPath!==undefined?cachedFileStream(await owner.resolve(localPath)):cached?cachedFileStream(cached.diskPath):remote.content(root,relative),
-      verify:member||cached?undefined:async()=>{const current=localPath!==undefined?await owner.stat(localPath):(await remote.json('stat',{root,path:relative})).data;if(current.revision!==metadata.revision)throw Error('Source changed during download. No copy was published.');}});
+      load:async()=>localPath!==undefined?cachedFileStream(await owner.resolve(localPath)):cached?cachedFileStream(cached.diskPath):remote.content(root,relative),
+      verify:cached?undefined:async()=>{const current=localPath!==undefined?await owner.stat(localPath):(await remote.json('stat',{root,path:relative})).data;if(current.revision!==metadata.revision)throw Error('Source changed during download. No copy was published.');}});
   });
   register('paths',physicalPaths);
   register('copy-path',async input=>{const paths=await physicalPaths(input),value=input.location==='member'?paths.member:input.location==='local'?paths.local:paths.remote;if(!value)throw Error('That physical path is not available.');if(input.page!==undefined&&(!Number.isSafeInteger(input.page)||input.page<1||input.page>1000000||!(/\.pdf$/i.test(input.path))))throw Error('Invalid PDF page link.');clipboard.writeText(value+(input.page?`#page=${input.page}`:''));return true;});
@@ -740,12 +1009,12 @@ async function start() {
     if (!/\.base$/i.test(relative)) throw Error('Open a Base file first.');
     const file = await openFile({root,path:relative});
     const text=input.text??file.text;
-    const catalog=await (root==='mac'?macGraph:noteGraph).catalog({root,path:input.scope||baseCatalogScope(text,input.viewIndex)||'',refresh:Boolean(input.refresh),more:Boolean(input.more)});
+    const catalog=root==='local'?{items:[],qualification:'Local recovery folders have no knowledge catalog. The original view definition remains readable.'}:await (root==='mac'?macGraph:noteGraph).catalog({root,path:input.scope||baseCatalogScope(text,input.viewIndex)||'',refresh:Boolean(input.refresh),more:Boolean(input.more)});
     const known=new Map();for(const [key,page]of directoryCache)if(JSON.parse(key)[0]===root)for(const entry of page.entries||[])if(entry.kind==='file')known.set(entry.relative_path,entry);
     const items=catalog.items.map(item=>{const entry=known.get(item.path);return entry?{...item,size:entry.size,modified_at:entry.modified_at}:item;});
     return {...queryBase(text,items,{viewIndex:input.viewIndex,offset:input.offset,basePath:relative,query:input.query||'',sort:input.sort,qualification:catalog.qualification+' Unobserved filesystem dates/sizes remain unknown.'}),canLoadMoreMetadata:catalog.can_load_more};
   });
-  register('knowledge-catalog',input=>{const {root,relative}=resource(input);return (root==='mac'?macGraph:noteGraph).catalog({root,path:relative,refresh:Boolean(input.refresh),more:Boolean(input.more),compact:Boolean(input.compact),quick:Boolean(input.quick),cacheOnly:Boolean(input.cacheOnly)});});
+  register('knowledge-catalog',input=>{const {root,relative}=resource(input);if(root==='local')return {items:[],qualification:'Local recovery folders have no knowledge catalog. Open the original files directly.'};return (root==='mac'?macGraph:noteGraph).catalog({root,path:relative,refresh:Boolean(input.refresh),more:Boolean(input.more),compact:Boolean(input.compact),quick:Boolean(input.quick),cacheOnly:Boolean(input.cacheOnly)});});
   register('history',input=>{const {root,relative}=resource(input);if(root==='mac')throw Error('Mac files retain local recovery journals; Main timeline does not cover this root.');return new WorkspaceHistory(remote,notes,noteGraph).read({...input,root,path:relative});});
   register('base-definition',async input=>{const {relative}=resource(input);if(!/\.base$/i.test(relative))throw Error('Choose a Base file.');return editBaseDefinition(input.text,input.viewIndex,input.changes);});
   register('offline', input => {
@@ -764,13 +1033,17 @@ async function start() {
   register('mutate', mutate); register('search', search);register('find',findFiles); register('enrich', enrich);
   register('note-review', input => { const {root,relative}=resource(input);return notes.review(root,relative); });
   register('note-resolve', input => notes.resolve(input.token,input.text));
+  register('note-recover-archived', input => {const {root,relative}=resource(input);return notes.recoverArchivedNote({...input,root,path:relative});});
+  register('note-keep-folder', input => notes.keepFolderHere(input));
   register('explain', input => { const { root, relative } = resource(input); return remote.json('explain', { root, path: relative }).then(result => result.data); });
   register('overview', async input => {
     const result=await operations.overview(input);
     if(input.section==='activity')result.items=chronological([...notes.activity(boxes.selection(input).root),...result.items]);
     return result;
   });
-  register('inspect', input => input.owner==='local'?notes.inspect(input.ref):operations.inspect(input));
+  register('inspect', input => {
+    return input.owner==='local'?notes.inspect(input.ref):operations.inspect(input);
+  });
   const lifecycle=notes.lifecycle;
   Object.assign(lifecycle,{checkDrafts:(relative,binding={root:'box'})=>{
     for(const [key]of drafts){const [root,p]=JSON.parse(key);if(root===binding.root&&(p===relative||p.startsWith(relative+'/')))throw Error('Save all project drafts before changing its lifecycle. Your drafts are preserved.');}
@@ -808,7 +1081,7 @@ async function start() {
   register('save', async input => {
     const { root, relative } = resource(input);
     if(root==='mac'){const result=await macBox.save(relative,input.text,input.base,input.binding_id);clearSavedDraft(drafts,root,input.binding_id,input.text);await persistDrafts();macGraph.invalidate('mac');return result;}
-    const replica = isBoxRef(root) ? notes.get(root, relative) : null;
+    const replica = isFilingRoot(root) ? notes.get(root, relative) : null;
     if (!replica || replica.id !== input.binding_id) throw new Error('Open an application-owned local note before saving. Legacy Obsidian copies are recovery-only; your draft is preserved.');
     const result = await notes.save(root,relative,input.text,input.base);
     clearSavedDraft(drafts,root,replica.id,input.text);
@@ -817,8 +1090,8 @@ async function start() {
   });
   register('draft', async input => {
     const { root, relative } = resource(input);
-    if (!(isBoxRef(root)||['local','mac'].includes(root)) || typeof input.text !== 'string' || Buffer.byteLength(input.text) > TEXT_LIMIT) throw new Error('Invalid local draft.');
-    const retained=isBoxRef(root)&&input.binding_id?notes.byID.get(input.binding_id):null;
+    if (!(isFilingRoot(root)||['local','mac'].includes(root)) || typeof input.text !== 'string' || Buffer.byteLength(input.text) > TEXT_LIMIT) throw new Error('Invalid local draft.');
+    const retained=isFilingRoot(root)&&input.binding_id?notes.byID.get(input.binding_id):null;
     if(retained&&retained.root!==root)throw Error('Draft identity belongs to a different Box. The saved draft is unchanged.');
     storeDraft(drafts,root,retained?.path||relative,{ text: input.text, base: input.base, savedAt: Date.now(), binding_id:retained?.id||(root==='mac'?input.binding_id:undefined) });
     await persistDrafts();
@@ -851,7 +1124,95 @@ async function start() {
   windowLifecycle=new WindowLifecycle({create:createWindow,flush:w=>w.webContents.executeJavaScript('window.beginRecovery?.() ?? window.flushWorkspace?.() ?? window.flushDraft?.()'),closed:w=>{
     if(window===w)window=null;dashboard.cancel();filenameController?.abort();interactiveSearch?.cancel();explorerWatch.setScopes([]);localWatcher?.close();clearTimeout(watchTimer);
   },failed:(w,error)=>{if(!w.isDestroyed()){void w.webContents.executeJavaScript('window.endRecovery?.()');dialog.showMessageBox(w,{type:'error',message:'Your draft could not be preserved. The window will stay open.',detail:error.message});}}});
+  captureLifecycle=new WindowLifecycle({
+    create:createCapture,
+    flush:flushCapture,
+    closed:w=>{if(capture===w)capture=null;},
+    failed:(w,error)=>dialog.showMessageBox(w,{type:'error',message:'Your capture could not be saved.',detail:error.message})
+  });
+  if (process.platform==='darwin' && !globalShortcut.register(captureShortcut,toggleCapture)) {
+    console.warn('Inbox shortcut unavailable; use View > Inbox.');
+  }
   await windowLifecycle.open();
+}
+
+// Escape, quit and the updater can all arrive during the same close.
+// Share the pending save, never ask a closing renderer for a second one.
+let captureSave;
+function flushCapture(panel=capture) {
+  if (!panel || panel.isDestroyed()) return;
+  if (captureSave?.panel!==panel) {
+    const saved=panel.webContents.executeJavaScript('window.beginRecovery?.()')
+      .catch(error=>{if(captureSave?.panel===panel)captureSave=null;throw error;});
+    captureSave={panel,saved};
+  }
+  return captureSave.saved;
+}
+
+function resumeCapture() {
+  captureSave=null;
+  if (capture && !capture.isDestroyed()) return capture.webContents.executeJavaScript('window.endRecovery?.()');
+}
+
+function toggleCapture(){
+  if (quitting||closingRuntime||recoveryActive) return;
+  if (capture?.isVisible()) capture.close();
+  else void openCapture();
+}
+
+async function openCapture(){
+  if (quitting||closingRuntime||recoveryActive) return;
+  const existing=capture;
+  const panel=await captureLifecycle.open();
+  if (existing===panel) panel.webContents.send('workspace:event',{type:'write'});
+}
+
+let captureWidth = 790;
+const taskExpansion = 408;
+function sizeCapture(panel,open) {
+  const before=panel.getBounds();
+  const area=screen.getDisplayMatching(before).workArea;
+  const change=Boolean(open)!==Boolean(panel.joined);
+  if (change) {
+    panel.joined=open;
+    panel.setIgnoreMouseEvents(false);
+    panel.setMinimumSize(open?Math.min(area.width,820):520,open?300:80);
+  }
+  const width=change?Math.min(area.width,captureWidth+(open?taskExpansion:0)):before.width;
+  const auto=Math.min(area.height,Math.max(open?342:80,panel.naturalHeight||80));
+  const height=Math.min(area.height,Math.max(panel.manualHeight||0,Math.min(auto,Math.max(open?342:80,area.y+area.height-before.y))));
+  const x=change ? area.x+Math.round((area.width-width)/2)
+    : Math.max(area.x,Math.min(area.x+area.width-width,before.x));
+  const y=Math.max(area.y,Math.min(area.y+area.height-height,before.y));
+  if (change || before.height!==height) panel.setBounds({x,y,width,height});
+  return {dx:before.x-panel.getBounds().x};
+}
+function createCapture(){
+  const area=screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const width=Math.min(captureWidth,area.width),height=80;
+  const panel=capture=new BrowserWindow({
+    // Take keyboard focus without activating Loom over the user's other app.
+    ...(process.platform==='darwin'?{type:'panel'}:{}),
+    x:Math.round(area.x+(area.width-width)/2),y:Math.round(area.y+(area.height-height)*.30),
+    width,height,minWidth:520,minHeight:80,frame:false,resizable:true,show:false,alwaysOnTop:true,fullscreenable:false,
+    transparent:true,hasShadow:false,backgroundColor:'#00000000',title:'Inbox',
+    webPreferences:{preload:path.join(directory,'capture-preload.cjs'),contextIsolation:true,sandbox:true,nodeIntegration:false}
+  });
+  if (process.platform==='darwin') panel.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true,skipTransformProcessType:true});
+  panel.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+  panel.webContents.on('will-navigate',event=>event.preventDefault());
+  panel.on('will-resize',(_,bounds)=>{
+    if (bounds.height!==panel.getBounds().height) {
+      panel.manualHeight=bounds.height;
+      panel.webContents.send('workspace:event',{type:'manual-height',height:bounds.height});
+    }
+  });
+  panel.on('resize',()=>{
+    if (!panel.joined) captureWidth=panel.getSize()[0];
+  });
+  panel.on('focus',()=>void inbox.pump());
+  panel.loadFile(captureFile).catch(error=>{panel.destroy();dialog.showErrorBox('Could not open Inbox',error.message);});
+  return panel;
 }
 
 function createWindow(){
@@ -862,17 +1223,19 @@ function createWindow(){
   });
   current.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   current.webContents.on('did-finish-load',()=>{current.webContents.setZoomFactor(interfaceZoom.factor);if(process.platform==='darwin')current.setWindowButtonPosition({x:12,y:Math.round(Math.max(42,42*interfaceZoom.factor)/2-7)});});
-  current.on('focus',()=>explorerWatch?.reconnect());
+  current.on('focus',()=>{explorerWatch?.reconnect();void inbox?.pump();});
   current.webContents.on('before-input-event',(event,input)=>{const action=zoomShortcut(input);if(action){event.preventDefault();void interfaceZoom.change(action,current.webContents).catch(error=>emit('interface-zoom',{factor:interfaceZoom.factor,error:error.message}));}});
-  for(const event of ['minimize','hide'])current.on(event,()=>{dashboard.cancel();current.webContents.send('workspace:event',{kind:'dashboard-visibility',visible:false});});
-  for(const event of ['restore','show'])current.on(event,()=>current.webContents.send('workspace:event',{kind:'dashboard-visibility',visible:true}));
+  for(const event of ['minimize','hide'])current.on(event,()=>{explorerWatch?.refreshApplications();dashboard.cancel();current.webContents.send('workspace:event',{kind:'dashboard-visibility',visible:false});});
+  for(const event of ['restore','show'])current.on(event,()=>{explorerWatch?.refreshApplications();current.webContents.send('workspace:event',{kind:'dashboard-visibility',visible:true});});
   current.webContents.on('will-navigate', event => event.preventDefault());
   current.webContents.on('will-attach-webview', event => event.preventDefault());
   current.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: 'Loom', submenu: [{ role: 'about' }, {label:'Settings...',accelerator:'CmdOrCtrl+,',click:()=>emit('settings',{})}, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { type: 'separator' }, { role: 'quit' }] },
     { label: 'Edit', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
-    { label: 'View', submenu: [{ label: 'Command Palette', accelerator: 'CmdOrCtrl+P', click: () => emit('palette', {}) }, {type:'separator'},
+    { label: 'View', submenu: [
+      {label:'Inbox',accelerator:globalShortcut.isRegistered(captureShortcut)?captureShortcut:'CmdOrCtrl+Shift+I',click:toggleCapture},
+      { label: 'Command Palette', accelerator: 'CmdOrCtrl+P', click: () => emit('palette', {}) }, {type:'separator'},
       ...[['Zoom In','CmdOrCtrl+Plus','in'],['Zoom Out','CmdOrCtrl+-','out'],['Actual Size','CmdOrCtrl+0','reset']].map(([label,accelerator,action])=>({label,accelerator,click:()=>interfaceZoom.change(action,current.webContents).catch(error=>emit('interface-zoom',{factor:interfaceZoom.factor,error:error.message}))})),
       {type:'separator'},{ role: 'toggleDevTools' }, { role: 'togglefullscreen' }] },
   ]));
@@ -884,6 +1247,7 @@ function createWindow(){
 let quitting = false;
 async function drainRuntime(){
   if(recoveryActive)throw Error('Wait for the active recovery capture before closing.');
+  await flushCapture();
   const flushed=window&&!window.isDestroyed()?await window.webContents.executeJavaScript('window.beginRecovery?.() ?? window.flushWorkspace?.() ?? window.flushDraft?.()'):true;
   if(flushed===false)throw Error('Local drafts could not be fully preserved.');
   closingRuntime=true;
@@ -892,7 +1256,7 @@ async function drainRuntime(){
   await Promise.allSettled([...activeHandlers].filter(work=>activeHandlerNames.get(work)!=='updates'));
   clearTimeout(watchTimer);localWatcher?.close();
   explorerWatch?.close();
-  await recoveryServer?.close();await uploads?.close();await offlineFolders?.close();await selections?.close();
+  await recoveryServer?.close();await inbox?.running;await uploads?.close();await offlineFolders?.close();await selections?.close();
   await macBox?.close();await Promise.all([cache?.persist(),notes?.close()]);await noteEvents;await draftWrites;
   await nativeOwner?.close();await remote?.close();if(socketDirectory)await rm(socketDirectory,{recursive:true,force:true});
 }
@@ -900,7 +1264,8 @@ const activateWindow=()=>{void Promise.resolve(starting).then(()=>{if(!quitting)
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', activateWindow);
-  app.on('activate',activateWindow);
+  app.on('activate',()=>{if(!capture)activateWindow();});
+  app.on('will-quit',()=>globalShortcut.unregisterAll());
   starting=app.whenReady().then(start);starting.catch(error => { console.error(error); app.quit(); });
   app.on('window-all-closed', () => {if(process.platform!=='darwin')app.quit();});
   process.on('SIGTERM', () => app.quit());
@@ -909,10 +1274,11 @@ else {
     if (quitting) return;
     event.preventDefault();
     quitting = true;
-    drainRuntime().then(()=>{windowLifecycle?.allowClose();app.quit();})
+    drainRuntime().then(()=>{windowLifecycle?.allowClose();captureLifecycle?.allowClose();app.quit();})
       .catch(error => {
         quitting = false;
         closingRuntime=false;void window?.webContents.executeJavaScript('window.endRecovery?.()');
+        void resumeCapture();
         if (window && !window.isDestroyed()) dialog.showMessageBox(window, { type: 'error', message: 'The app stayed open to preserve your draft.', detail: error.message });
         else { console.error(error.message); app.quit(); }
       });

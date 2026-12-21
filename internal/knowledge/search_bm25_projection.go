@@ -9,8 +9,9 @@ const NotesSearchBackendNative = "native"
 const NotesSearchBackendBM25 = "pg_search"
 const notesPGSearchVersion = "0.25.11"
 
-// Only the explicitly selected backend builds its derived index. Extension
-// provisioning belongs to the host, not the unprivileged search service.
+// PrepareNotesSearchBackend is the explicit provisioning path for the legacy
+// derived index. Extension provisioning belongs to the host. Startup and reads
+// must not call this method.
 func (s *Service) PrepareNotesSearchBackend(ctx context.Context) error {
 	if s.notesSearchBackend == "" || s.notesSearchBackend == NotesSearchBackendNative {
 		return nil

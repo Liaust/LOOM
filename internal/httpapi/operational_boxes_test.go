@@ -38,7 +38,7 @@ func operationalBoxes() boxregistry.Catalog {
 func TestOperationalRoutesBindSelectionBeforeOwnersAndIdempotency(t *testing.T) {
 	catalog := operationalBoxes()
 	s := Server{services: Services{Boxes: &catalog}}
-	for _, route := range []string{"/v1/jobs", "/v1/jobs/job_one/logs", "/v1/jobs/overview", "/v1/schedules/overview", "/v1/schedules/hermes", "/v1/schedules/hermes/workspace", "/v1/schedules/schedule_one/pause", "/v1/schedule-fires/fire_one", "/v1/automations/one", "/v1/invocations/one", "/v1/scripts/source/run"} {
+	for _, route := range []string{"/v1/jobs", "/v1/jobs/job_one/logs", "/v1/jobs/overview", "/v1/schedules/overview", "/v1/schedules/hermes", "/v1/schedules/hermes/workspace", "/v1/schedules/schedule_one/pause", "/v1/schedule-fires/fire_one", "/v1/automations/one", "/v1/invocations/one"} {
 		r := httptest.NewRequest("POST", route+"?box=company", nil)
 		out := httptest.NewRecorder()
 		called := false

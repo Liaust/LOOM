@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Run inventory once as root while the R009 transient unit is healthy.
+set -euo pipefail
+shopt -s inherit_errexit
+umask 077
+export LC_ALL=C
+
+volume_names=(bz-pg-data bz-redis-data bz-media-data bz-git-data bz-state)
+key_names=(POSTGRES_PASSWORD REDISCLI_AUTH BUZZ_RELAY_PRIVATE_KEY BUZZ_GIT_HOOK_HMAC_SECRET
+           BUZZ_S3_ACCESS_KEY BUZZ_S3_SECRET_KEY owner.pem)
+
+die() { printf 'Buzz continuity: %s\n' "$1" >&2; exit 1; }
+
+expect() {
+  local actual
+  actual=$(stat -c '%u:%a:%F' -- "$1" 2>/dev/null) || die "could not inspect path: $1"
+  [[ $actual == "$2" ]] || die "unexpected path owner, mode or type: $1"
+}
+
+identity() {
+  local path=$1 kind=$2 metadata fsid
+  metadata=$(stat -c '%u:%g:%a:%i:%F' -- "$path" 2>/dev/null) || die "missing state: $path"
+  [[ $metadata == *":$kind" ]] || die "unexpected path type: $path"
+  fsid=$(stat -f -c '%i' -- "$path") || die "could not identify filesystem: $path"
+  printf '%s %s %s\n' "$path" "$fsid" "$metadata"
+}
+
+fingerprint() {
+  local digest
+  [[ -f $1 && ! -L $1 && -s $1 ]] || die "missing or empty state file: $1"
+  digest=$(sha256sum -- "$1") || die "could not fingerprint state file: $1"
+  printf '%s %s\n' "$1" "${digest%% *}"
+}
+
+check_redis_aof() {
+  local dir=$1 contents tag name seq number type kind extra base=0 incremental=0
+  local manifest=$dir/appendonly.aof.manifest
+  [[ -f $manifest && ! -L $manifest && -s $manifest ]] || die "missing Redis AOF manifest"
+  contents=$(cat -- "$manifest") || die "could not read Redis AOF manifest"
+  while read -r tag name seq number type kind extra; do
+    [[ $tag == file && $seq == seq && $number =~ ^[0-9]+$ && $type == type && -z $extra ]] ||
+      die "invalid Redis AOF manifest entry"
+    case $kind in
+      b) [[ $name =~ ^appendonly\.aof\.[0-9]+\.base\.(rdb|aof)$ ]] || die "invalid Redis base file"
+         [[ -s $dir/$name ]] || die "empty Redis base file"
+         ((base += 1)) ;;
+      i) [[ $name =~ ^appendonly\.aof\.[0-9]+\.incr\.aof$ ]] || die "invalid Redis incremental file"
+         ((incremental += 1)) ;;
+      *) die "unexpected Redis AOF entry type" ;;
+    esac
+    [[ -f $dir/$name && ! -L $dir/$name ]] || die "missing Redis AOF segment"
+  done <<< "$contents"
+  [[ $base == 1 && $incremental -ge 1 ]] || die "incomplete Redis AOF"
+}
+
+snapshot() {
+  local state=$1 uid=$2 dir volume key legacy_db
+  local overlay=$state/overlay
+  expect "$state" "$uid:700:directory"
+  expect "$state/home" "$uid:700:directory"
+  expect "$state/home/.config" "$uid:700:directory"
+  expect "$state/home/.config/containers" "$uid:700:directory"
+  expect "$state/download" "$uid:700:directory"
+  expect "$state/keys" "$uid:700:directory"
+  printf 'loom-buzz-continuity-v1 uid=%s\n' "$uid"
+  for dir in "$state" "$state/home" "$state/home/.config" "$state/home/.config/containers" \
+      "$state/download" "$state/keys" "$overlay" "$overlay/overlay" "$overlay/libpod" "$overlay/volumes"; do
+    identity "$dir" directory
+  done
+  expect "$overlay/overlay" "$uid:700:directory"
+  expect "$overlay/libpod" "$uid:700:directory"
+  for legacy_db in "$overlay/libpod/sqlite_state.db" "$overlay/libpod/bolt_state.db"; do
+    [[ ! -e $legacy_db && ! -L $legacy_db ]] || die "unexpected alternate Podman state database"
+  done
+  identity "$overlay/db.sql" 'regular file'
+  [[ -s $overlay/db.sql ]] || die "empty Podman state database"
+  for volume in "${volume_names[@]}"; do
+    identity "$overlay/volumes/$volume" directory
+    identity "$overlay/volumes/$volume/_data" directory
+  done
+
+  local pg=$overlay/volumes/bz-pg-data/_data/pgdata
+  local redis=$overlay/volumes/bz-redis-data/_data/appendonlydir
+  local silo=$overlay/volumes/bz-media-data/_data/.minio.sys
+  identity "$pg" directory
+  identity "$pg/global" directory
+  identity "$pg/global/pg_control" 'regular file'
+  [[ -s $pg/global/pg_control ]] || die "empty PostgreSQL control file"
+  fingerprint "$pg/PG_VERSION"
+  identity "$redis" directory
+  check_redis_aof "$redis"
+  identity "$silo" directory
+  fingerprint "$silo/format.json"
+  for key in "${key_names[@]}"; do
+    expect "$state/keys/$key" "$uid:600:regular file"
+    fingerprint "$state/keys/$key"
+  done
+  printf 'end\n'
+}
+
+verify_snapshot() {
+  local observed
+  observed=$(snapshot "$1" "$2") || die "retained state inventory is incomplete"
+  printf '%s\n' "$observed" | cmp -s -- "$3" - || die "retained state differs from the trusted receipt"
+}
+
+healthy_preview() {
+  local uid=$1 runtime=/run/loom-buzz-v2 pid transient user
+  local unit=loom-buzz-v2.service
+  systemctl is-active --quiet "$unit" || die "R009 unit is not active"
+  transient=$(systemctl show -p Transient --value "$unit") || die "could not confirm transient unit state"
+  user=$(systemctl show -p User --value "$unit") || die "could not confirm transient unit owner"
+  [[ $transient == yes && $user == "$uid" ]] || die "expected the transient R009 unit and its original user"
+  expect "$runtime" "$uid:700:directory"
+  expect "$runtime/relay.pid" "$uid:600:regular file"
+  read -r pid < "$runtime/relay.pid" || die "could not read the recorded relay PID"
+  [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+    grep -Fxq '0::/system.slice/loom-buzz-v2.service' "/proc/$pid/cgroup" || die "relay PID is outside the R009 unit"
+  nsenter --target "$pid" --net -- curl -q --noproxy '*' --max-time 3 --fail --silent \
+    http://127.0.0.1:8080/_readiness >/dev/null || die "R009 relay is not ready"
+  printf '%s\n' "$pid"
+}
+
+capture_inventory() {
+  local before after observed
+  before=$(healthy_preview "$2") || die "could not confirm R009 readiness before inventory"
+  observed=$(snapshot "$1" "$2") || die "retained state inventory is incomplete"
+  after=$(healthy_preview "$2") || die "could not confirm R009 readiness after inventory"
+  [[ $before == "$after" ]] || die "R009 relay changed during inventory"
+  printf '%s\n' "$observed"
+}
+
+main() {
+  [[ $# == 2 && $1 =~ ^(check|inventory|verify)$ && $2 =~ ^[1-9][0-9]*$ && $EUID == 0 ]] ||
+    die "usage as root: loom-buzz-continuity check|inventory|verify OWNER_UID"
+  local state=/var/lib/loom-buzz-v2 root=/var/lib/loom-buzz-continuity uid=$2 observed temporary
+  local receipt=$root/receipt
+  expect /var '0:755:directory'
+  expect /var/lib '0:755:directory'
+  if [[ $1 == verify ]]; then
+    expect "$root" '0:700:directory'
+    expect "$receipt" '0:400:regular file'
+    verify_snapshot "$state" "$uid" "$receipt"
+    return
+  fi
+
+  if [[ -e $root || -L $root ]]; then
+    expect "$root" '0:700:directory'
+    [[ ! -e $receipt && ! -L $receipt ]] || die "a continuity receipt already exists"
+  fi
+  observed=$(capture_inventory "$state" "$uid") || die "could not capture a healthy R009 inventory"
+  if [[ $1 == check ]]; then
+    printf 'R009 continuity inventory is readable\n'
+    return
+  fi
+
+  if [[ ! -e $root && ! -L $root ]]; then mkdir -m 0700 -- "$root"; fi
+  expect "$root" '0:700:directory'
+  [[ ! -e $receipt && ! -L $receipt ]] || die "a continuity receipt already exists"
+  temporary=$(mktemp "$root/.receipt.XXXXXXXX") || die "could not create receipt staging file"
+  trap 'rm -f -- "$temporary"' EXIT
+  printf '%s\n' "$observed" > "$temporary" || die "could not write receipt"
+  chmod 0400 -- "$temporary" || die "could not protect receipt"
+  ln -T -- "$temporary" "$receipt" || die "could not install a new continuity receipt"
+  rm -f -- "$temporary"
+  trap - EXIT
+  printf 'R009 continuity receipt recorded\n'
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

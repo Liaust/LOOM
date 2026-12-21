@@ -303,9 +303,18 @@ func (s WorkspaceMoveService) ApplyRestore(ctx context.Context, plan WorkspaceAr
 
 func (s WorkspaceMoveService) InspectOperation(ctx context.Context, operationID string) (WorkspaceArchiveInspection, error) {
 	record, plan, err := s.loadOperationPlan(ctx, operationID)
+	if errors.Is(err, ErrWorkspaceArchiveNotCommitted) {
+		// Project restore recovery distinguishes an absent workspace operation
+		// from a failed inspection using this historical error.
+		return WorkspaceArchiveInspection{}, fmt.Errorf("workspace operation %q was not found", operationID)
+	}
 	if err != nil {
 		return WorkspaceArchiveInspection{}, err
 	}
+	return s.inspectOperation(ctx, record, plan)
+}
+
+func (s WorkspaceMoveService) inspectOperation(ctx context.Context, record storagecatalog.WorkspaceArchiveJournalRecord, plan WorkspaceArchivePlan) (WorkspaceArchiveInspection, error) {
 	if plan.OperationKind == WorkspaceOperationRestore {
 		return s.inspectRestoreJournal(ctx, record, plan)
 	}
@@ -319,6 +328,9 @@ func (s WorkspaceMoveService) RecoverOperation(ctx context.Context, operationID 
 	record, plan, err := s.loadOperationPlan(ctx, operationID)
 	if err != nil {
 		return WorkspaceArchiveInspection{}, err
+	}
+	if record.IntentCommittedAt == nil {
+		return WorkspaceArchiveInspection{}, ErrWorkspaceArchiveNotCommitted
 	}
 	if plan.OperationKind == WorkspaceOperationRestore {
 		journal, ok := s.Journal.(WorkspaceRestoreJournal)
@@ -397,7 +409,7 @@ func (s WorkspaceMoveService) loadOperationPlan(ctx context.Context, operationID
 		return storagecatalog.WorkspaceArchiveJournalRecord{}, WorkspaceArchivePlan{}, err
 	}
 	if !exists {
-		return storagecatalog.WorkspaceArchiveJournalRecord{}, WorkspaceArchivePlan{}, fmt.Errorf("workspace operation %q was not found", operationID)
+		return storagecatalog.WorkspaceArchiveJournalRecord{}, WorkspaceArchivePlan{}, ErrWorkspaceArchiveNotCommitted
 	}
 	plan, err := decodeJournalPlan(record)
 	return record, plan, err

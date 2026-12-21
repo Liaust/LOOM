@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -45,7 +46,7 @@ func TestCloudRestoreDrillEndpointRejectsAuthorityAndMalformedRequests(t *testin
 			assertCloudRestoreError(t, res, test.code)
 		})
 	}
-	for _, field := range []string{"state_dir", "to", "owner", "active_database", "provenance_owner", "provenance_active_database", "database_url", "provenance_database_url", "socket_path", "config", "keep", "keep_database", "runner", "restore_authority"} {
+	for _, field := range []string{"state_dir", "to", "owner", "active_database", "provenance_owner", "provenance_active_database", "database_url", "provenance_database_url", "migrations_dir", "MigrationsDir", "socket_path", "config", "keep", "keep_database", "runner", "restore_authority"} {
 		t.Run(field, func(t *testing.T) {
 			res := httptest.NewRecorder()
 			server.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/cloud/snapshot/restore-drill/live", strings.NewReader(`{"ref":"latest","`+field+`":"credential-MUST-NOT-LEAK"}`)))
@@ -82,9 +83,14 @@ func TestCloudRestoreDrillEndpointEnforcesExactConfigAndDisposableTargets(t *tes
 	}
 }
 
+func cloudRestoreTestDatabaseURL(database string) string {
+	return (&url.URL{Scheme: "postgresql", User: url.UserPassword("owner", "credential-MUST-NOT-LEAK"), Host: "localhost", Path: "/" + database}).String()
+}
+
 func cloudRestoreRuntimeConfig() config.Config {
 	return config.Config{
-		NodeID: "service-node", ProvenanceDBURL: "postgresql://owner:credential-MUST-NOT-LEAK@localhost/loom_provenance",
+		NodeID: "service-node", ProvenanceDBURL: cloudRestoreTestDatabaseURL("loom_provenance"),
+		MigrationsDir:              "/fixture/private-core-migrations",
 		RestoreOperationalDatabase: "loom_main", RestoreOperationalOwner: "loom",
 		RestoreProvenanceDatabase: "loom_provenance", RestoreProvenanceOwner: "loom_provenance",
 		RestoreAuthoritySocketPath:  "/tmp/disposable-restore-authority.sock",
@@ -136,6 +142,9 @@ func TestCloudRestoreDrillEndpointUsesServiceContextAndPreservesSelectors(t *tes
 					if got.Config.Snapshots.Borg.Binary != "/fixture/borg-not-executed" || got.StateDir != loaded.Config.StateDir || got.ProvenanceDatabaseURL != runtimeConfig.ProvenanceDBURL || got.Owner != "loom" || got.ProvenanceOwner != "loom_provenance" || got.ActiveDatabase != "loom_main" || got.ProvenanceActiveDatabase != "loom_provenance" {
 						t.Fatal("restore did not use exact service configuration")
 					}
+					if got.MigrationsDir != runtimeConfig.MigrationsDir {
+						t.Fatal("restore did not use the service's migration inventory")
+					}
 					if got.KeepDatabase || got.Runner != nil || got.ProvenanceRestore != nil || (got.RestoreAuthority == nil) != dryRun {
 						t.Fatal("restore authority/cleanup wiring changed")
 					}
@@ -149,8 +158,8 @@ func TestCloudRestoreDrillEndpointUsesServiceContextAndPreservesSelectors(t *tes
 				if res.Code != http.StatusOK || calls != 1 {
 					t.Fatalf("status=%d calls=%d body=%s", res.Code, calls, res.Body.String())
 				}
-				if strings.Contains(res.Body.String(), "credential-MUST-NOT-LEAK") {
-					t.Fatal("service connection leaked")
+				if strings.Contains(res.Body.String(), "credential-MUST-NOT-LEAK") || strings.Contains(res.Body.String(), runtimeConfig.MigrationsDir) {
+					t.Fatal("private service configuration leaked")
 				}
 			})
 		}
@@ -160,7 +169,7 @@ func TestCloudRestoreDrillEndpointUsesServiceContextAndPreservesSelectors(t *tes
 func TestCloudRestoreDrillEndpointPreservesTypedFailureAndCancellationWithoutSecrets(t *testing.T) {
 	t.Parallel()
 	configPath := writeBorgCloudConfig(t, "/fixture/borg-not-executed")
-	secret := "postgresql://owner:credential-MUST-NOT-LEAK@localhost/database /private/staging/dump"
+	secret := cloudRestoreTestDatabaseURL("database") + " /private/staging/dump"
 	typed := loomerrors.Wrap("backup.restore_authority.database_create_failed", "backup", "loom_restore_drill_exact", "Strict restore authority failed at the database_create stage.", errors.New(secret))
 	for _, failure := range []error{fmt.Errorf("wrapped: %w", typed), errors.New(secret)} {
 		var logs bytes.Buffer

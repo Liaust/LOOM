@@ -39,6 +39,11 @@ func knowledgeSourcePolicyAndSearch(object KnowledgeObject) (*projectcontracts.K
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %s", ErrInvalid, err)
 	}
+	return resolveKnowledgeSourcePolicy(object, metadata.Root.RelativePath, policy)
+}
+
+// resolveKnowledgeSourcePolicy applies path rules to a freshly decoded policy.
+func resolveKnowledgeSourcePolicy(object KnowledgeObject, base string, policy projectcontracts.KnowledgeSourcePolicy) (*projectcontracts.KnowledgeSourcePolicy, string, error) {
 	if p := policy.Processing; p != nil {
 		if len(p.Paths) > 0 {
 			matched, _ := watchedroots.MatchAny(p.Paths, object.RelativePath)
@@ -53,7 +58,7 @@ func knowledgeSourcePolicyAndSearch(object KnowledgeObject) (*projectcontracts.K
 	}
 	search := ""
 	if policy.Files != nil {
-		base, relative := metadata.Root.RelativePath, object.RelativePath
+		relative := object.RelativePath
 		if !fs.ValidPath(base) || !fs.ValidPath(relative) || strings.ContainsAny(base+relative, "\\\x00") {
 			return nil, "", fmt.Errorf("%w: files.rules requires canonical source_root.root_relative_path and object.relative_path", ErrInvalid)
 		}

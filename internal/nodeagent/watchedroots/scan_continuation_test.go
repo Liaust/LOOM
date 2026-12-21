@@ -20,7 +20,7 @@ func TestAutomaticInventoryBudgetContinuesInsteadOfRestarting(t *testing.T) {
 	root := testScanRoot(t, rootDir, RootConfig{RootKey: "notes", SafeRootKey: "slice09",
 		Include: []string{"**/*"}, Scan: ScanConfig{MaxFilesPerRun: 1, StabilityWindow: "0s"}})
 	store := NewStore(t.TempDir())
-	var previous string
+	var previous int64
 	complete := false
 	for i := 0; i < 8; i++ {
 		result, err := Reconcile(t.Context(), store, ScanRequest{Mode: ScanModeAuto, Root: root})
@@ -32,10 +32,11 @@ func TestAutomaticInventoryBudgetContinuesInsteadOfRestarting(t *testing.T) {
 			complete = cp.LastFullRescanAt != nil
 			break
 		}
-		if cp.LastFullRescanAt != nil || cp.FullScanAfter == previous {
+		steps := result.Persistence["scan_progress_steps"]
+		if cp.LastFullRescanAt != nil || steps <= previous || result.Counts.Files > 1 {
 			t.Fatal("partial sweep invented completion or repeated its prefix", cp)
 		}
-		previous = cp.FullScanAfter
+		previous = steps
 	}
 	if !complete {
 		t.Fatal("bounded automatic inventory never completed")

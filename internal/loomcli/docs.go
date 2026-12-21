@@ -14,14 +14,15 @@ import (
 func newDocsCommand(opts *options) *cobra.Command {
 	docsDir := ""
 	cmd := &cobra.Command{
-		Use:   "docs",
-		Short: "Search and inspect release-matched LOOM documentation",
+		Use:     "docs",
+		Short:   "Read the documentation shipped for this release",
+		Example: "  loom docs search backup\n  loom docs show \"Backup Restore And Drills\"",
 	}
 	cmd.PersistentFlags().StringVar(&docsDir, "docs-dir", "", "documentation root override")
 	cmd.AddCommand(newDocsStatusCommand(opts, &docsDir))
 	cmd.AddCommand(newDocsSearchCommand(opts, &docsDir))
-	cmd.AddCommand(newDocsInspectCommand(opts, &docsDir))
-	cmd.AddCommand(newDocsRelatedCommand(opts, &docsDir))
+	cmd.AddCommand(newDocsInspectCommand(opts, &docsDir, true))
+	addCLICompatibility(cmd, newDocsInspectCommand(opts, &docsDir, false), newDocsRelatedCommand(opts, &docsDir))
 	return cmd
 }
 
@@ -93,11 +94,17 @@ func newDocsSearchCommand(opts *options, docsDir *string) *cobra.Command {
 	cmd.Flags().StringVar(&filters.Tag, "tag", "", "filter by exact tag")
 	cmd.Flags().StringVar(&filters.Audience, "audience", "", "filter by exact audience")
 	cmd.Flags().StringVar(&filters.Status, "status", "", "filter by exact document status")
-	cmd.Flags().IntVar(&filters.Limit, "limit", 10, "maximum number of results (1-100)")
+	cmd.Flags().IntVar(&filters.Limit, "limit", 25, "maximum number of results (1-100)")
+	describeCLIOperation[loomdocs.SearchResponse](cmd, false, "safe", "cli.command_failed")
 	return cmd
 }
 
-func newDocsInspectCommand(opts *options, docsDir *string) *cobra.Command {
+type docsShowResult struct {
+	loomdocs.Inspection
+	Related []loomdocs.RelatedDocument `json:"related"`
+}
+
+func newDocsInspectCommand(opts *options, docsDir *string, show bool) *cobra.Command {
 	heading := ""
 	maxChars := 12000
 	cmd := &cobra.Command{
@@ -113,7 +120,17 @@ func newDocsInspectCommand(opts *options, docsDir *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			var related []loomdocs.RelatedDocument
+			if show {
+				related, err = loomdocs.Related(corpus, inspection.RelativePath)
+				if err != nil {
+					return err
+				}
+			}
 			if opts.jsonOutput {
+				if show {
+					return writeCLISuccess(cmd, opts, docsShowResult{inspection, related})
+				}
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(inspection)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s (%s, %s)\n", inspection.Title, inspection.RelativePath, inspection.Status)
@@ -128,8 +145,15 @@ func newDocsInspectCommand(opts *options, docsDir *string) *cobra.Command {
 			if inspection.Truncated {
 				fmt.Fprintf(cmd.OutOrStdout(), "\n[truncated at %d characters]\n", maxChars)
 			}
+			for _, link := range related {
+				fmt.Fprintln(cmd.OutOrStdout(), "Related:", link.RelativePath)
+			}
 			return nil
 		},
+	}
+	if show {
+		cmd.Use = "show <title-alias-or-path>"
+		describeCLIOperation[docsShowResult](cmd, false, "safe", "cli.command_failed")
 	}
 	cmd.Flags().StringVar(&heading, "heading", "", "inspect one exact heading")
 	cmd.Flags().IntVar(&maxChars, "max-chars", 12000, "maximum Unicode characters to return")

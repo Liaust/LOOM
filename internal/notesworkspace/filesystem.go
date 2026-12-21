@@ -132,6 +132,13 @@ func readAt(parent *os.File, name string) ([]byte, bool, error) {
 }
 
 func readBytesAt(parent *os.File, name string, limit int64) ([]byte, bool, error) {
+	return readBytesWithIdentityAt(parent, name, limit, nil)
+}
+
+func readBytesWithIdentityAt(parent *os.File, name string, limit int64, witness *inodeIdentity) ([]byte, bool, error) {
+	if witness != nil {
+		*witness = inodeIdentity{}
+	}
 	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) {
 		return nil, false, nil
@@ -166,6 +173,13 @@ func readBytesAt(parent *os.File, name string, limit int64) ([]byte, bool, error
 	if int64(len(b)) > limit {
 		return nil, false, ErrReferenceOnly
 	}
+	if witness != nil {
+		*witness = inodeIdentity{Device: uint64(stat.Dev), Inode: stat.Ino}
+		actual, present, err := inodeAt(parent, name)
+		if err != nil || !present || actual != *witness {
+			return nil, false, fmt.Errorf("source changed during read")
+		}
+	}
 	return b, true, nil
 }
 func readSource(d *sourceDirectory, name string) ([]byte, bool, error) {
@@ -173,6 +187,16 @@ func readSource(d *sourceDirectory, name string) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	return readAt(d.current(), name)
+}
+func readSourceWithIdentity(d *sourceDirectory, name string, witness *inodeIdentity) ([]byte, bool, error) {
+	if err := d.check(); err != nil {
+		return nil, false, err
+	}
+	b, exists, err := readBytesWithIdentityAt(d.current(), name, MaxContentBytes, witness)
+	if err == nil {
+		err = validateContent(b)
+	}
+	return b, exists, err
 }
 func writeAt(parent *os.File, name string, content []byte) error {
 	return writeAtMode(parent, name, content, 0600)
@@ -312,7 +336,8 @@ func publish(ctx context.Context, store Store, parent *sourceDirectory, name str
 	if err := ctx.Err(); err != nil {
 		return op, err
 	}
-	current, exists, err := readSource(parent, name)
+	var currentIdentity, displacedIdentity inodeIdentity
+	current, exists, err := readSourceWithIdentity(parent, name, &currentIdentity)
 	if err != nil {
 		return op, err
 	}
@@ -339,7 +364,11 @@ func publish(ctx context.Context, store Store, parent *sourceDirectory, name str
 		}
 	}
 	if journal == nil {
+		if !op.Base.matchesTextIdentity(currentIdentity) {
+			return finishConflict(ctx, store, parent, name, nil, op, current, exists)
+		}
 		if exists && bytes.Equal(current, op.Request.Content) {
+			op.PublicationIdentity = &currentIdentity
 			op.State, op.Reason = Accepted, "already equals proposal"
 			return op, nil
 		}
@@ -355,13 +384,24 @@ func publish(ctx context.Context, store Store, parent *sourceDirectory, name str
 			return op, err
 		}
 	}
-	displaced, detached, err := readAt(journal, "displaced")
+	displaced, detached, err := readBytesWithIdentityAt(journal, "displaced", MaxContentBytes, &displacedIdentity)
+	if err == nil {
+		err = validateContent(displaced)
+	}
 	if err != nil {
 		return op, err
 	}
+	if op.PublicationIdentity != nil && exists && currentIdentity == *op.PublicationIdentity && bytes.Equal(current, op.Request.Content) {
+		op.State, op.Reason = Accepted, "published"
+		return op, nil
+	}
 
 	if !detached {
+		if !op.Base.matchesTextIdentity(currentIdentity) {
+			return finishConflict(ctx, store, parent, name, nil, op, current, exists)
+		}
 		if exists && bytes.Equal(current, op.Request.Content) {
+			op.PublicationIdentity = &currentIdentity
 			op.State, op.Reason = Accepted, "already equals proposal"
 			return op, nil
 		}
@@ -390,7 +430,10 @@ func publish(ctx context.Context, store Store, parent *sourceDirectory, name str
 			if err := journal.Sync(); err != nil {
 				return op, err
 			}
-			displaced, detached, err = readAt(journal, "displaced")
+			displaced, detached, err = readBytesWithIdentityAt(journal, "displaced", MaxContentBytes, &displacedIdentity)
+			if err == nil {
+				err = validateContent(displaced)
+			}
 			if err != nil {
 				// Cleanup returns even a raced non-text inode only to a vacant path.
 				return op, err
@@ -399,7 +442,7 @@ func publish(ctx context.Context, store Store, parent *sourceDirectory, name str
 	}
 	if detached {
 		op.RetainedHash = digest(displaced)
-		if !op.Base.Exists || !bytes.Equal(displaced, op.Base.Content) {
+		if !op.Base.Exists || !op.Base.matchesTextIdentity(displacedIdentity) || !bytes.Equal(displaced, op.Base.Content) {
 			return finishConflict(ctx, store, parent, name, journal, op, displaced, true)
 		}
 		op.Observed, op.ObservedExists = displaced, true
@@ -408,12 +451,13 @@ func publish(ctx context.Context, store Store, parent *sourceDirectory, name str
 		}
 	}
 	// Recovery may arrive after rename but before database acknowledgement.
-	current, exists, err = readSource(parent, name)
+	current, exists, err = readSourceWithIdentity(parent, name, &currentIdentity)
 	if err != nil {
 		return op, err
 	}
 	if exists {
-		if bytes.Equal(current, op.Request.Content) {
+		if op.Base.TextIdentity == nil && op.PublicationIdentity == nil && bytes.Equal(current, op.Request.Content) {
+			op.PublicationIdentity = &currentIdentity
 			op.State, op.Reason = Accepted, "published"
 			return op, nil
 		}
@@ -446,6 +490,17 @@ func publish(ctx context.Context, store Store, parent *sourceDirectory, name str
 	if err := parent.check(); err != nil {
 		return op, err
 	}
+	proposedIdentity, present, err := inodeAt(journal, "proposed")
+	if err != nil {
+		return op, err
+	}
+	if !present {
+		return op, fmt.Errorf("staged source publication is unavailable")
+	}
+	op.PublicationIdentity = &proposedIdentity
+	if err := store.SaveOperation(ctx, op); err != nil {
+		return op, err
+	}
 	err = renameNoReplace(int(journal.Fd()), "proposed", parent.fd(), name)
 	if errors.Is(err, unix.EEXIST) {
 		current, exists, readErr := readSource(parent, name)
@@ -464,11 +519,11 @@ func publish(ctx context.Context, store Store, parent *sourceDirectory, name str
 		return op, err
 	}
 	// A writer may have replaced our new path. Preserve it and report a conflict.
-	current, exists, err = readSource(parent, name)
+	current, exists, err = readSourceWithIdentity(parent, name, &currentIdentity)
 	if err != nil {
 		return op, err
 	}
-	if !exists || !bytes.Equal(current, op.Request.Content) {
+	if !exists || currentIdentity != proposedIdentity || !bytes.Equal(current, op.Request.Content) {
 		return finishConflict(ctx, store, parent, name, nil, op, current, exists)
 	}
 	op.State, op.Reason = Accepted, "published"

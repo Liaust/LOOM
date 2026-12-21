@@ -7,6 +7,9 @@ description: Inspect or operate LOOM Box, Lane, archive, storage, backup, retent
 
 Treat every non-fixture storage path as real user data. Determine ownership and
 custody before proposing a write, transfer, cleanup, restore, or deletion.
+Ordinary saves and moves do not need a storage operation or proof of backup.
+Use the original writable path or Files; respect protected and reserved paths,
+current access, and pending edits. Keep indexing and bulk transfers paused.
 
 ## Source-Of-Truth Order
 
@@ -19,13 +22,15 @@ custody before proposing a write, transfer, cleanup, restore, or deletion.
 6. Generated exports only as read-only representations of accepted state.
 
 Change canonical source or use the controlling LOOM command. Retained archives
-are readable custody, not generated exports. Do not move, overwrite or purge
-them directly; use typed archive/restore operations.
+are readable custody. Keep those bytes in place and use the exact recorded
+operation for an authorized recovery.
 
 ## Classify The Surface
 
 - **Box Notes/Topics/Library:** writable source controlled by Box policy.
-- **Project root:** writable project source controlled by project contracts.
+- **Project root:** ordinary source folder, optionally registered.
+- **Storage:** configured writable areas support normal file work; other
+  roots and retained originals keep their own restrictions.
 - **Lane:** explicit send-to-main custody staging.
 - **Main archive:** readable inactive custody, not an editable project source.
 - **Generated Notes/client vault:** local editable replica; saves route to its
@@ -35,19 +40,19 @@ them directly; use typed archive/restore operations.
 If classification is unclear, inspect paths and status without changing them.
 Main has no Box Dropzone or Lane; Mac Lane delivery ends in Main Imports.
 
-## Archive And Restore
+## Filing And Saved Recovery
 
-For projects use `loom project archive plan <ref>` and its exact reviewed
-apply/inspect/restore commands from the `manage-loom-projects` skill.
-For mapped generic workspaces use `loom storage workspace plan <kind>
-<object-id> <slug> --reason <reason>`; apply/restore-apply takes the saved plan
-and exact `--plan-digest` plus `--yes`. Inspect/recover uses its operation ID.
-Read archived files directly at the receipt's retained path when available;
-export is optional copying, not a prerequisite for reading. Restore preserves
-identity but leaves a project inactive. Explicit project reactivation does not
-start its services, watchers or paused schedules. Semantic decisions are not
-superseded merely because their source is archived. Physical custody receipts
-do not establish broader historical/as-of search support.
+Use Files for ordinary filing, or move an ordinary folder at its writable
+original. Keep custody, protection and pending edits with their owners. For a
+saved project archive or restore, resolve its exact receipt and use the
+retained owner's recovery runbook.
+
+For a saved workspace operation, use `loom storage workspace inspect "$operation_id"`.
+Resume only an authorized unfinished operation with the exact ID and saved
+reviewed digest using `loom storage workspace recover "$operation_id"
+--plan-digest "$saved_digest" --yes`. Preserve a restore fence until the owner
+accepts completion. Read archived files at the retained path when available.
+Treat copying, restoring and access changes as separate effects.
 
 ## Inspect, Plan, Apply, Verify
 
@@ -62,13 +67,9 @@ do not establish broader historical/as-of search support.
    supported, and source-side safe-to-delete state.
 6. Escalate ambiguity or failed convergence before retrying broadly.
 
-Lane content policy and transport are separate decisions. Preserve the
-reviewed `faithful`, `source_only`, or `exact` profile, and normally accept the
-automatic `file_tree` or `bundle_seed` choice. Do not force `--bundle` or
-`--no-bundle` without evidence from status or dry-run. A bundle tar and manifest
-are retry/safety artifacts under hidden Lane state, not retained user storage;
-verify main's extracted-file custody and catalog evidence before source-side
-cleanup.
+For retained Lane work, preserve the saved content policy, transport,
+manifest and acknowledgement. Resolve one transfer using its exact receipt
+and the native recovery owner before considering source-side cleanup.
 
 On success, expect only the current rename-based cleanup quarantine during its
 30-minute grace period. The redundant file-tree safety tree or bundle artifact
@@ -80,66 +81,20 @@ active, or cleanup-withheld recovery evidence. Inspect retained/protected byte
 diagnostics; large protected evidence requires retry, repair, or explicit
 operator cleanup, not automatic pruning.
 
-Read [storage commands and safety gates](references/storage-commands.md) before
-any mutation.
+Read [storage commands and safety gates](references/storage-commands.md)
+before custody transfers, cleanup, retention changes or recovery, not for an
+ordinary file edit or move.
 
 ## Protect A Folder
 
-Use the Portal's **Protect Folder** workflow for an arbitrary node-local folder;
-use the CLI when an operator or automation needs the typed control surface.
+Use `loom backup coverage` to inspect protection and the existing protection
+owner's runbook for any configuration change. Read current owner-node and
+backup evidence separately.
 
-1. Inspect the intended owner node and confirm the source path is local to that
-   node.
-2. Request preflight and wait for completion. Review the canonical path,
-   truncation marker, protected/ignored counts, effective managed policy, and
-   every blocking finding.
-3. Create only from matching completed preflight evidence. Let main store
-   canonical YAML in its configured hidden Box and route desired state to the
-   selected owner node.
-4. Follow lifecycle status. Treat **Waiting For Node** as durable pending work,
-   **Active** as current configuration applied/reported, and **Protected** as an
-   accepted backup after the current acknowledgement.
-5. Recheck after path/policy changes; retry activation only after diagnosing the
-   apply or connectivity cause.
+## Source Removal Gate
 
-Never treat an accepted or queued request as custody proof. Never bypass main
-with SSH, copy canonical contract YAML to the owner, or use local
-`watched-roots apply-plan` as the user-facing protected-folder path. If main is
-offline, stop main-dependent actions. If the owner is offline after acceptance,
-preserve **Waiting For Node** and resume when it returns.
-
-Disable or delete only after confirming the intended contract. Deleting a
-contract removes desired policy and its managed watched root; it does not
-delete source files or retained backup data.
-
-## Safety Classification
-
-- **Inspect:** Box/path/status, Lane status, storage list/tree/inspect/doctor,
-  transfer status, backup status/list/coverage, and cloud status/doctor.
-- **Plan:** Lane send dry-run, cleanup inventory, fidelity backfill dry-run,
-  backup/restore drill dry-runs, cloud offload plans, and safe-delete checks.
-- **Safe run:** bounded transfers or repairs whose source, destination, and
-  rollback/retention behavior are reviewed.
-- **Sensitive:** deletion, archive, restore over existing data, production
-  backup changes, cloud credentials, bulk operations, and retention changes.
-
-`partially_safe` means payload retention exists but safe-view fidelity differs;
-it is not blanket permission to delete. Quarantine is preferred to immediate
-deletion. Never use destructive flags without an explicit operator decision.
-Lane status, dry-runs, Portal rendering, and inspect actions are read-only and
-must never be used as a housekeeping trigger.
-
-## Production And Rebuild Boundary
-
-Production storage validation uses focused commands and acceptance artifacts
-under `.loom-acceptance`, never loose scratch files. NixOS rebuilds, production
-deploys, backup/restore execution, and cloud credential changes require their
-runbooks and operator authority. This skill does not grant either.
-
-## Current Versus Future And Escalation
-
-Verify the installed CLI and public docs before describing a transfer, cloud,
-or fidelity workflow as ready. Escalate with origin node, canonical source,
-view path, storage entry or transfer ID, timestamps, checksums, retention and
-fidelity state, commands, and current custody. Do not guess when main is
-unreachable or evidence disagrees.
+Check recovery evidence before any cleanup. Use `loom storage fidelity report`
+or `loom storage fidelity backfill --dry-run` before a reviewed backfill.
+Use `loom storage safe-delete check "$path"` before considering source removal.
+A `partially_safe` or unknown result blocks removal. Quarantine is preferred.
+Permanent deletion requires explicit operator approval and a reviewed plan.

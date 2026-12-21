@@ -33,7 +33,7 @@ export function workspaceSession(input){
   const cursor=Number.isInteger(slot.cursor)?Math.max(0,Math.min(slot.history.length-1,slot.cursor)):slot.history.length-1,start=Math.max(0,cursor-31),history=slot.history.slice(start,cursor+33).map(sessionPage);
   if(!history.length||history.some(p=>!p))continue;tabs.push({id:slot.id,history,cursor:cursor-start,pinned:slot.pinned===true});seen.add(slot.id);
  }
- if(!tabs.length)return null;return{version:1,tabs,active:seen.has(input.active)?input.active:tabs[0].id,section:['files','projects','activity','schedules','system'].includes(input.section)?input.section:'files',sidebarKnowledge:input.sidebarKnowledge===true,...(isBoxRef(input.activeBox)?{activeBox:input.activeBox}:{})};
+ if(!tabs.length)return null;return{version:1,tabs,active:seen.has(input.active)?input.active:tabs[0].id,section:['files','tasks','activity','schedules','system'].includes(input.section)?input.section:'files',sidebarKnowledge:input.sidebarKnowledge===true,...(isBoxRef(input.activeBox)?{activeBox:input.activeBox}:{})};
 }
 export function loadWorkspaceSession(storage){try{const text=storage.getItem('workspace-session');return text&&text.length<=256*1024?workspaceSession(JSON.parse(text)):null;}catch{return null;}}
 export function saveWorkspaceSession(storage,value){const session=workspaceSession(value);if(!session)return false;const text=JSON.stringify(session);if(text.length>256*1024)return false;try{if(storage.getItem('workspace-session')!==text)storage.setItem('workspace-session',text);return true;}catch{return false;}}

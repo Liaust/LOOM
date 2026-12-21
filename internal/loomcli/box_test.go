@@ -57,7 +57,7 @@ func TestBoxInitCreatesBoxAndIsIdempotent(t *testing.T) {
 	t.Setenv("LOOM_BOX_PROFILE", "")
 	root := filepath.Join(t.TempDir(), "LOOM Box")
 
-	stdout, stderr, err := executeRootCommand("--json", "box", "init", "--path", root, "--profile", "workspace")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--json", "box", "init", "--path", root, "--profile", "workspace")
 	if err != nil {
 		t.Fatalf("box init json returned error: %v stderr=%s", err, stderr)
 	}
@@ -75,7 +75,7 @@ func TestBoxInitCreatesBoxAndIsIdempotent(t *testing.T) {
 		t.Fatalf("expected box.yaml: %v", err)
 	}
 
-	stdout, stderr, err = executeRootCommand("box", "init", "--path", root, "--profile", "workspace")
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newBoxCommand), "box", "init", "--path", root, "--profile", "workspace")
 	if err != nil {
 		t.Fatalf("second box init returned error: %v stderr=%s", err, stderr)
 	}
@@ -94,7 +94,7 @@ func TestBoxRepairCreatesLaneAndLaneStatusReportsPendingItems(t *testing.T) {
 	t.Setenv("LOOM_BOX_PROFILE", "")
 	root := filepath.Join(t.TempDir(), "LOOM Box")
 
-	stdout, stderr, err := executeRootCommand("box", "repair", "--path", root, "--profile", "workspace")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "box", "repair", "--path", root, "--profile", "workspace")
 	if err != nil {
 		t.Fatalf("box repair returned error: %v stderr=%s", err, stderr)
 	}
@@ -108,7 +108,7 @@ func TestBoxRepairCreatesLaneAndLaneStatusReportsPendingItems(t *testing.T) {
 		t.Fatalf("write Lane payload: %v", err)
 	}
 
-	stdout, stderr, err = executeRootCommand("--json", "lane", "status", "--path", root, "--profile", "workspace")
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newBoxCommand), "--json", "lane", "status", "--path", root, "--profile", "workspace")
 	if err != nil {
 		t.Fatalf("lane status returned error: %v stderr=%s", err, stderr)
 	}
@@ -126,7 +126,7 @@ func TestLaneAcknowledgePendingCommandKeepsFileAndClearsAttention(t *testing.T) 
 	t.Setenv("LOOM_BOX_PROFILE", "")
 	boxStateRoot := useIsolatedCLIBoxState(t)
 	root := filepath.Join(t.TempDir(), "LOOM Box")
-	if _, stderr, err := executeRootCommand("box", "repair", "--path", root, "--profile", "workspace"); err != nil {
+	if _, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "box", "repair", "--path", root, "--profile", "workspace"); err != nil {
 		t.Fatalf("box repair returned error: %v stderr=%s", err, stderr)
 	}
 	laneFile := filepath.Join(root, box.DefaultLaneDirName, "payload.txt")
@@ -171,7 +171,7 @@ func TestLaneAcknowledgePendingCommandKeepsFileAndClearsAttention(t *testing.T) 
 func TestLaneLegacyOnlyMutationContinuityAndDivergenceFailClosed(t *testing.T) {
 	boxStateRoot := useIsolatedCLIBoxState(t)
 	root := filepath.Join(t.TempDir(), "LOOM Box")
-	if _, stderr, err := executeRootCommand("box", "repair", "--path", root, "--profile", "workspace"); err != nil {
+	if _, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "box", "repair", "--path", root, "--profile", "workspace"); err != nil {
 		t.Fatalf("box repair returned error: %v stderr=%s", err, stderr)
 	}
 	legacyStateRoot := filepath.Join(root, ".loom", "state")
@@ -225,7 +225,7 @@ func TestLaneStatusCLISelectsSourceOnlyAndExactProfiles(t *testing.T) {
 	t.Setenv("LOOM_BOX_PATH", "")
 	t.Setenv("LOOM_BOX_PROFILE", "")
 	root := filepath.Join(t.TempDir(), "LOOM Box")
-	if _, stderr, err := executeRootCommand("box", "repair", "--path", root, "--profile", "workspace"); err != nil {
+	if _, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "box", "repair", "--path", root, "--profile", "workspace"); err != nil {
 		t.Fatalf("box repair returned error: %v stderr=%s", err, stderr)
 	}
 	laneRoot := filepath.Join(root, box.DefaultLaneDirName)
@@ -272,7 +272,7 @@ func TestBoxInitDryRunDoesNotWrite(t *testing.T) {
 	t.Setenv("LOOM_BOX_PROFILE", "")
 	root := filepath.Join(t.TempDir(), "LOOM Box")
 
-	stdout, stderr, err := executeRootCommand("--json", "box", "init", "--path", root, "--profile", "main", "--dry-run")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--json", "box", "init", "--path", root, "--profile", "main", "--dry-run")
 	if err != nil {
 		t.Fatalf("box init dry-run returned error: %v stderr=%s", err, stderr)
 	}
@@ -293,10 +293,10 @@ func TestBoxWatchPlanCommandLocalJSON(t *testing.T) {
 	t.Setenv("LOOM_BOX_PROFILE", "")
 	root := filepath.Join(t.TempDir(), "LOOM Box")
 
-	if _, stderr, err := executeRootCommand("--json", "box", "init", "--path", root, "--profile", "workspace"); err != nil {
+	if _, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--json", "box", "init", "--path", root, "--profile", "workspace"); err != nil {
 		t.Fatalf("box init returned error: %v stderr=%s", err, stderr)
 	}
-	stdout, stderr, err := executeRootCommand("--json", "box", "watch-plan", "--path", root, "--profile", "workspace")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--json", "box", "watch-plan", "--path", root, "--profile", "workspace")
 	if err != nil {
 		t.Fatalf("box watch-plan returned error: %v stderr=%s", err, stderr)
 	}
@@ -326,7 +326,7 @@ func TestBoxDropzoneCommandsInspectHistoricalRecordsReadOnly(t *testing.T) {
 	t.Setenv("LOOM_BOX_PROFILE", "")
 	boxStateRoot := useIsolatedCLIBoxState(t)
 	root := filepath.Join(t.TempDir(), "LOOM Box")
-	if _, stderr, err := executeRootCommand("--json", "box", "init", "--path", root, "--profile", "workspace"); err != nil {
+	if _, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--json", "box", "init", "--path", root, "--profile", "workspace"); err != nil {
 		t.Fatalf("box init returned error: %v stderr=%s", err, stderr)
 	}
 	transfersRoot := filepath.Join(boxStateRoot, "dropzone", "transfers")
@@ -342,7 +342,7 @@ func TestBoxDropzoneCommandsInspectHistoricalRecordsReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stdout, stderr, err := executeRootCommand("--json", "box", "dropzone", "status", "--path", root, "--profile", "workspace")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--json", "box", "dropzone", "status", "--path", root, "--profile", "workspace")
 	if err != nil {
 		t.Fatalf("dropzone status returned error: %v stderr=%s", err, stderr)
 	}
@@ -354,7 +354,7 @@ func TestBoxDropzoneCommandsInspectHistoricalRecordsReadOnly(t *testing.T) {
 		t.Fatalf("unexpected historical Dropzone status: %#v", status)
 	}
 
-	stdout, stderr, err = executeRootCommand("--json", "box", "dropzone", "inspect", "drop_historical_transfer", "--path", root, "--profile", "workspace")
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newBoxCommand), "--json", "box", "dropzone", "inspect", "drop_historical_transfer", "--path", root, "--profile", "workspace")
 	if err != nil {
 		t.Fatalf("dropzone inspect returned error: %v stderr=%s", err, stderr)
 	}
@@ -373,7 +373,7 @@ func TestBoxDropzoneCommandsInspectHistoricalRecordsReadOnly(t *testing.T) {
 		{"box", "dropzone", "clean", "--accepted"},
 		{"box", "dropzone", "send", "payload.bin"},
 	} {
-		if _, _, err := executeRootCommand(command...); err == nil {
+		if _, _, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), command...); err == nil {
 			t.Fatalf("retired mutation command remained available: %v", command)
 		}
 	}
@@ -434,7 +434,7 @@ func TestBoxRepairDryRunJSONReportsExistingContractIdentity(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "LOOM Box")
 	writeBoxFixture(t, root, box.ProfileWorkspace)
 
-	stdout, stderr, err := executeRootCommand("--json", "box", "repair", "--path", root, "--dry-run")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--json", "box", "repair", "--path", root, "--dry-run")
 	if err != nil {
 		t.Fatalf("box repair dry-run returned error: %v stderr=%s", err, stderr)
 	}
@@ -459,7 +459,7 @@ func TestBoxPathUsesConfigAndFlagPrecedence(t *testing.T) {
 		t.Fatalf("write config: %v", err)
 	}
 
-	stdout, stderr, err := executeRootCommand("--config", configPath, "box", "path")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--config", configPath, "box", "path")
 	if err != nil {
 		t.Fatalf("box path returned error: %v stderr=%s", err, stderr)
 	}
@@ -467,7 +467,7 @@ func TestBoxPathUsesConfigAndFlagPrecedence(t *testing.T) {
 		t.Fatalf("box path = %q, want %q", strings.TrimSpace(stdout), configBox)
 	}
 
-	stdout, stderr, err = executeRootCommand("--config", configPath, "--json", "box", "path", "--path", flagBox, "--profile", "workspace")
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newBoxCommand), "--config", configPath, "--json", "box", "path", "--path", flagBox, "--profile", "workspace")
 	if err != nil {
 		t.Fatalf("box path json returned error: %v stderr=%s", err, stderr)
 	}

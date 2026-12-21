@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/ids"
 	noderuntime "loom.local/loom/internal/nodeagent/runtime"
 	"loom.local/loom/internal/nodeagent/watchedroots"
@@ -178,30 +177,6 @@ func TestProjectArchiveQuiescenceFenceWinsConcurrentWatchedRootEnable(t *testing
 	}
 	if err := <-enableDone; !errors.Is(err, noderuntime.ErrProjectArchiveFenced) {
 		t.Fatalf("concurrent enable was not refused by durable fence: %v", err)
-	}
-}
-
-func TestProjectArchiveQuiescenceServiceFenceRejectsStartAndRestart(t *testing.T) {
-	for _, operation := range []serviceregistry.Operation{serviceregistry.OperationStart, serviceregistry.OperationRestart} {
-		t.Run(string(operation), func(t *testing.T) {
-			environment := newProjectArchiveQuiescenceEnvironment(t)
-			if _, err := environment.service.Quiesce(context.Background(), environment.request); err != nil {
-				t.Fatal(err)
-			}
-			address := "workspace/node-a@service-one.service." + string(operation)
-			dispatch := routing.RemoteDispatchPayload{
-				CapabilityAddress: address, Operation: "capability:" + address, Input: json.RawMessage(`{}`),
-				RuntimeBinding: &routing.RuntimeBindingSnapshot{RuntimeKind: capabilities.RuntimeKindServiceManager, RuntimeConfigJSON: json.RawMessage(`{"allowlist_key":"service-one","operation":"` + string(operation) + `"}`), Status: capabilities.RuntimeBindingStatusActive},
-			}
-			_, err := executeRuntimeBindingDispatch(context.Background(), environment.service.Config, State{}, dispatch, environment.service.Store)
-			if err == nil {
-				t.Fatalf("service %s succeeded while fenced", operation)
-			}
-			code, _, ok := routing.RuntimeFailureCode(err)
-			if !ok || code != "node_agent.service_project_archive_fenced" {
-				t.Fatalf("service %s refusal = %v code=%s", operation, err, code)
-			}
-		})
 	}
 }
 

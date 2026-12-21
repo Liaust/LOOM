@@ -33,6 +33,39 @@ func TestWatchedRootEmptyOutputPlanDoesNotOpenQueueTransaction(t *testing.T) {
 	}
 }
 
+func TestObservationWriterRecoversPendingPathRedo(t *testing.T) {
+	store, _, _ := recordQueueFixture(t)
+	if _, err := store.MigrateQueueRecords(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	path := watchedroots.PathState{RootKey: "notes", RelativePath: "pending.md", LocalObjectID: "retained-redo-object"}
+	if err := writeDurableQueueJSON(store.syncBatchJournalPath(), queueBatchJournal{Version: 3, Paths: []watchedroots.PathState{path}}); err != nil {
+		t.Fatal(err)
+	}
+	release, err := lockWatchedRootObservation(t.Context(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := watchedroots.NewStore(store.DataDir).LoadPathState("notes", "pending.md")
+	if err != nil || got.LocalObjectID != path.LocalObjectID {
+		_ = release()
+		t.Fatal("observation ran ahead of authoritative redo", got, err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	locked, unlock, err := store.lockLocalSync(t.Context())
+	if err != nil {
+		t.Fatal("observation did not release foreground writer", err)
+	}
+	if locked.queueDB == nil {
+		t.Fatal("normal writer unavailable")
+	}
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWatchedRootPagedOutputResumesWithoutRepeatingHistory(t *testing.T) {
 	store, config, state, original := backupSelectionHistory(t, 128)
 	config.BackupTransport.StabilityWindow = "0s"

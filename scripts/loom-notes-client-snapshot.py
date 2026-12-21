@@ -86,8 +86,14 @@ def native_working_root(root, mapped=True):
             or target.resolve() != target or not target.is_dir()):
         raise ValueError("replica root handover incomplete")
     info = target.stat()
-    if value.get("identity") != f"{info.st_dev}:{info.st_ino}":
-        raise ValueError("replica root identity differs")
+    saved = value.get("identity")
+    if saved != f"{info.st_dev}:{info.st_ino}":
+        # Match the Mac client's remount check without rewriting a stopped client's journal.
+        device, _, inode = str(saved).partition(":")
+        anchor = locator.stat()
+        if not (device.isdecimal() and inode == str(info.st_ino) and anchor.st_dev == info.st_dev
+                and stat.S_ISREG(anchor.st_mode) and 0 < getattr(info, "st_birthtime", 0) <= anchor.st_mtime):
+            raise ValueError("replica root identity differs")
     return target
 
 

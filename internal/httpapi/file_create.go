@@ -24,11 +24,22 @@ func (s Server) handleFileCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input workspacefiles.CreateInput
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<17))
+	// Account for JSON escaping while keeping the decoded content limit in Files.
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<19))
 	d.DisallowUnknownFields()
 	if d.Decode(&input) != nil || d.Decode(&struct{}{}) != io.EOF {
-		s.writeError(w, cid, 400, "files.invalid_create", "files", "create", "Supply an exact Box path and bounded new-note content.", nil)
+		s.writeError(w, cid, 400, "files.invalid_create", "files", "create", "Supply an exact workspace path and bounded new-note content.", nil)
 		return
+	}
+	if input.Root == "storage" {
+		path, err := s.services.Files.WritableTarget(r.Context(), input.Root, input.Path)
+		if err == nil {
+			err = s.checkStorageContent(r.Context(), path)
+		}
+		if err != nil {
+			s.writeFileError(w, cid, err)
+			return
+		}
 	}
 	entry, err := s.services.Files.Create(r.Context(), input)
 	if err != nil {

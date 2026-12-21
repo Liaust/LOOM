@@ -1,29 +1,14 @@
 package config_test
 
 import (
-	"bytes"
-	"context"
-	"crypto/ed25519"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
-	"time"
-
-	"loom.local/loom/internal/backupcoverage"
-	"loom.local/loom/internal/backupstrategy"
-	"loom.local/loom/internal/config"
-	"loom.local/loom/internal/hermesprofile"
 )
 
 func minaRepo(t *testing.T) string {
@@ -55,13 +40,13 @@ const minaRender = `actual: let system = (import ./tests/nix/legacy_agent_host.n
    loom.mina.retainedMorathustra = [ "retained-v1" "retained-v2" ];
    loom.mina.browserEnabled = true;
    loom.mina.externalAccountsEnabled = true;
-   loom.mina.externalAccountBinding = legacy.loom.morathustra.externalAccountBinding;
+   loom.mina.externalAccountBinding = system.fixtureBinding "mina";
  };
  off = make {};
  runtimeOnly = make { loom.mina.enable = true; };
  alternateBox = make ({ lib, ... }: { loom.mina.enable = true; loom.boxPath = lib.mkForce "/srv/fixture/alternate-box"; });
  recoveryOnly = make { loom.mina.recoveryEnabled = true; loom.mina.recoveryPublicKey = builtins.concatStringsSep "" (builtins.genList (_: "a") 64); };
- failures = c: map (a: a.message) (builtins.filter (a: !a.assertion) c.assertions);
+ failures = system.fixtureFailures;
  conflicts = [
    (system.extendModules { modules = [ { loom.mina.enable = true; } ]; }).config
    (make { loom.mina.recoveryEnabled = true; })
@@ -73,7 +58,11 @@ const minaRender = `actual: let system = (import ./tests/nix/legacy_agent_host.n
  names = c: builtins.filter (n: builtins.match "loom-(mina|morathustra)(-recovery-publish)?" n != null) (builtins.attrNames c.systemd.services);
  summary = c: { services = names c; env = c.systemd.services.loomd.environment; failed = failures c; acl = c.system.activationScripts.loomAgentsAccess.text; };
  spec = identity: system.pkgs.callPackage ./nix/packages/orca-headless.nix { agentIdentity = identity; buildFHSEnv = args: args; };
- tools = system.pkgs.callPackage ./nix/packages/morathustra-external-tools.nix { agentIdentity = "mina"; basecampAccountID = 300001; basecamp-cli = ((import ./tests/nix/source-flake.nix {})).packages.x86_64-linux.basecamp-cli; };
+ tools = system.pkgs.callPackage ./nix/packages/morathustra-external-tools.nix {
+   agentIdentity = "mina";
+   inherit (on.loom.mina.externalAccountBinding) basecampAccountID;
+   basecamp-cli = ((import ./tests/nix/source-flake.nix {})).packages.x86_64-linux.basecamp-cli;
+ };
  in {
    legacy = summary legacy;
    on = summary on;
@@ -119,11 +108,13 @@ const minaRender = `actual: let system = (import ./tests/nix/legacy_agent_host.n
    otherTimersSame = let timers = c: builtins.mapAttrs (n: _: c.systemd.units."${n}.timer".text) (builtins.removeAttrs c.systemd.timers [ "loom-morathustra-recovery-publish" "loom-mina-recovery-publish" ]); in timers legacy == timers on;
  }`
 
+// The rendered environment's recovery policy is exercised separately by
+// TestMinaEnvironmentPolicyCoverageRetainedEvidence in internal/hermesprofile.
 func TestNixMinaSelectedRuntimeRender(t *testing.T) {
 	nix := "/nix/var/nix/profiles/default/bin/nix"
 	if p, err := exec.LookPath("nix"); err == nil {
 		nix = p
-	} else if _, err := os.Stat(nix); err != nil {
+	} else if _, err := os.Stat(nix); os.IsNotExist(err) {
 		t.Skip("MINA runtime render requires Nix")
 	}
 	cmd := exec.Command(nix, "--extra-experimental-features", "nix-command flakes", "eval", "--offline", "--impure", "--json", ".#nixosConfigurations.hardware-main", "--apply", minaRender)
@@ -133,16 +124,6 @@ func TestNixMinaSelectedRuntimeRender(t *testing.T) {
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("required MINA actual render: %v\n%s", err, diagnostic.String())
-	}
-	// Preserve reproducible acceptance receipts, without making them source files.
-	receipt := filepath.Join(minaRepo(t), ".loom-acceptance/mina-w3")
-	if err := os.MkdirAll(receipt, 0700); err != nil {
-		t.Fatal(err)
-	}
-	for n, b := range map[string][]byte{"render.json": out, "render-apply.nix": []byte(minaRender)} {
-		if err := os.WriteFile(filepath.Join(receipt, n), b, 0600); err != nil {
-			t.Fatal(err)
-		}
 	}
 	type summary struct {
 		Services, Failed []string
@@ -258,7 +239,7 @@ func TestNixMinaSelectedRuntimeRender(t *testing.T) {
 			t.Fatal("FHS binding mismatch")
 		}
 	}
-	if !slices.Equal(got.BindingNames, []string{"loom-mina-accounts.json"}) || got.Binding.SchemaVersion != 1 || got.Binding.Github.Host != "github.com" || got.Binding.Github.Login != "example-operator" || got.Binding.Github.ID != 100001 || got.Binding.Basecamp.Profile != "mina" || got.Binding.Basecamp.IdentityID != 200001 || got.Binding.Basecamp.AccountID != 300001 || got.Binding.Basecamp.PersonID != 400001 || got.Binding.Basecamp.Email != "agent@example.test" {
+	if !slices.Equal(got.BindingNames, []string{"loom-mina-accounts.json"}) || got.Binding.SchemaVersion != 1 || got.Binding.Github.Host != "github.com" || got.Binding.Github.Login != "ExampleOwner" || got.Binding.Github.ID != 900000011 || got.Binding.Basecamp.Profile != "mina" || got.Binding.Basecamp.IdentityID != 90000002 || got.Binding.Basecamp.AccountID != 9000005 || got.Binding.Basecamp.PersonID != 90000007 || got.Binding.Basecamp.Email != "mina@example.invalid" {
 		t.Fatal("numeric external actor/binding drift")
 	}
 	for _, pkg := range []string{"loom-mina-gh", "loom-mina-basecamp", "agent-browser", "chromium"} {
@@ -267,7 +248,7 @@ func TestNixMinaSelectedRuntimeRender(t *testing.T) {
 		}
 	}
 	for _, build := range got.AccountBuilds {
-		require(build, "/var/lib/loom-mina-auth", "'@identity@' 'mina'", "'@retired@' 'true'", "$out/bin/loom-morathustra-")
+		require(build, "/var/lib/loom-mina-auth", "'@identity@' 'mina'", "'@basecampAccountID@' '9000005'", "'@retired@' 'true'", "$out/bin/loom-morathustra-")
 	}
 	for _, key := range []string{"model", "curator", "sessions", "security", "platforms"} {
 		if !reflect.DeepEqual(got.Baseline[key], got.LegacyBaseline[key]) {
@@ -326,9 +307,6 @@ func TestNixMinaSelectedRuntimeRender(t *testing.T) {
 			if strings.Contains(shell, "export HOME=") || strings.Contains(shell, "BASECAMP_PROFILE=") || strings.Contains(shell, "HERMES_MAC_BINDING=") || strings.Contains(shell, "HERMES_CUA_DRIVER_CMD=") {
 				t.Fatal("interactive authority widened")
 			}
-			if err := os.WriteFile(filepath.Join(receipt, "agents.bashrc"), []byte(shell), 0600); err != nil {
-				t.Fatal(err)
-			}
 		}
 		if !matched {
 			t.Fatal("shell derivation has no actual text")
@@ -341,166 +319,5 @@ func TestNixMinaSelectedRuntimeRender(t *testing.T) {
 	asset, err := os.ReadFile(filepath.Join(minaRepo(t), "nix/files/mina/skins/mina-matrix-teal.yaml"))
 	if err != nil || string(asset) != got.Skin {
 		t.Fatal("immutable skin package changed bytes")
-	}
-}
-
-// Reuse the committed W2 frozen bytes; no fixture is re-signed or rewritten.
-func frozenMinaInputs(t *testing.T) map[string][]byte {
-	t.Helper()
-	f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(minaRepo(t), "internal/hermesprofile/recovery_test.go"), nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result := map[string][]byte{}
-	ast.Inspect(f, func(n ast.Node) bool {
-		v, ok := n.(*ast.ValueSpec)
-		if !ok {
-			return true
-		}
-		for i, name := range v.Names {
-			if !strings.HasPrefix(name.Name, "frozenLegacy") {
-				continue
-			}
-			lit, ok := v.Values[i].(*ast.BasicLit)
-			if !ok {
-				t.Fatal("fixture not literal")
-			}
-			s, err := strconv.Unquote(lit.Value)
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, err := base64.StdEncoding.DecodeString(s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			result[name.Name] = b
-		}
-		return true
-	})
-	if len(result) != 4 {
-		t.Fatal("frozen W2 fixture inventory drift")
-	}
-	return result
-}
-
-func TestMinaEnvironmentPolicyCoverageRetainedEvidence(t *testing.T) {
-	python := os.Getenv("LOOM_TEST_HERMES_PYTHON")
-	binary := os.Getenv("LOOM_TEST_HERMES_BINARY")
-	if python == "" || binary == "" {
-		t.Skip("set LOOM_TEST_HERMES_PYTHON and LOOM_TEST_HERMES_BINARY to the pinned patched Hermes runtime for native recovery acceptance")
-	}
-	for _, k := range []string{"LOOM_CONFIG_FILE", "LOOM_MORATHUSTRA_ENABLED", "LOOM_MORATHUSTRA_RECOVERY_ENABLED", "LOOM_MORATHUSTRA_RECOVERY_PUBLIC_KEY", "LOOM_MINA_SELECTED", "LOOM_MINA_ENABLED", "LOOM_MINA_RECOVERY_ENABLED", "LOOM_MINA_RECOVERY_PUBLIC_KEY", "LOOM_MINA_RECOVERY_RETAINED_MORATHUSTRA_IDS"} {
-		t.Setenv(k, "")
-	}
-	// Public test seed from the accepted frozen fixtures, never a deployed key.
-	private := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
-	public := private.Public().(ed25519.PublicKey)
-	t.Setenv("LOOM_MINA_SELECTED", "true")
-	t.Setenv("LOOM_MINA_RECOVERY_ENABLED", "true")
-	t.Setenv("LOOM_MINA_RECOVERY_PUBLIC_KEY", hex.EncodeToString(public))
-	t.Setenv("LOOM_MINA_RECOVERY_RETAINED_MORATHUSTRA_IDS", `["retained-v1","retained-v2"]`)
-	c, err := config.Load(config.Overrides{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts := backupcoverage.OptionsFromConfig(c)
-	if opts.HermesPolicyError != nil || opts.HermesRecovery.Workspace != hermesprofile.MinaWorkspaceRoot {
-		t.Fatal("coverage did not receive exact selected policy")
-	}
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	root = filepath.Join(root, ".loom-acceptance", "mina")
-	for _, dir := range []string{".hermes/cron", ".hermes/sessions", ".hermes/logs", ".hermes/memories", "recovery"} {
-		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for name, body := range map[string]string{"SOUL.md": "Synthetic runtime fixture\n", "config.yaml": "model: {}\n"} {
-		if err := os.WriteFile(filepath.Join(root, ".hermes", name), []byte(body), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	createDB := exec.Command(python, "-c", "import sqlite3,sys,os; p=sys.argv[1]; c=sqlite3.connect(p); c.execute('create table fixture(value text)'); c.execute(\"insert into fixture values ('retained')\"); c.commit(); c.close(); os.chmod(p,0o600)", filepath.Join(root, ".hermes/state.db"))
-	createDB.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + root, "HERMES_HOME=" + filepath.Join(root, ".hermes"), "PYTHONDONTWRITEBYTECODE=1"}
-	if out, err := createDB.CombinedOutput(); err != nil {
-		t.Fatalf("tiny sqlite fixture: %v %s", err, out)
-	}
-	frozen := frozenMinaInputs(t)
-	var latest time.Time
-	for _, v := range []string{"V1", "V2"} {
-		id := "retained-" + strings.ToLower(v)
-		dir := filepath.Join(root, "recovery", id)
-		if err := os.Mkdir(dir, 0750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(dir, 0750); err != nil {
-			t.Fatal(err)
-		}
-		for name, suffix := range map[string]string{hermesprofile.ManifestFile: "Manifest", hermesprofile.PayloadFile: "Payload"} {
-			if err := os.WriteFile(filepath.Join(dir, name), frozen["frozenLegacy"+v+suffix], 0440); err != nil {
-				t.Fatal(err)
-			}
-		}
-		e, err := hermesprofile.Verify(context.Background(), dir, hermesprofile.WorkspaceRoot, public)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if e.CreatedAt.After(latest) {
-			latest = e.CreatedAt
-		}
-	}
-	p := opts.HermesRecovery
-	p.Workspace = root // Only physical fixture custody changes, never signed origin.
-	if _, err := hermesprofile.Check(context.Background(), p, latest.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "lacks fresh") {
-		t.Fatalf("old evidence met MINA freshness: %v", err)
-	}
-	now := time.Now().UTC().Truncate(time.Second)
-	e, err := hermesprofile.Publish(context.Background(), hermesprofile.PublishInput{Identity: hermesprofile.MinaIdentity, Workspace: root, ID: "mina-runtime", CreatedAt: now, PrivateKey: private, Binary: binary, Runner: hermesprofile.RunFixtureBackup})
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkAt := now.Add(time.Minute)
-	if latest.After(now) {
-		checkAt = latest.Add(time.Minute)
-	}
-	roots := []backupstrategy.DirectArchiveRoot{{Name: "agents", Path: filepath.Dir(root)}}
-	ex, ev, err := backupstrategy.HermesArchiveBoundary(context.Background(), roots, nil, p, checkAt)
-	if err != nil || len(ev) != 3 {
-		t.Fatalf("configured evidence boundary %v %v", ev, err)
-	}
-	if !slices.ContainsFunc(ex, func(x backupstrategy.DirectArchiveExclusion) bool { return x.RelativePath == "mina/.hermes" }) {
-		t.Fatal("current profile not excluded")
-	}
-	if _, err := hermesprofile.Verify(context.Background(), e.Path, hermesprofile.WorkspaceRoot, public); err == nil {
-		t.Fatal("MINA origin relabeled old")
-	}
-	for _, ids := range [][]string{nil, {"retained-v1"}, {"retained-v1", "retained-v2", "unknown"}, {"retained-v1", "retained-v1"}} {
-		bad := p
-		bad.RetainedMorathustra = ids
-		if _, err := hermesprofile.Check(context.Background(), bad, checkAt); err == nil {
-			t.Fatal("absent/unknown/duplicate binding admitted")
-		}
-	}
-	// Disabled selection protects both fixed private trees without reading them.
-	disabled := opts.HermesRecovery
-	disabled.Enabled = false
-	ex, _, err = backupstrategy.HermesArchiveBoundary(context.Background(), []backupstrategy.DirectArchiveRoot{{Name: "agents", Path: "/srv/loom/agents"}}, nil, disabled, checkAt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{"mina/.hermes", "mina/recovery", "morathustra/.hermes", "morathustra/recovery"} {
-		if !slices.ContainsFunc(ex, func(x backupstrategy.DirectArchiveExclusion) bool { return x.RelativePath == path }) {
-			t.Fatal("disabled transition omitted " + path)
-		}
-	}
-	for _, v := range []string{"V1", "V2"} {
-		for name, suffix := range map[string]string{hermesprofile.ManifestFile: "Manifest", hermesprofile.PayloadFile: "Payload"} {
-			b, err := os.ReadFile(filepath.Join(root, "recovery", "retained-"+strings.ToLower(v), name))
-			if err != nil || !bytes.Equal(b, frozen["frozenLegacy"+v+suffix]) {
-				t.Fatal("old signed bytes changed")
-			}
-		}
 	}
 }

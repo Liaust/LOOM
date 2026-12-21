@@ -40,10 +40,16 @@ func (s Service) WithNavigation(ctx context.Context, collection, relative, hash 
 				return err
 			}
 			limit := int64(MaxContentBytes)
-			if IsReferencePath(relative) {
+			reference := IsReferencePath(relative)
+			if reference {
 				limit = MaxReferenceBytes
 			}
-			content, exists, err := readBytesAt(parent.current(), name, limit)
+			var witness inodeIdentity
+			var capture *inodeIdentity
+			if !reference {
+				capture = &witness
+			}
+			content, exists, err := readBytesWithIdentityAt(parent.current(), name, limit, capture)
 			if err != nil {
 				return err
 			}
@@ -52,6 +58,9 @@ func (s Service) WithNavigation(ctx context.Context, collection, relative, hash 
 			}
 			if digest(content) != hash {
 				return ErrStalePath
+			}
+			if !reference {
+				return fn(file, makeTextBase(file, src.Generation, true, content, witness))
 			}
 			return fn(file, makeBase(file, src.Generation, true, content))
 		})

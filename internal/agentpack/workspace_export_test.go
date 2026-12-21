@@ -102,11 +102,11 @@ func TestWorkspaceExportSourceBindingAndReconstruction(t *testing.T) {
 	if _, err := os.Lstat(options.Path); !os.IsNotExist(err) {
 		t.Fatal("planning wrote destination")
 	}
-	if len(plan.Manifest.Files) != 24 || len(plan.payloads) != 25 {
+	if len(plan.Manifest.Files) != 22 || len(plan.payloads) != 23 {
 		t.Fatal("wrong census")
 	}
 
-	// Independent reviewed source census, including both newly admitted protocols.
+	// Independent census of portable instruction sources.
 	expectedSources := map[string]bool{}
 	for _, path := range minaSourceFiles {
 		switch path {
@@ -115,7 +115,7 @@ func TestWorkspaceExportSourceBindingAndReconstruction(t *testing.T) {
 		}
 		expectedSources[path] = true
 	}
-	if len(expectedSources) != 21 {
+	if len(expectedSources) != 19 {
 		t.Fatal("instruction source census changed")
 	}
 	for _, entry := range plan.Manifest.Files {
@@ -127,8 +127,11 @@ func TestWorkspaceExportSourceBindingAndReconstruction(t *testing.T) {
 		}
 		delete(expectedSources, entry.Path)
 	}
-	if len(expectedSources) != 0 || plan.Manifest.PackVersion != "0.6.4" {
-		t.Fatal("missing reviewed source or patch version")
+	if len(expectedSources) != 0 {
+		t.Fatalf("missing reviewed sources: %v", expectedSources)
+	}
+	if want := loadRepositoryPack(t).Manifest.Version; want == "" || plan.Manifest.PackVersion != want {
+		t.Fatalf("exported pack version %q, want %q", plan.Manifest.PackVersion, want)
 	}
 	for _, path := range []string{"protocols/DEVICE-AND-TOOL-ROUTING.md", "protocols/MAC-COMPUTER-USE.md"} {
 		if len(plan.payloads[path]) == 0 {
@@ -159,7 +162,7 @@ func TestWorkspaceExportSourceBindingAndReconstruction(t *testing.T) {
 		t.Fatalf("apply: %v", err)
 	}
 	tree := exportTestTree(t, options.Path)
-	if len(tree) != 25 {
+	if len(tree) != 23 {
 		t.Fatalf("tree: %v", tree)
 	}
 	for _, file := range plan.Manifest.Files {

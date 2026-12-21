@@ -150,7 +150,7 @@ func TestRepositorySourceV03WithoutRepositoriesFacetRemainsCompatible(t *testing
 	}
 }
 
-func TestRepositoryRegistrationRejectsUnknownVersionsAndArchivedMutationBeforeSQL(t *testing.T) {
+func TestRepositoryRegistrationRejectsUnknownVersions(t *testing.T) {
 	unknown := validProjectRepositoryContractRegistrationInput()
 	unknown.RepositorySource.ContractSchemaVersion = "repos.contract.v9"
 	mutateRepositorySourceSnapshot(t, &unknown.ValidationReport, "contract_schema_version", "repos.contract.v9")
@@ -158,7 +158,9 @@ func TestRepositoryRegistrationRejectsUnknownVersionsAndArchivedMutationBeforeSQ
 	if _, err := normalizeRegisterProjectContractInput(unknown); err == nil || !strings.Contains(err.Error(), "unsupported source versions") {
 		t.Fatalf("unknown source version error = %v", err)
 	}
+}
 
+func TestRepositoryRegistrationKeepsLegacyStatusOutsideLifecycleChanges(t *testing.T) {
 	archived := validProjectRepositoryContractRegistrationInput()
 	archived.Project.Status = "archived"
 	var contract map[string]any
@@ -175,8 +177,21 @@ func TestRepositoryRegistrationRejectsUnknownVersionsAndArchivedMutationBeforeSQ
 		document["project"].(map[string]any)["status"] = "archived"
 		*target, _ = json.Marshal(document)
 	}
-	if _, err := normalizeRegisterProjectContractInput(archived); err == nil || !strings.Contains(err.Error(), "archived project source") {
-		t.Fatalf("archived source error = %v", err)
+	normalized, err := normalizeRegisterProjectContractInput(archived)
+	if err != nil || normalized.Project.Status != "archived" {
+		t.Fatalf("historical contract status lost: %q, %v", normalized.Project.Status, err)
+	}
+	home := "node_fixture"
+	current := Project{Status: "active", Name: normalized.Project.Name, Description: normalized.Project.Description, HomeNodeID: &home}
+	if changes := changedProjectKeys(current, home, normalized); len(changes) != 0 {
+		t.Fatalf("legacy status nominated registration changes: %v", changes)
+	}
+	metadata, err := projectRegistrationMetadata(nil, normalized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(metadata), `"contract_status"`) {
+		t.Fatalf("registration metadata revived the legacy lifecycle field: %s", metadata)
 	}
 }
 

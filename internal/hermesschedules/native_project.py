@@ -346,6 +346,8 @@ def execute(native, home, source, request, alive=lambda: None, boxes_file=None):
     box_event = request.get("operation") == "dispatch_event" and re.fullmatch(r"box_[A-Za-z0-9_-]+", request.get("box_id", "")) and request.get("project_id", "") == ""
     if source.get("profile") != "mina" or request.get("source") != source or source.get("revision") not in (REVISION, PLATFORM_REVISION) or not (PROJECT.fullmatch(request.get("project_id", "")) or box_event):
         raise ValueError("source mismatch")
+    if request.get("operation") in ("reconcile", "retire"):
+        raise ValueError("project schedule declarations are retired")
     if source["revision"] == REVISION:
         return execute_schedule(native, home, source, request, alive)
     import native_profiles as profiles
@@ -389,25 +391,7 @@ def execute(native, home, source, request, alive=lambda: None, boxes_file=None):
                             from native_events import pause_project
                             pause_project(native, directory, project, alive)
             return result
-        spec = copy.deepcopy(request.get("spec"))
-        name = spec.pop("profile", "") if isinstance(spec, dict) else ""
-        if name:
-            stores = [(d, s) for d, s in stores if s["profile"] == name]
-            marker = next((m for d, m in selected if d.name == name), None)
-            if marker is None or marker["retired"]:
-                raise Conflict()
-        else:
-            # Existing jobs retain their original profile when withdrawn/edited.
-            found = [(d, s) for d, s in stores if request.get("resource") in owned(strict_jobs(d), project, s["profile"])]
-            stores = found or stores[:1]
-        if len(stores) != 1:
-            raise Conflict()
-        directory, local = stores[0]
-        forwarded = {k: v for k, v in request.items() if k != "agent"}
-        forwarded["source"] = local
-        if spec is not None:
-            forwarded["spec"] = spec
-        return scoped_schedule(native, directory, local, forwarded, alive)
+        raise ValueError("invalid project operation")
 
 
 def require_live_caller(conn):

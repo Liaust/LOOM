@@ -10,8 +10,8 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 LOOM_RUN_SERVICE_MAC_ACCEPTANCE=1 \
-  go test ./internal/nodeagent -run TestDisposableMacServiceRegistryLifecycle -count=1 -v
-go test ./internal/serviceregistry -run 'TestRegisterProject|TestReconcileProject|TestRedactManagerResult' -count=1
-go test ./internal/loomcli/portal -run 'TestArchivedAndInactiveServicesHideLifecycleActions|TestServiceActionsUseRegisteredCapabilityAndConfirmation' -count=1
+  go test ./internal/nodeagent -run '^TestDisposableMacNativeServiceLifecycle$' -count=1 -v
+go test ./internal/serviceregistry -run '^TestRedactManagerResult' -count=1
+go test ./internal/loomcli/portal -run '^TestServicesExposeNoActionsForHistoricalActiveEndpoints$' -count=1
 
-printf '[ok] disposable Mac service registry lifecycle and cleanup passed\n'
+printf '[ok] disposable native LaunchAgent lifecycle and cleanup passed\n'

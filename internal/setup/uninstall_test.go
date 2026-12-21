@@ -266,7 +266,7 @@ func TestUninstallOfflineDecommissionPendingRemovesCredentialMetadata(t *testing
 
 func TestUninstallLaunchdDisableOnlyStopsByLabelAndPreservesPlist(t *testing.T) {
 	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home", "leonardo")
+	home := filepath.Join(tmp, "home", "operator")
 	plistPath := LaunchAgentPlistPath(home)
 	manifestPath := writeUninstallTestManifest(t, tmp, InstallManifest{
 		NodeKey:             "macbook",
@@ -318,7 +318,7 @@ func TestUninstallLaunchdDisableOnlyStopsByLabelAndPreservesPlist(t *testing.T) 
 
 func TestUninstallLaunchdPreserveDataRemovesGeneratedIntegrationAndKeepsBox(t *testing.T) {
 	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home", "leonardo")
+	home := filepath.Join(tmp, "home", "operator")
 	boxPath := filepath.Join(home, "LOOM Box")
 	plistPath := LaunchAgentPlistPath(home)
 	nodeConfig := filepath.Join(home, ".config", "loom-node-agent", "config.json")
@@ -379,7 +379,7 @@ func TestUninstallLaunchdPreserveDataRemovesGeneratedIntegrationAndKeepsBox(t *t
 
 func TestUninstallWorkspacePurgeRequiresConfirmAndExplicitBoxRemoval(t *testing.T) {
 	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home", "leonardo")
+	home := filepath.Join(tmp, "home", "operator")
 	boxPath := filepath.Join(home, "LOOM Box")
 	manifestPath := writeUninstallTestManifest(t, tmp, InstallManifest{
 		NodeKey:      "macbook",

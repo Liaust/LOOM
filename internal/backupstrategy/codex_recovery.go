@@ -47,43 +47,9 @@ func codexCaptureFileAllowed(name string) bool {
 // CodexArchiveBoundary uses the ordinary authenticated root inventory. It never
 // enrolls live CODEX_HOME, credentials or caches as another cloud source.
 func CodexArchiveBoundary(ctx context.Context, roots []DirectArchiveRoot, exclusions []DirectArchiveExclusion, directory string, now time.Time) ([]DirectArchiveExclusion, error) {
-	result := append([]DirectArchiveExclusion(nil), exclusions...)
-	covered := false
-	for _, root := range roots {
-		rel, err := filepath.Rel(root.Path, directory)
-		if err != nil {
-			return nil, err
-		}
-		if rel == ".." || strings.HasPrefix(rel, "../") {
-			nested, err := filepath.Rel(directory, root.Path)
-			if err == nil && nested != ".." && !strings.HasPrefix(nested, "../") {
-				return nil, fmt.Errorf("Codex recovery cannot be enrolled as a nested raw root")
-			}
-			continue
-		}
-		if _, err := os.Lstat(directory); os.IsNotExist(err) {
-			continue
-		} else if err != nil {
-			return nil, err
-		}
-		covered = true
-		staging := filepath.ToSlash(filepath.Join(rel, ".staging"))
-		present := false
-		for _, exclusion := range result {
-			if exclusion.Root != root.Name {
-				continue
-			}
-			if exclusion.RelativePath == staging {
-				present = true
-				continue
-			}
-			if strings.HasPrefix(staging, exclusion.RelativePath+"/") || strings.HasPrefix(exclusion.RelativePath, staging+"/") {
-				return nil, fmt.Errorf("Codex recovery exclusion overlaps another policy")
-			}
-		}
-		if !present {
-			result = append(result, DirectArchiveExclusion{Root: root.Name, RelativePath: staging})
-		}
+	result, covered, err := CodexArchiveExclusions(roots, exclusions, directory)
+	if err != nil {
+		return nil, err
 	}
 	if !covered {
 		return result, nil
@@ -122,6 +88,49 @@ func CodexArchiveBoundary(ctx context.Context, roots []DirectArchiveRoot, exclus
 		return nil, fmt.Errorf("Codex recovery lacks a current verified capture")
 	}
 	return result, nil
+}
+
+// CodexArchiveExclusions selects the existing capture boundary by path alone.
+func CodexArchiveExclusions(roots []DirectArchiveRoot, exclusions []DirectArchiveExclusion, directory string) ([]DirectArchiveExclusion, bool, error) {
+	result := append([]DirectArchiveExclusion(nil), exclusions...)
+	covered := false
+	for _, root := range roots {
+		rel, err := filepath.Rel(root.Path, directory)
+		if err != nil {
+			return nil, false, err
+		}
+		if rel == ".." || strings.HasPrefix(rel, "../") {
+			nested, err := filepath.Rel(directory, root.Path)
+			if err == nil && nested != ".." && !strings.HasPrefix(nested, "../") {
+				return nil, false, fmt.Errorf("Codex recovery cannot be enrolled as a nested raw root")
+			}
+			continue
+		}
+		if _, err := os.Lstat(directory); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return nil, false, err
+		}
+		covered = true
+		staging := filepath.ToSlash(filepath.Join(rel, ".staging"))
+		present := false
+		for _, exclusion := range result {
+			if exclusion.Root != root.Name {
+				continue
+			}
+			if exclusion.RelativePath == staging {
+				present = true
+				continue
+			}
+			if strings.HasPrefix(staging, exclusion.RelativePath+"/") || strings.HasPrefix(exclusion.RelativePath, staging+"/") {
+				return nil, false, fmt.Errorf("Codex recovery exclusion overlaps another policy")
+			}
+		}
+		if !present {
+			result = append(result, DirectArchiveExclusion{Root: root.Name, RelativePath: staging})
+		}
+	}
+	return result, covered, nil
 }
 
 func verifyCodexCapture(ctx context.Context, directory string) (time.Time, error) {

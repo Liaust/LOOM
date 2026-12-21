@@ -115,9 +115,6 @@ func TestProjectContextWorkStateIndependentOfReadiness(t *testing.T) {
 		status.WorkState = ""
 		baseline := newProjectContext(status)
 		want := ""
-		if pc.ValidProjectWorkState(state) {
-			want = state
-		}
 		if before.WorkState != want || before.Readiness != baseline.Readiness || before.Lifecycle != baseline.Lifecycle {
 			t.Fatal("classification changed readiness/lifecycle", before)
 		}
@@ -627,5 +624,19 @@ func TestProjectContextAdversarialBudgetsAndVerboseDrift(t *testing.T) {
 			}
 			decodeContext(t, out.String())
 		}
+	}
+}
+
+func TestProjectContextDevelopmentKeepsTechnicalReadiness(t *testing.T) {
+	status := contextFixture()
+	status.Development = &pc.DeclarationDevelopmentContext{Posture: "ready", Purpose: "WebDAV", CurrentFocus: "Implement service", Progress: "Not deployed", NextAction: "Start first handler", SnapshotRef: "/v1/projects/test/development"}
+	view := newProjectContext(status)
+	if view.Development == nil || view.Development.CurrentFocus != "Implement service" || view.Readiness.Healthy.State != pc.DeclarationUnknown {
+		t.Fatalf("development mixed with runtime health: %+v", view)
+	}
+	status.Development.CurrentFocus = "unsafe\x1b[31m"
+	view = newProjectContext(status)
+	if view.Development != nil || view.Omitted["development"] != 1 {
+		t.Fatal("unsafe context was not qualified as omitted")
 	}
 }

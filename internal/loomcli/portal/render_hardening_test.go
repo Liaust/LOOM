@@ -39,7 +39,7 @@ func TestPortalFootersAndHelpAdvertiseImplementedKeys(t *testing.T) {
 	}
 
 	help := RenderHelp(testMode())
-	for _, want := range []string{"search screens and navigation", "#capabilities", "raw LOOM command mode", "object diagnostics search", "preview / confirm", "complete in command mode"} {
+	for _, want := range []string{"search screens and navigation", "#projects", "raw LOOM command mode", "object diagnostics search", "preview / confirm", "complete in command mode"} {
 		if !strings.Contains(help, want) {
 			t.Fatalf("help missing %q:\n%s", want, help)
 		}

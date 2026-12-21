@@ -114,6 +114,47 @@ func TestNotesRecoveryPublicationVerifiesFreshInventory(t *testing.T) {
 	}
 }
 
+func TestNotesRecoveryNightlyPublicationRetainsReceiptOnReplay(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cohorts")
+	id := "notes-20261019T020000Z-12345678"
+	notesFixture(t, root, id)
+	path := filepath.Join(root, id, "cohort.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cohort map[string]any
+	if err := json.Unmarshal(raw, &cohort); err != nil {
+		t.Fatal(err)
+	}
+	cohort["protection_night"], cohort["backup_operation_id"] = "2026-10-19", "owned-package-operation"
+	raw, err = json.Marshal(cohort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWriteOperational(t, path, raw)
+	records := filepath.Join(filepath.Dir(root), "publications")
+	original, err := RecordNotesRecoveryPublication(t.Context(), root, id, records, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hash, err := ReadNotesRecoveryPublication(records, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := RecordNotesRecoveryPublication(t.Context(), root, id, records, false)
+	if err != nil || !replayed.RecordedAt.Equal(original.RecordedAt) {
+		t.Fatalf("replay changed the publication receipt: %v", err)
+	}
+	if _, got, err := ReadNotesRecoveryPublication(records, id); err != nil || got != hash {
+		t.Fatalf("replay invalidated the offsite receipt reference: %v", err)
+	}
+	mustWriteOperational(t, filepath.Join(root, id, "main-state.tar.gz"), []byte("different capture bytes"))
+	if _, err := RecordNotesRecoveryPublication(t.Context(), root, id, records, false); err == nil {
+		t.Fatal("changed capture replaced its existing nightly receipt")
+	}
+}
+
 func TestNotesRecoveryRetentionProtectionAndApply(t *testing.T) {
 	base := t.TempDir()
 	root, proofs := filepath.Join(base, "cohorts"), filepath.Join(base, "protection")

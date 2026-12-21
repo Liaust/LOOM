@@ -29,7 +29,7 @@ func TestAgentWorklogListRequiresWorkContextJSON(t *testing.T) {
 }
 
 func TestAgentWorklogWriteRequiresWorkContext(t *testing.T) {
-	stdout, stderr, err := executeRootCommand("agent", "worklog", "write", "--summary", "test")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newAgentCommand), "agent", "worklog", "write", "--summary", "test")
 	if err == nil {
 		t.Fatal("agent worklog write without --work-context should return an error")
 	}
@@ -39,6 +39,31 @@ func TestAgentWorklogWriteRequiresWorkContext(t *testing.T) {
 	for _, want := range []string{"agents.work_context_required", "Pass --work-context"} {
 		if !strings.Contains(stderr, want) {
 			t.Fatalf("stderr missing %q:\n%s", want, stderr)
+		}
+	}
+}
+
+func TestAgentCommandsRetainWorkAndHistoryWithoutToolDispatch(t *testing.T) {
+	root := ownerTestRoot(newAgentCommand)
+	for _, args := range [][]string{
+		{"agent", "access-session", "inspect"},
+		{"agent", "work-context", "create"},
+		{"agent", "worklog", "write"},
+		{"agent", "tool-call", "inspect"},
+		{"agent", "tool-view", "inspect"},
+		{"agent", "pack", "status"},
+		{"auth", "whoami"},
+	} {
+		cmd, remaining, err := root.Find(args)
+		if err != nil || len(remaining) != 0 || !cmd.Runnable() {
+			t.Fatalf("could not resolve command %v: remaining=%v err=%v", args, remaining, err)
+		}
+	}
+	for _, removed := range []string{"tools search", "tool inspect", "call"} {
+		args := append([]string{"agent"}, strings.Fields(removed)...)
+		cmd, remaining, err := root.Find(args)
+		if err == nil && len(remaining) == 0 && cmd.Runnable() {
+			t.Fatalf("retired command %v still resolves", args)
 		}
 	}
 }

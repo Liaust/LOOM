@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +15,8 @@ import (
 
 	"loom.local/loom/internal/box"
 	"loom.local/loom/internal/boxregistry"
+	"loom.local/loom/internal/idempotency"
+	"loom.local/loom/internal/projectapply"
 	pc "loom.local/loom/internal/projectcontracts"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/response"
@@ -23,7 +27,7 @@ var scaffoldBoxSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$`)
 // Rootless creation cannot establish placement. Validate an existing exact
 // selected project before the legacy handler can replay an idempotency receipt.
 func (s Server) handleProjectsInBox(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || s.services.Boxes == nil {
+	if r.Method != http.MethodPost || s.services.Boxes == nil || strings.TrimSpace(r.Header.Get(idempotency.Header)) == "" {
 		s.handleProjects(w, r)
 		return
 	}
@@ -43,7 +47,7 @@ func (s Server) handleProjectsInBox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !input.IfNotExists || !scaffoldBoxSlug.MatchString(input.Slug) {
-		s.writeError(w, cid, 409, "project.placement_required", "projects", "create", "Use the scoped scaffold route for new projects; if-not-exists requires an exact existing machine slug.", nil)
+		s.retiredProjectWrite(w, r)
 		return
 	}
 	if s.services.Projects.DB == nil {
@@ -61,65 +65,94 @@ func (s Server) handleProjectsInBox(w http.ResponseWriter, r *http.Request) {
 	s.handleProjects(w, r)
 }
 
-// Register this handler instead of the legacy unscoped scaffold route.
+type projectCreationJournal interface {
+	ResumeCreatedProject(context.Context, projectapply.Principal, string, string, string, bool) (pc.DeclarationResult, error)
+}
+
 func (s Server) handleProjectScaffoldsInBox(w http.ResponseWriter, r *http.Request) {
-	cid, _ := requestMeta(r)
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		s.writeError(w, cid, 405, "method.not_allowed", "projects", "scaffold", "Use POST to scaffold a project.", nil)
+	journal, ok := s.services.ProjectDeclaration.(projectCreationJournal)
+	if r.Method != http.MethodPost || !ok {
+		s.retiredProjectWrite(w, r)
 		return
 	}
-	if s.services.Boxes == nil {
-		s.handleProjectScaffolds(w, r)
-		return
-	}
+	cid, ctx := requestMeta(r)
 	if trusted, _ := r.Context().Value(localFileTransportKey{}).(bool); !trusted {
-		s.writeError(w, cid, 403, "files.local_transport_required", "projects", "scaffold", "Project creation requires the operator Unix socket.", nil)
+		s.writeError(w, cid, 403, "files.local_transport_required", "projects", "scaffold", "Saved project creation requires the operator Unix socket.", nil)
 		return
 	}
 	var input pc.ScaffoldOptions
 	if err := decodeBoxMembership(r, &input, "mode", "name", "slug", "owner_node", "preset", "facets", "directory", "directory_source", "box_default_used", "box_root", "box_profile", "box_contract_path", "force", "dry_run", "project_id", "repository_members"); err != nil {
-		s.writeError(w, cid, 400, "project.scaffold_invalid", "projects", "scaffold", "Supply exact bounded project scaffold JSON.", nil)
+		s.writeError(w, cid, 400, "project.scaffold_invalid", "projects", "scaffold", "Use the original saved request.", nil)
 		return
 	}
-	selection, err := s.boxSelection(r)
-	if err != nil || selection == nil {
-		s.writeError(w, cid, 400, "box.selection_invalid", "projects", "scaffold", "Select an available destination Box.", nil)
+	if input.Mode != pc.ScaffoldModeDeclaration || input.Force {
+		s.retiredProjectWrite(w, r)
 		return
 	}
-	r = r.WithContext(boxregistry.WithSelection(r.Context(), *selection))
-	input, root, err := s.normalizeProjectScaffoldInBox(r, input, *selection)
-	if err != nil {
-		s.writeError(w, cid, 400, "project.scaffold_invalid", "projects", "scaffold", err.Error(), nil)
-		return
-	}
-	if s.services.Projects.DB == nil && !input.DryRun {
-		s.writeError(w, cid, 503, "project.scaffold_unavailable", "projects", "scaffold", "Project registry is required before creating source files.", nil)
-		return
-	}
-	if s.services.Projects.DB != nil {
-		if err := s.services.Projects.ValidateScaffoldTarget(r.Context(), input.Slug, root); err != nil {
-			s.writeError(w, cid, 409, "project.scaffold_identity_conflict", "projects", "scaffold", err.Error(), nil)
+	var root string
+	var err error
+	if s.services.Boxes != nil {
+		selection, selectionErr := s.boxSelection(r)
+		if selectionErr != nil || selection == nil {
+			s.writeError(w, cid, 400, "box.selection_invalid", "projects", "scaffold", "Select the original Box.", nil)
 			return
 		}
-	}
-	result, err := pc.ScaffoldProject(input)
-	if err != nil {
-		if result.SourceState == "source_created" {
-			s.writeProjectCreatePending(w, r, result, "project.scaffold_failed", "Project source was retained, but creation did not finish.", err)
-			return
+		ctx = boxregistry.WithSelection(ctx, *selection)
+		input, root, err = s.normalizeProjectScaffoldInBox(r.WithContext(ctx), input, *selection)
+	} else {
+		input.Slug = firstNonEmptyHTTP(input.Slug, pc.DeriveProjectSlug(input.Name))
+		if input.Directory == "" {
+			input.Directory, err = s.backendProjectParent()
 		}
-		s.writeError(w, cid, 400, "project.scaffold_failed", "projects", "scaffold", "Could not scaffold the selected project.", err)
+		if err == nil {
+			root, err = s.normalizeBackendProjectRoot(filepath.Join(input.Directory, input.Slug))
+		}
+	}
+	if err != nil {
+		s.retiredProjectWrite(w, r)
 		return
 	}
-	if input.Mode == pc.ScaffoldModeDeclaration && !input.DryRun && !s.connectCreatedProject(w, r, &result) {
+	if physical, err := filepath.EvalSymlinks(root); err != nil || physical != root {
+		s.retiredProjectWrite(w, r)
 		return
 	}
-	status := http.StatusCreated
+	principal, err := s.declarationPrincipal(r.WithContext(ctx))
+	if err != nil {
+		s.writeDeclarationError(w, r, err, nil, false)
+		return
+	}
+	loaded, err := pc.LoadProject(root)
+	if err != nil || loaded.Declaration == nil || loaded.Declaration.Project.Slug != input.Slug {
+		s.retiredProjectWrite(w, r)
+		return
+	}
+	project := loaded.Declaration.Project
+	operation, err := journal.ResumeCreatedProject(ctx, principal, project.ID, root, firstNonEmptyHTTP(input.OwnerNode, project.OwnerNode), input.DryRun)
+	var failure *projectapply.Failure
+	if errors.As(err, &failure) && failure.Cause == "project_registration_retired" {
+		s.retiredProjectWrite(w, r)
+		return
+	}
+	if err != nil && operation.OperationID == "" {
+		s.writeDeclarationError(w, r, err, nil, true)
+		return
+	}
+	result := pc.ScaffoldResult{
+		OK: true, SourceState: "source_created", Mode: pc.ScaffoldModeDeclaration, Name: project.Name, Slug: project.Slug,
+		ProjectID: project.ID, OwnerNode: project.OwnerNode, ProjectRoot: root, ContractPath: loaded.ContractPath,
+		Registration: &operation,
+	}
+	if err != nil || !input.DryRun && operation.State != pc.DeclarationOperationSucceeded {
+		s.writeProjectCreatePending(w, r, result, "project.context_pending", "The source was preserved. Inspect the saved declaration operation.", err)
+		return
+	}
 	if input.DryRun {
-		status = http.StatusOK
+		result.Validation.State = pc.ScaffoldValidationPlannedOnly
+	} else {
+		result.Validation = pc.ScaffoldValidationSummary{State: pc.ScaffoldValidationPassed, OK: true}
+		result.ContextState = "registered_refresh_pending"
 	}
-	response.WriteJSON(w, status, response.Success(cid, result))
+	response.WriteJSON(w, http.StatusOK, response.Success(cid, result))
 }
 
 func (s Server) normalizeProjectScaffoldInBox(r *http.Request, input pc.ScaffoldOptions, selection boxregistry.ResolvedSelection) (pc.ScaffoldOptions, string, error) {

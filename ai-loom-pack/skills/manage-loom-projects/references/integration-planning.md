@@ -1,25 +1,21 @@
 # Plan Integration Before Infrastructure
 
-For a new repository/project, or a feature that introduces or changes runtime,
-state, scheduling or shared infrastructure, design its fit with deployed LOOM
+For a change that introduces runtime, persistent state, scheduling or shared
+infrastructure, or changes their ownership, design its fit with deployed LOOM
 before implementing that infrastructure. Do not build a standalone deployment,
 credential, task or sync system and only then discover how to retrofit it.
 
-Keep a short integration section in the existing project/feature plan. For a
-simple local library or research repository, one sentence saying which LOOM
-surfaces it uses and that no managed runtime is needed can be enough. Small
-fixes, ordinary source reads and unrelated edits need no new plan or approvals.
+Keep a short integration section in the existing project/feature plan. A plain
+library, ordinary folder, small fix or source read needs no new plan or approvals.
 
-Register projects in their selected Box normally. `.loom` belongs to the
-surrounding project workspace; member Git repos/client deliverables stay
-portable and need no LOOM SDK, managed declaration or optional development
-pack for ordinary coding/builds/tests. Main may be the test host rather than
-the client target: do not let a missing LOOM adapter dictate the deliverable's
-language or architecture. Only requested managed resources use adapters.
+Keep member repositories and client deliverables portable. Work from
+their normal source, build and test setup. Main can be the test host while the
+requested deliverable runs elsewhere. Preserve existing workspace declarations
+as context for retained bindings.
 Resolve work policy with `loom box context --json`; account identity and work
 Box are separate. Follow that Box's Basecamp rules throughout this guide:
 Company reporting, even an existing-task update/completion or remote draft,
-requires the operator's explicit approval. Prepare locally; never mirror Company
+requires Operator's explicit approval. Prepare locally; never mirror Company
 content into Personal task/knowledge systems. Missing auth holds only that tool.
 
 ## Record The Relevant Fit
@@ -28,16 +24,19 @@ content into Personal task/knowledge systems. Missing auth holds only that tool.
   project and repository paths; where authoritative data lives. Use the existing
   project layout and normal ecosystem files. No fake Git membership, duplicate
   database, hidden second workspace or copy of generated views.
-- **Existing owners:** reuse LOOM's relevant project, runtime, job, schedule,
-  credential, file/knowledge and protection primitives. Basecamp owns task state;
-  Provenance owns qualified durable meaning. Do not clone their infrastructure
-  into an application. State which surfaces are unnecessary instead of activating
+- **Existing owners:** use native execution, services and timers, approved
+  profile credentials and existing file/knowledge and protection owners.
+  Keep standing task capture and existing items in Basecamp. Use shared Boards
+  when work is organized there.
+  Keep durable decisions with the owning project and link the evidence. Do not
+  clone these systems into an application. State which surfaces are unnecessary instead of activating
   everything by default.
 - **Supported build and run path:** verify the current command/contract and
   actual producer/adapter support before choosing service wrappers or deployment
   architecture. Read known source/reference directly; use a relevant supported
   check when needed. Planned is not deployed, and declaration acceptance is not
-  proof of working execution. See [managed applications](managed-applications.md).
+  proof of working execution. Use the [retained application
+  reference](managed-applications.md) only for old installations and evidence.
 - **Bindings and lifetime:** use genuine settings and approved credential/data
   references, portable application code and normal package manifests. Choose the
   real runtime owner; persistent Main work must not accidentally depend on a Mac
@@ -67,14 +66,16 @@ deployment can package Rust.
 This planning step does not authorize deployment, credentials, public exposure,
 spending or destructive changes. It also does not require registering every
 script, adopting an optional repo-development pack, creating another document,
-or obtaining the operator's approval for each ordinary implementation step. Pass the
+or obtaining Operator's approval for each ordinary implementation step. Pass the
 relevant integration decisions to delegated workers without private agent memory.
 
 ## Report Substantial Friction
 
 When LOOM substantially blocks a workflow, forces repeated rework/duplicate
 infrastructure, or appears unable to support a required feature, write a concise
-report in the owning project's existing issue/handoff area and add it to Basecamp.
+report in the owning project's existing issue/handoff area. Only add it to Basecamp
+when the account policy authorizes it. Tyler prepares every proposed write
+locally unless Operator already approved that exact change.
 This applies during planning or implementation, even when the agent fixes the
 problem in the same task. Routine tool errors need no separate report.
 

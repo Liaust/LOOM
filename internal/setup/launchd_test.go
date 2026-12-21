@@ -12,7 +12,7 @@ import (
 func TestPlanLaunchdWorkspaceUsesUserPathsAndLaunchAgent(t *testing.T) {
 	t.Parallel()
 
-	home := filepath.Join(t.TempDir(), "home", "leonardo")
+	home := filepath.Join(t.TempDir(), "home", "operator")
 	plan, err := Plan(PlannerInput{
 		Spec: SetupSpec{
 			NodeKind:       "workspace",
@@ -58,7 +58,7 @@ func TestPlanLaunchdWorkspaceUsesUserPathsAndLaunchAgent(t *testing.T) {
 func TestApplyLaunchdWorkspaceWritesPlistLoadsAndRecordsService(t *testing.T) {
 	t.Parallel()
 
-	home := filepath.Join(t.TempDir(), "home", "leonardo")
+	home := filepath.Join(t.TempDir(), "home", "operator")
 	runner := &fakeLaunchdRunner{
 		printResults: []fakeLaunchdResult{
 			{err: errors.New("not loaded")},
@@ -74,7 +74,7 @@ func TestApplyLaunchdWorkspaceWritesPlistLoadsAndRecordsService(t *testing.T) {
 			InstallMode:    InstallModeService,
 			ServiceManager: ServiceManagerLaunchd,
 			HomeDir:        home,
-			UserName:       "leonardo",
+			UserName:       "operator",
 		},
 		Facts:         testMacFacts(home),
 		Yes:           true,
@@ -121,7 +121,7 @@ func TestApplyLaunchdWorkspaceWritesPlistLoadsAndRecordsService(t *testing.T) {
 func TestApplyLaunchdWorkspaceKeepsLoadedService(t *testing.T) {
 	t.Parallel()
 
-	home := filepath.Join(t.TempDir(), "home", "leonardo")
+	home := filepath.Join(t.TempDir(), "home", "operator")
 	runner := &fakeLaunchdRunner{
 		printResults: []fakeLaunchdResult{
 			{output: "pid = 123\n"},
@@ -137,7 +137,7 @@ func TestApplyLaunchdWorkspaceKeepsLoadedService(t *testing.T) {
 			InstallMode:    InstallModeService,
 			ServiceManager: ServiceManagerLaunchd,
 			HomeDir:        home,
-			UserName:       "leonardo",
+			UserName:       "operator",
 		},
 		Facts:         testMacFacts(home),
 		Yes:           true,
@@ -163,7 +163,7 @@ func TestApplyLaunchdWorkspaceRetriesRecoverableBootstrapFailure(t *testing.T) {
 	setupLaunchdRepairDelay = 0
 	defer func() { setupLaunchdRepairDelay = previousDelay }()
 
-	home := filepath.Join(t.TempDir(), "home", "leonardo")
+	home := filepath.Join(t.TempDir(), "home", "operator")
 	runner := &fakeLaunchdRunner{
 		printResults: []fakeLaunchdResult{
 			{err: errors.New("not loaded")},
@@ -184,7 +184,7 @@ func TestApplyLaunchdWorkspaceRetriesRecoverableBootstrapFailure(t *testing.T) {
 			InstallMode:    InstallModeService,
 			ServiceManager: ServiceManagerLaunchd,
 			HomeDir:        home,
-			UserName:       "leonardo",
+			UserName:       "operator",
 		},
 		Facts:         testMacFacts(home),
 		Yes:           true,
@@ -208,7 +208,7 @@ func TestApplyLaunchdWorkspaceRetriesRecoverableBootstrapFailure(t *testing.T) {
 func TestApplyLaunchdWorkspaceAcceptsLoadedServiceAfterKickstartExit37(t *testing.T) {
 	t.Parallel()
 
-	home := filepath.Join(t.TempDir(), "home", "leonardo")
+	home := filepath.Join(t.TempDir(), "home", "operator")
 	runner := &fakeLaunchdRunner{
 		printResults: []fakeLaunchdResult{
 			{output: "pid = 123\n"},
@@ -228,7 +228,7 @@ func TestApplyLaunchdWorkspaceAcceptsLoadedServiceAfterKickstartExit37(t *testin
 			InstallMode:    InstallModeService,
 			ServiceManager: ServiceManagerLaunchd,
 			HomeDir:        home,
-			UserName:       "leonardo",
+			UserName:       "operator",
 		},
 		Facts:         testMacFacts(home),
 		Yes:           true,
@@ -252,7 +252,7 @@ func TestApplyLaunchdWorkspaceAcceptsLoadedServiceAfterKickstartExit37(t *testin
 func TestDoctorLaunchAgentMissingReportsRepairAndRepairDryRun(t *testing.T) {
 	t.Parallel()
 
-	home := filepath.Join(t.TempDir(), "home", "leonardo")
+	home := filepath.Join(t.TempDir(), "home", "operator")
 	plan, err := Plan(PlannerInput{
 		Spec: SetupSpec{
 			NodeKind:       "workspace",
@@ -298,7 +298,7 @@ func TestDoctorLaunchAgentMissingReportsRepairAndRepairDryRun(t *testing.T) {
 func TestStatusLaunchAgentNotLoaded(t *testing.T) {
 	t.Parallel()
 
-	home := filepath.Join(t.TempDir(), "home", "leonardo")
+	home := filepath.Join(t.TempDir(), "home", "operator")
 	plan, err := Plan(PlannerInput{
 		Spec: SetupSpec{
 			NodeKind:       "workspace",
@@ -354,7 +354,7 @@ func testMacFacts(home string) TargetFacts {
 		OS:         "darwin",
 		Arch:       "arm64",
 		Hostname:   "macbook",
-		UserName:   "leonardo",
+		UserName:   "operator",
 		HomeDir:    home,
 		HasLaunchd: true,
 		HasGit:     true,

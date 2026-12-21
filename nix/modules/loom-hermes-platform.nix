@@ -68,11 +68,6 @@ in {
     };
     port = lib.mkOption { type = lib.types.port; default = 9119; };
     interface = lib.mkOption { type = lib.types.str; default = "wg0"; };
-    timeZone = lib.mkOption {
-      type = lib.types.str;
-      default = if config.time.timeZone == null then "UTC" else config.time.timeZone;
-      description = "Timezone for native scheduling and the recovery timer.";
-    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -86,7 +81,6 @@ in {
     users.users.agents.packages = [ native runtime recovery boxAgent ];
     systemd.tmpfiles.rules = [
       "d ${state} 0700 agents agents - -"
-      "d ${workspace}/recovery-hermes-native 2750 agents loom - -"
       "d /run/loom-mina-schedules 0755 root root - -"
     ];
     systemd.services.loomd.environment = {
@@ -167,7 +161,7 @@ in {
           + ":/etc/profiles/per-user/agents/bin:/home/agents/.local/bin:/run/current-system/sw/bin");
       } // lib.optionalAttrs config.loom.agentDesktop.enable {
         HERMES_CUA_DRIVER_CMD = "/run/current-system/sw/bin/loom-hermes-desktop";
-        XDG_RUNTIME_DIR = "/run/user/${toString config.users.users.agents.uid}";
+        XDG_RUNTIME_DIR = "/run/user/1002";
       };
       serviceConfig = {
         Type = "simple";
@@ -193,8 +187,8 @@ in {
       unitConfig.RequiresMountsFor = [ workspace ];
       environment = config.systemd.services.loom-hermes-platform.environment // {
         PATH = lib.mkForce config.systemd.services.loom-hermes-platform.environment.PATH;
-        XDG_RUNTIME_DIR = "/run/user/${toString config.users.users.agents.uid}";
-        TZ = cfg.timeZone;
+        XDG_RUNTIME_DIR = "/run/user/1002";
+        TZ = "Europe/Amsterdam";
       };
       serviceConfig = {
         Type = "simple";
@@ -212,13 +206,18 @@ in {
     systemd.services.loom-hermes-native-recovery = {
       description = "Signed current native Hermes durable-state capture";
       after = [ "loom-hermes-platform.service" ];
-      unitConfig.RequiresMountsFor = [ workspace state ];
+      restartIfChanged = false;
+      unitConfig = {
+        RequiresMountsFor = [ workspace state ];
+        AssertPathIsMountPoint = "/srv/loom";
+      };
       serviceConfig = {
         Type = "oneshot";
         User = "agents";
         Group = "loom";
         WorkingDirectory = workspace;
         UMask = "0027";
+        ExecStartPre = "${pkgs.coreutils}/bin/env PATH=${pkgs.acl}/bin ${pkgs.python3}/bin/python3 ${../../scripts/loom-recovery-directory.py} --group-reader --reader loom /srv/loom agents loom ${workspace}/recovery-hermes-native";
         ExecStart = "${recovery}/bin/loom-hermes-native-recovery";
         TimeoutStartSec = 300;
         NoNewPrivileges = true;
@@ -227,7 +226,7 @@ in {
     systemd.timers.loom-hermes-native-recovery = {
       wantedBy = [ "timers.target" ];
       timerConfig = {
-        OnCalendar = "*-*-* 02:35:00 ${cfg.timeZone}";
+        OnCalendar = "*-*-* 02:35:00 Europe/Amsterdam";
         Persistent = false;
         RandomizedDelaySec = 0;
       };

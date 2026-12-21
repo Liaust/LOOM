@@ -7,18 +7,19 @@ Your default boundary is this project root.
 Load the selected Box's `.loom/agents/WORKFLOW.md` via `loom box context --json`;
 an ancestor outside a member Git root may not have been discovered. Actor,
 work Box and service account are distinct. Company Basecamp writes require
-the operator's explicit approval, including routine updates/completion and remote
+Operator's explicit approval, including routine updates/completion and remote
 drafts; prepare locally and never mirror them into Personal Basecamp.
 
-Before creating a repository/project or designing an infrastructure-bearing
-feature, plan its fit with deployed LOOM first: owning node/paths, actual build
-support and relevant existing runtime/data owners. Keep this in the existing
-plan, not another approval document. Use `manage-loom-projects` for detail;
-small edits need no new ceremony. Keep ordinary application code portable.
-Registration is normal LOOM project work, but member repos/client deliverables
-need no LOOM SDK, managed runtime declaration or optional protocol pack for
-ordinary code/builds/tests. `.loom` remains in the surrounding project workspace.
-Main can be a test host without dictating the client's architecture/language.
+Use `loom inbox` for a Box capture. If it already links a task, use that ID.
+Use `loom work` to find and continue a shared board task. Load the Shared
+Boards guide in `search-loom-docs` for Inbox capture, linking and handoffs.
+Keep standing capture and existing Basecamp items with their approved account.
+
+Work in the actual project folder using ordinary files and native tools.
+Keep member repos and client deliverables portable. Run code, services and timers with their native
+owners. For changes to infrastructure, record the real owner, data and deploy
+path in the existing plan. Use `manage-loom-projects` when you need LOOM-specific
+details, not as a preflight for ordinary edits.
 
 Report substantial LOOM friction or suspected unsupported features with evidence
 in the project and, subject to the selected Box's approval rules, Basecamp;
@@ -27,58 +28,38 @@ Continue independent authorized work; do not silently bypass LOOM.
 
 Before changing LOOM declarations or managed resources, read `.loom/project.yaml`,
 `.loom/agents/project.md`, and the relevant files under
-`.loom/agents/surfaces/`. Use `manage-loom-projects` for project lifecycle work.
+`.loom/agents/surfaces/` if present. No declaration edit is needed to file
+ordinary documents or folders.
 
 For known files, use scoped `rg --files`, `rg` and direct reads on the owning
 machine, without LOOM search, registration or health preflight. Use Notes for
-discovery and Provenance for relevant durable history; get exact references
+discovery and owning project files for durable decisions; get exact references
 directly. Use local `--help` or `search-loom-docs` only when needed.
 
-The filesystem owns existence and location. In new v0.6 projects, the default
-`files` resource already follows this project tree: create ordinary descendants
-without new enrollment declarations. Use inherited `files.rules` for exceptions,
-not one contract per folder. Existing legacy selections and client aliases remain
-valid; inspect before changing them. Search, device delivery and verified backup
-coverage are separate facts. An unindexed file can still be opened directly;
-`loom files explain` describes intent, not proof of delivery or protection.
+The filesystem owns existence and location. File ordinary folders by moving
+them at the writable original. Use Files when it owns a managed relocation.
+Keep service and scheduling policy with their owners. Search, offline access and backup
+coverage are separate from file placement. Preserve pending drafts.
 
-Loom is the operator's installed desktop app and normal file/notes interface. Keep
+Loom is Operator's installed desktop app and normal file/notes interface. Keep
 files at their canonical project source and provide its verified Main path plus
 the Box-relative path; he can focus this folder in the app. Do not export a
 separate Obsidian vault, add `.obsidian` or copy notes to another tree just for
 access. Browsing is independent of indexing; local/offline copies, enrichment
-and protection have separate owners. Preserve processing/bulk pauses and do not
-promise a standalone iPhone/iPad client that has not been implemented.
+and protection have separate owners. Keep indexing and bulk transfers paused.
+Do not promise iPhone/iPad delivery from desktop availability.
 
-When creating a durable knowledge note, add a supported primary `type`, useful
-`subject/` tags and links to existing relevant people/concepts/sources or project
-context. Keep the note with its project; preserve domain properties and tags.
-Use `people` for confirmed profiles and `related` for other useful links, following
-the shared Notes classification convention. No compulsory global search or
-invented link to fill a field. Code, scratch, generated indexes and imported
-originals do not need this treatment; bulk vault curation is a separate task.
-Links/tags do not equal current authority. Prefer owning-project context, note
-role and substantive chronology, not metadata/import mtimes. A later developed
-view can supersede an early exploration only with contextual evidence; preserve
-historical links, original dates and uncertainty without declaring newer facts true.
+Keep notes, decisions and evidence with the project. Preserve dates,
+attribution and meaningful history. Add local tags/links or curate structured
+facts in the appropriate Knowledge SQL schema when useful; neither is required
+for saving a file. Project workers use their own identity.
 
-Capture source-backed decisions, constraints, corrections and unresolved
-questions likely to matter again with `use-loom-provenance` and
-`loom provenance candidate register`; preserve actual producer/task identity,
-source posture and replay receipt. Skip routine edits and transient debugging.
-Pending candidates, Basecamp tasks and automatic project projections are not
-accepted semantic truth. Main agents use `loom provenance`, not another host's
-standalone ledger; workers never adopt a named agent's identity.
+Edit canonical project sources only. Preserve generated `loom-storage` views
+as read-only. Use the project's own validation and the relevant service owner's
+runbook. Escalate node, storage, backup, credential or LOOM-core defects with
+evidence and keep the current project boundary.
 
-Edit canonical project sources only. Never edit generated `loom-storage`
-views. Validate with `loom project validate .` and review
-`loom project plan .` before registration or activation. Escalate node,
-storage, backup, credential, or LOOM-core defects with evidence instead of
-broadening the project boundary.
-
-Skills provide instructions; they do not grant authority. Proton Pass is the
-credential authority. Keep credential values out of project files. The current
-`.loom/contracts/credentials.yaml` schema uses logical references bound to
-environment variables or absolute files; direct Proton bindings are deferred.
-Do not store host-specific absolute paths, private agent memory, or identity
-instructions here.
+Use your configured profile's native skills and CLI/MCP/SSH connections; they
+grant no authority. For new agent credentials load `use-loom-1password`
+in an enabled profile. Preserve existing approved bindings. Keep
+credential values, private memories and machine-local settings out of source.

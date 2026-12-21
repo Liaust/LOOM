@@ -15,9 +15,12 @@ func RuntimeStatus(ctx context.Context, maintenanceService maintenance.Service, 
 	if err != nil {
 		return RuntimeState{}, err
 	}
-	items, err := workerService.ListWorkers(ctx, workers.WorkerFilter{Limit: 200})
-	if err != nil {
-		return RuntimeState{}, err
+	var items []workers.WorkerListItem
+	if workerService.Registry != nil {
+		items, err = workerService.ListWorkers(ctx, workers.WorkerFilter{Limit: 200})
+		if err != nil {
+			return RuntimeState{}, err
+		}
 	}
 	queue, err := jobService.JobQueueSummary(ctx)
 	if err != nil {
@@ -25,7 +28,7 @@ func RuntimeStatus(ctx context.Context, maintenanceService maintenance.Service, 
 	}
 	result := RuntimeState{Available: true, State: SourceLive, DatabaseState: db.Status, MigrationsCurrent: migrationsCurrent(db), Freshness: Freshness{SourceUpdatedAt: now, StaleAfterSeconds: 30, SourceState: SourceLive}}
 	for _, item := range items {
-		if !item.Enabled {
+		if _, present := workerService.Registry.Get(item.WorkerKind); !item.Enabled || !present {
 			continue
 		}
 		result.EnabledWorkers++

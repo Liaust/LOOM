@@ -52,17 +52,19 @@ type inventoryScan struct {
 }
 
 type InventoryState struct {
-	CountersReady       bool            `json:"counters_ready"`
-	LaneExclusionsReady bool            `json:"lane_exclusions_ready,omitempty"`
-	Counts              InventoryCounts `json:"counts"`
-	ObservedAt          time.Time       `json:"observed_at"`
-	WatchReason         string          `json:"watch_reason,omitempty"`
-	WatchDetail         string          `json:"watch_detail,omitempty"`
-	Sequence            int64           `json:"sequence"`
-	Complete            bool            `json:"complete"`
-	Degraded            string          `json:"degraded,omitempty"`
-	NextRepair          time.Time       `json:"next_repair"`
-	Scans               []inventoryScan `json:"scans,omitempty"`
+	CountersReady       bool                  `json:"counters_ready"`
+	LaneExclusionsReady bool                  `json:"lane_exclusions_ready,omitempty"`
+	Counts              InventoryCounts       `json:"counts"`
+	ObservedAt          time.Time             `json:"observed_at"`
+	WatchReason         string                `json:"watch_reason,omitempty"`
+	WatchDetail         string                `json:"watch_detail,omitempty"`
+	Sequence            int64                 `json:"sequence"`
+	Complete            bool                  `json:"complete"`
+	Degraded            string                `json:"degraded,omitempty"`
+	NextRepair          time.Time             `json:"next_repair"`
+	Scans               []inventoryScan       `json:"scans,omitempty"`
+	VerifiedChanges     *verifiedChangeWindow `json:"verified_changes,omitempty"`
+	SourceFeedStamp     string                `json:"source_feed_stamp,omitempty"`
 }
 
 // Page carries explicit completeness: absence from a bounded page never proves
@@ -259,6 +261,7 @@ func (i SourceInventory) beginWatch(ctx context.Context, scope InventoryScope, p
 		s.WatchReason = posture
 		s.WatchDetail = detail
 		s.enqueue(scope.Prefix)
+		s.VerifiedChanges = nil
 		s.NextRepair = now
 		return nil
 	})
@@ -270,11 +273,17 @@ func (i SourceInventory) Hint(ctx context.Context, scope InventoryScope, relativ
 	return i.Store.WithInventory(ctx, scope, func(r InventoryRecords) error {
 		if relative == "" {
 			r.State().enqueue(scope.Prefix)
+			r.State().VerifiedChanges = nil
 			return nil
 		}
-		if _, err := noFollowInfo(scope.Root, scope.Prefix); err != nil {
+		rootIdentity, err := verifiedRootIdentity(scope)
+		if err != nil {
 			r.State().Degraded = "source_unavailable"
 			return nil
+		}
+		if window := r.State().VerifiedChanges; window != nil && window.Root != rootIdentity {
+			r.State().VerifiedChanges = nil
+			r.State().enqueue(scope.Prefix)
 		}
 		if !inventoryContains(scope.Prefix, relative) || !inventoryPath(strings.TrimSuffix(relative, "/")) {
 			return ErrHeld
@@ -352,7 +361,13 @@ func inventoryObserve(ctx context.Context, r InventoryRecords, e InventoryEntry,
 	if !e.Present && e.Kind != "directory" {
 		e.Reason = "source_withdrawn"
 	}
-	return r.Put(ctx, e)
+	if err := r.Put(ctx, e); err != nil {
+		return err
+	}
+	if s.VerifiedChanges != nil && (e.Present || old.Present) {
+		s.VerifiedChanges.add(e)
+	}
+	return nil
 }
 
 // Advance performs at most one discovery/withdrawal page. Healthy idle calls
@@ -378,10 +393,17 @@ func (i SourceInventory) Advance(ctx context.Context, scope InventoryScope, now 
 			}
 			s.enqueue(scope.Prefix)
 		}
-		if _, err := noFollowInfo(scope.Root, scope.Prefix); err != nil {
+		rootIdentity, err := verifiedRootIdentity(scope)
+		if err != nil {
 			s.Degraded = "source_unavailable"
 			s.NextRepair = now.Add(inventoryRepairInterval(scope, s.Degraded))
 			return nil
+		}
+		if s.VerifiedChanges != nil && s.VerifiedChanges.Root != rootIdentity {
+			s.enqueue(scope.Prefix)
+		}
+		if s.VerifiedChanges == nil || s.VerifiedChanges.Root != rootIdentity {
+			s.VerifiedChanges = newVerifiedChangeWindow(rootIdentity, s.Sequence)
 		}
 		s.Degraded = s.WatchReason
 		scan := &s.Scans[0]

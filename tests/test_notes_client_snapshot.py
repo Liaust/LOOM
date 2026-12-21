@@ -80,6 +80,12 @@ class NativeClientSnapshotTest(unittest.TestCase):
         self.check_bundle(result.stdout)
         with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
             self.assertEqual(archive.extractfile("workspace/native-client/working-set/box/note.md").read(), b"unsent working bytes")
+        if hasattr(info, "st_birthtime"):
+            locator["identity"] = f"{info.st_dev + 1}:{info.st_ino}"
+            (self.workspace / "native-client/working-set-location.json").write_text(json.dumps(locator))
+            remounted = self.native()
+            self.assertEqual(remounted.returncode, 0, remounted.stderr)
+            self.check_bundle(remounted.stdout)
         locator["identity"] = "0:0"
         (self.workspace / "native-client/working-set-location.json").write_text(json.dumps(locator))
         self.assertNotEqual(self.native().returncode, 0)
@@ -301,12 +307,14 @@ class NormalRecoveryNativeSelectionTest(unittest.TestCase):
 
             def run(args, **kwargs):
                 calls.append((shlex.split(args[-1]), kwargs["timeout"]))
-                self.assertEqual(args[:5], ["runuser", "-u", "agents", "--", "ssh"])
+                self.assertEqual(args[:6], ["runuser", "-u", "agents", "--", "timeout", "--signal=KILL"])
+                self.assertEqual(float(args[6]), kwargs["timeout"])
+                self.assertEqual(args[7], "ssh")
                 kwargs["stdout"].write(b"verified composite archive" if len(calls) == 1 else b"verified vault archive")
                 return subprocess.CompletedProcess(args, 0)
 
             with patch.object(recovery.subprocess, "run", side_effect=run):
-                result = recovery.capture_client(cfg, work)
+                result = recovery.capture_client(cfg, work, service_cutoff=float("inf"))
             self.assertEqual(result["workspace_recovery"], "consistent_native_checkpoint")
             self.assertEqual(result["client_sha256"], hashlib.sha256(b"verified composite archive").hexdigest())
             self.assertIn("--workspace", calls[0][0])
@@ -321,7 +329,7 @@ class NormalRecoveryNativeSelectionTest(unittest.TestCase):
                 return completed
 
             with patch.object(recovery.subprocess, "run", side_effect=native_refused):
-                result = recovery.capture_client(cfg, work)
+                result = recovery.capture_client(cfg, work, service_cutoff=float("inf"))
             self.assertEqual(result["workspace_recovery"], "device_unavailable_or_capture_unstable")
             self.assertEqual(result["client_recovery"], "vault_and_intent_exports_not_native_database")
             self.assertEqual(result["client_sha256"], hashlib.sha256(b"verified vault archive").hexdigest())
@@ -339,14 +347,16 @@ class NormalRecoveryNativeSelectionTest(unittest.TestCase):
                 command=shlex.split(args[-1]);calls.append(command)
                 kwargs['stdout'].write(b'native checkpoint' if '--native' in command else b'partial composite')
                 return subprocess.CompletedProcess(args,0 if '--native' in command else 1)
-            with patch.object(recovery.subprocess,'run',side_effect=run):result=recovery.capture_client(cfg,work)
+            with patch.object(recovery.subprocess, "run", side_effect=run):
+                result = recovery.capture_client(cfg, work, service_cutoff=float("inf"))
             self.assertEqual(len(calls),2)
             self.assertEqual(result['client_recovery'],'native_workspace_checkpoint_without_vault')
             self.assertEqual(result['workspace_recovery'],'consistent_native_checkpoint')
             self.assertEqual(result['vault_recovery'],'unavailable_or_not_captured')
             self.assertEqual(result['client_sha256'],hashlib.sha256(b'native checkpoint').hexdigest())
             del cfg['client']['vault'];calls.clear()
-            with patch.object(recovery.subprocess,'run',side_effect=run):result=recovery.capture_client(cfg,work)
+            with patch.object(recovery.subprocess, "run", side_effect=run):
+                result = recovery.capture_client(cfg, work, service_cutoff=float("inf"))
             self.assertEqual(len(calls),1)
             self.assertEqual(result['vault_recovery'],'not_configured')
 
@@ -362,7 +372,7 @@ class NormalRecoveryNativeSelectionTest(unittest.TestCase):
                 raise subprocess.TimeoutExpired(args, 30)
 
             with patch.object(recovery.time, "monotonic", side_effect=[0, 0, 31]), patch.object(recovery.subprocess, "run", side_effect=timeout) as run:
-                result = recovery.capture_client(cfg, work)
+                result = recovery.capture_client(cfg, work, service_cutoff=60)
             self.assertEqual(run.call_count, 1)
             self.assertEqual(result["workspace_recovery"], "device_unavailable_or_capture_unstable")
             self.assertNotIn("client_sha256", result)

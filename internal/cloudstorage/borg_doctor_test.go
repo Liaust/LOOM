@@ -123,7 +123,7 @@ func TestSnapshotBackendStatusTransportFailureRecordsCooldown(t *testing.T) {
 	report, err := SnapshotBackendStatus(context.Background(), SnapshotBackendStatusInput{
 		Config: cfg,
 		Runner: BorgCommandRunner{Exec: func(context.Context, string, BorgCommand, []string) ([]byte, error) {
-			return nil, errors.New("dial tcp 91.98.240.163:23: connect: connection refused")
+			return nil, errors.New("dial tcp 192.0.2.3:23: connect: connection refused")
 		}},
 		Now:  func() time.Time { return now },
 		Live: true,

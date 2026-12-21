@@ -29,6 +29,7 @@ const (
 	TypeProjectScriptExposed          = "project.script.exposed"
 	TypeProjectScriptExposureStale    = "project.script_exposure.stale"
 	TypeProjectScriptExposureBlocked  = "project.script_exposure.blocked"
+	TypeProjectComparisonCaptured     = "project.planning_comparison.captured"
 	TypeObjectIngested                = "object.ingested"
 	TypeObjectVersionCreated          = "object.version.created"
 	TypeObjectScopeLinked             = "object.scope_linked"
@@ -37,6 +38,11 @@ const (
 	TypeChunksCreated                 = "chunks.created"
 	TypeSearchIndexed                 = "search.indexed"
 	TypeSearchIndexFailed             = "search.index_failed"
+	TypeEntityRegistrationAccepted    = "knowledge.entity.registration_accepted"
+	TypeRelationshipRecorded          = "knowledge.relationship.recorded"
+	TypeRelationshipDecided           = "knowledge.relationship.decided"
+	TypeCollectionResolved            = "knowledge.collection.resolved"
+	TypeCollectionMembershipDecided   = "knowledge.collection.membership_decided"
 	TypeJobCreated                    = "job.created"
 	TypeJobQueued                     = "job.queued"
 	TypeJobStarted                    = "job.started"
@@ -95,6 +101,9 @@ const (
 	TypeNodeEnrollmentDenied          = "node.enrollment.denied"
 	TypeNodeCredentialIssued          = "node.credential.issued"
 	TypeNodeCredentialRevoked         = "node.credential.revoked"
+	TypeWorkspaceClientInvited        = "workspace.client.invited"
+	TypeWorkspaceClientPaired         = "workspace.client.paired"
+	TypeWorkspaceClientRevoked        = "workspace.client.revoked"
 	TypeNodeHeartbeatReceived         = "node.heartbeat.received"
 	TypeNodePresenceChanged           = "node.presence.changed"
 	TypeCommunicationMessageCreated   = "communication.message.created"
@@ -186,6 +195,19 @@ const (
 	TypeScheduleFireInvocationCreated = "schedule.fire.invocation_created"
 	TypeScheduleFireCompleted         = "schedule.fire.completed"
 	TypeScheduleFireFailed            = "schedule.fire.failed"
+	TypeAssignmentDelegated           = "assignment.delegated"
+	TypeAssignmentClaimed             = "assignment.claimed"
+	TypeAssignmentAcknowledged        = "assignment.acknowledged"
+	TypeAssignmentLeaseRenewed        = "assignment.lease_renewed"
+	TypeAssignmentReconciled          = "assignment.reconciled"
+	TypeAssignmentCheckpointSaved     = "assignment.checkpoint_saved"
+	TypeAssignmentInputRequested      = "assignment.input_requested"
+	TypeAssignmentInputContinued      = "assignment.input_continued"
+	TypeAssignmentQuestionOpened      = "assignment.question_opened"
+	TypeAssignmentQuestionAnswered    = "assignment.question_answered"
+	TypeAssignmentQuestionSuperseded  = "assignment.question_superseded"
+	TypeAssignmentStopRequested       = "assignment.stop_requested"
+	TypeAssignmentResultAccepted      = "assignment.result_accepted"
 	TypeInvocationCreated             = "invocation.created"
 	TypeInvocationLeased              = "invocation.leased"
 	TypeInvocationCalling             = "invocation.calling"
@@ -237,6 +259,7 @@ var allowedTypes = map[string]struct{}{
 	TypeProjectScriptExposed:          {},
 	TypeProjectScriptExposureStale:    {},
 	TypeProjectScriptExposureBlocked:  {},
+	TypeProjectComparisonCaptured:     {},
 	TypeObjectIngested:                {},
 	TypeObjectVersionCreated:          {},
 	TypeObjectScopeLinked:             {},
@@ -245,6 +268,11 @@ var allowedTypes = map[string]struct{}{
 	TypeChunksCreated:                 {},
 	TypeSearchIndexed:                 {},
 	TypeSearchIndexFailed:             {},
+	TypeEntityRegistrationAccepted:    {},
+	TypeRelationshipRecorded:          {},
+	TypeRelationshipDecided:           {},
+	TypeCollectionResolved:            {},
+	TypeCollectionMembershipDecided:   {},
 	TypeJobCreated:                    {},
 	TypeJobQueued:                     {},
 	TypeJobStarted:                    {},
@@ -302,6 +330,9 @@ var allowedTypes = map[string]struct{}{
 	TypeNodeEnrollmentApproved:        {},
 	TypeNodeEnrollmentDenied:          {},
 	TypeNodeCredentialIssued:          {},
+	TypeWorkspaceClientInvited:        {},
+	TypeWorkspaceClientPaired:         {},
+	TypeWorkspaceClientRevoked:        {},
 	TypeNodeCredentialRevoked:         {},
 	TypeNodeHeartbeatReceived:         {},
 	TypeNodePresenceChanged:           {},
@@ -394,6 +425,19 @@ var allowedTypes = map[string]struct{}{
 	TypeScheduleFireInvocationCreated: {},
 	TypeScheduleFireCompleted:         {},
 	TypeScheduleFireFailed:            {},
+	TypeAssignmentDelegated:           {},
+	TypeAssignmentClaimed:             {},
+	TypeAssignmentAcknowledged:        {},
+	TypeAssignmentLeaseRenewed:        {},
+	TypeAssignmentReconciled:          {},
+	TypeAssignmentCheckpointSaved:     {},
+	TypeAssignmentInputRequested:      {},
+	TypeAssignmentInputContinued:      {},
+	TypeAssignmentQuestionOpened:      {},
+	TypeAssignmentQuestionAnswered:    {},
+	TypeAssignmentQuestionSuperseded:  {},
+	TypeAssignmentStopRequested:       {},
+	TypeAssignmentResultAccepted:      {},
 	TypeInvocationCreated:             {},
 	TypeInvocationLeased:              {},
 	TypeInvocationCalling:             {},
@@ -670,17 +714,25 @@ func AppendTx(ctx context.Context, tx *sql.Tx, input AppendInput) (Event, error)
 }
 
 func validateAppend(input AppendInput) error {
-	if _, ok := allowedTypes[input.EventType]; !ok {
-		return fmt.Errorf("unsupported event type: %s", input.EventType)
-	}
-	if _, ok := allowedLevels[input.EventLevel]; !ok {
-		return fmt.Errorf("unsupported event level: %s", input.EventLevel)
+	if err := ValidateTypeAndLevel(input.EventType, input.EventLevel); err != nil {
+		return err
 	}
 	if strings.TrimSpace(input.Request.ActorID) == "" {
 		return fmt.Errorf("event actor_id is required")
 	}
 	if strings.TrimSpace(input.Request.OriginNodeID) == "" {
 		return fmt.Errorf("event origin_node_id is required")
+	}
+	return nil
+}
+
+// ValidateTypeAndLevel applies the existing wire vocabulary for node sync.
+func ValidateTypeAndLevel(eventType, eventLevel string) error {
+	if _, ok := allowedTypes[eventType]; !ok {
+		return fmt.Errorf("unsupported event type: %s", eventType)
+	}
+	if _, ok := allowedLevels[eventLevel]; !ok {
+		return fmt.Errorf("unsupported event level: %s", eventLevel)
 	}
 	return nil
 }

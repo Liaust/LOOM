@@ -64,6 +64,11 @@ def fixture(mode, root, args):
                       'serverInfo': {'name': 'synthetic', 'version': conf.get('version', '0.26.1')}}
         elif method == 'tools/list':
             result = copy.deepcopy(FIXTURE['tools_list'])
+            if conf.get('capture_options'):
+                for tool in result['tools']:
+                    if tool['name'] == 'get_window_state':
+                        tool['inputSchema']['properties'].update(
+                            include_screenshot={'type': 'boolean'}, query={'type': 'string'})
             if conf.get('stateless_window_listing'):
                 for tool in result['tools']:
                     if tool['name'] == 'list_windows':
@@ -135,6 +140,12 @@ def fixture(mode, root, args):
                     result['structuredContent'].update(degraded=True, elements_complete=False,
                         screenshot_error={'code': 'px_capture_unavailable',
                                           'reason': 'Synthetic window capture unavailable'})
+                if conf.get('ax_only_degraded_capture'):
+                    result['structuredContent'].update(degraded=True, elements_complete=False,
+                        degraded_reason='ax_window_unresolved')
+                if conf.get('filtered_empty_capture'):
+                    result['structuredContent'].update(degraded=False, elements_complete=True,
+                        total_element_count=24, filtered_element_count=0)
             if conf.get('deny') == name:
                 result = bridge.failure(conf.get('refusal_code', 'mac_permission_denied'))
             if conf.get('stderr'):
@@ -577,9 +588,53 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         failed = await self.call(p, 'tools/call', {'name': 'get_window_state',
             'arguments': {'pid': 4242, 'window_id': 701}})
         self.assertTrue(failed['result']['isError'])
-        self.assertEqual(failed['result']['structuredContent']['code'], 'mac_driver_unavailable')
-        self.assertEqual(failed['result']['structuredContent']['phase'], 'response')
+        self.assertEqual(failed['result']['structuredContent']['code'], 'mac_desktop_unavailable')
+        self.assertEqual(failed['result']['structuredContent']['phase'], 'driver')
         self.assertEqual(failed['result']['structuredContent']['delivery'], 'observed')
+
+    async def test_ax_only_degradation_is_not_driver_incompatibility_and_recovers(self):
+        self.h.set(capture_options=True)
+        p, _ = await self.ready()
+        await self.capture(p)
+        self.h.set(capture_options=True, empty_capture=True, ax_only_degraded_capture=True)
+        failed = await self.call(p, 'tools/call', {'name': 'get_window_state',
+            'arguments': {'pid': 4242, 'window_id': 701, 'include_screenshot': False}})
+        value = failed['result']
+        self.assertTrue(value['isError'])
+        self.assertEqual(value['structuredContent']['code'], 'mac_desktop_unavailable')
+        self.assertEqual(value['structuredContent']['degraded_reason'], 'ax_window_unresolved')
+        self.assertNotIn('screenshot_error', value['structuredContent'])
+        self.assertTrue(any('Mac is unlocked' in c.get('text', '') for c in value['content']))
+        refused = await self.call(p, 'tools/call', self.click_args())
+        self.assertEqual(refused['result']['structuredContent']['code'], 'mac_target_stale')
+        self.assertFalse(any(c['name'] == 'click' for c in self.h.calls()))
+        self.h.set()
+        await self.capture(p)
+        self.assertFalse((await self.call(p, 'tools/call', self.click_args()))['result']['isError'])
+
+    async def test_empty_query_matches_are_successful_reads_not_input_evidence(self):
+        self.h.set(capture_options=True)
+        p, _ = await self.ready()
+        await self.capture(p)
+        self.h.set(capture_options=True, empty_capture=True, filtered_empty_capture=True)
+        result = await self.call(p, 'tools/call', {'name': 'get_window_state',
+            'arguments': {'pid': 4242, 'window_id': 701, 'query': 'no-match', 'include_screenshot': False}})
+        self.assertFalse(result['result'].get('isError', False))
+        self.assertEqual(result['result']['structuredContent']['code'], 'mac_ok')
+        self.assertEqual(result['result']['structuredContent']['filtered_element_count'], 0)
+        refused = await self.call(p, 'tools/call', self.click_args())
+        self.assertEqual(refused['result']['structuredContent']['code'], 'mac_target_stale')
+        self.assertFalse(any(c['name'] == 'click' for c in self.h.calls()))
+
+    async def test_empty_query_without_healthy_tree_remains_desktop_unavailable(self):
+        for fixture in ({'ax_only_degraded_capture': True}, {}):
+            with self.subTest(fixture=fixture):
+                self.h.set(capture_options=True, empty_capture=True, **fixture)
+                p, _ = await self.ready()
+                result = await self.call(p, 'tools/call', {'name': 'get_window_state',
+                    'arguments': {'pid': 4242, 'window_id': 701, 'query': 'no-match', 'include_screenshot': False}})
+                self.assertTrue(result['result']['isError'])
+                self.assertEqual(result['result']['structuredContent']['code'], 'mac_desktop_unavailable')
 
     async def test_timeout_after_send_and_stale_snapshot_refusal(self):
         self.h.set(budget=0.1, delay=1)

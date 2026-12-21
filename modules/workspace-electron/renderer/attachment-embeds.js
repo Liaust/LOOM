@@ -5,6 +5,7 @@ import {attachmentReference} from '../src/attachment-reference.mjs';
 import {PdfViewer} from './pdf-viewer.js';
 import {navigationIntent} from './navigation-intent.js';
 import {attachmentSpans} from './attachment-spans.js';
+import {imageFrameStyle,pdfFrameHeight,attachmentFrameSpacing} from './attachment-layout.js';
 export {attachmentSpans} from './attachment-spans.js';
 
 // Capacity bounds concurrent visible viewers, never the number of references
@@ -38,15 +39,15 @@ export function mountAttachment(reference,owner,{measure=()=>{},edit}={}){
       const slot=await acquire(parsed.kind,attempt.signal);if(!slot)return;if(attempt.signal.aborted){slot();return;}release=slot;
       const asset=await owner.asset(reference);
       if(attempt.signal.aborted||disposed){if(asset?.lease)owner.releaseAsset?.(asset.lease);return;}
-      value=asset;if(!value?.url?.startsWith('loom-file://')||value.kind!==parsed.kind)throw Error('Attachment is not available in this view.');status.textContent=value.pending?'Awaiting file acceptance':'';
+      value=asset;const allowed=owner.assetURLAllowed?owner.assetURLAllowed(value?.url):value?.url?.startsWith('loom-file://');if(!allowed||value.kind!==parsed.kind)throw Error('Attachment is not available in this view.');status.textContent=value.pending?'Awaiting file acceptance':'';
       body.replaceChildren();
       if(parsed.kind==='image'){
         const image=document.createElement('img');image.className='note-image';image.alt=parsed.label;image.src=value.url;image.loading='lazy';image.decoding='async';
         if(parsed.height)image.style.maxHeight=`${parsed.height}px`;
-        image.onload=()=>{if(controller!==attempt)return;measure();release?.();release=null;};image.onerror=()=>{if(controller===attempt)fail(Error('Image could not be displayed.'));};
+        image.onload=()=>{if(controller!==attempt)return;const frame=imageFrameStyle(image.naturalWidth,image.naturalHeight,parsed.height);if(frame)Object.assign(body.style,frame);measure();release?.();release=null;};image.onerror=()=>{if(controller===attempt)fail(Error('Image could not be displayed.'));};
         image.onclick=open.onclick;body.append(image);
       }else{
-        body.style.height=`${Math.max(160,Math.min(1600,parsed.height||420))}px`;
+        body.style.height=`${pdfFrameHeight(parsed.height)}px`;
         viewer=new PdfViewer({url:value.url,size:value.entry.size,name:parsed.label,page:parsed.page,icon:owner.icon,notice:owner.notice,
           external:owner.external||(()=>{}),form:owner.form||(async()=>null),compact:true,onReady:measure});
         body.append(viewer.dom);void viewer.mount();
@@ -65,7 +66,7 @@ export function mountAttachment(reference,owner,{measure=()=>{},edit}={}){
 class AttachmentWidget extends WidgetType{
   constructor(span,owner){super();this.span=span;this.owner=owner;}
   eq(other){return this.span.reference===other.span.reference&&this.owner===other.owner;}
-  get estimatedHeight(){try{const p=attachmentReference(this.span.reference);return p.kind==='pdf'?(p.height||420)+36:260;}catch{return 40;}}
+  get estimatedHeight(){try{const p=attachmentReference(this.span.reference);return p.kind==='pdf'?pdfFrameHeight(p.height)+attachmentFrameSpacing:p.kind==='image'?260+attachmentFrameSpacing:attachmentFrameSpacing;}catch{return attachmentFrameSpacing;}}
   toDOM(view){const mounted=mountAttachment(this.span.reference,this.owner,{measure:()=>view.requestMeasure(),edit:()=>{view.focus();const position=view.posAtDOM(mounted.dom);view.dispatch({selection:{anchor:Math.min(view.state.doc.length,position+1)}});}});mounted.dom._attachment=mounted;return mounted.dom;}
   destroy(dom){dom._attachment?.destroy();}
   ignoreEvent(event){return !['dragover','drop'].includes(event.type);}

@@ -1,11 +1,49 @@
 diff --git a/tools/bot_desktop/browser.py b/tools/bot_desktop/browser.py
 --- a/tools/bot_desktop/browser.py
 +++ b/tools/bot_desktop/browser.py
-@@ -105,4 +105,18 @@ def dock_argv(exe: str, user_data_dir: str, *, sandbox_bypass: Optional[bool] = None)
-                                               else sandbox_bypass) else ())]
--
+@@ -24,6 +24,15 @@
+ _SYSTEM_BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+ 
+ 
++def control_mode() -> str:
++    """Ordinary desktop applications are the default; CDP requires explicit opt-in."""
++    from hermes_cli.config import load_config_readonly
++    mode = (load_config_readonly().get("bot_desktop") or {}).get("browser_control", "computer_use")
++    if mode not in ("shared", "computer_use"):
++        raise ValueError("bot_desktop.browser_control must be shared or computer_use")
++    return mode
 +
--
++
+ def profile_dir() -> Path:
+     """User-data-dir the bot's browser uses on this profile's screen. ``AGENT_BROWSER_PROFILE`` pins your own:
+     ``~`` expands, and a relative path is anchored at this profile's HERMES_HOME (where the rest of the screen's
+@@ -43,6 +52,9 @@
+     a distro chromium ships the helper. The bundle stays the answer when it is the only browser — a dock
+     icon that fails loudly beats a non-root ``--no-sandbox``.
+     """
++    if control_mode() == "computer_use":
++        # Human sign-in uses the ordinary installed browser, not a testing build.
++        return _system_executable()
+     explicit = os.environ.get("AGENT_BROWSER_EXECUTABLE_PATH", "").strip()
+     if explicit and os.access(explicit, os.X_OK) and not _is_headless_shell(explicit):
+         return explicit
+@@ -96,12 +108,32 @@
+     # human's Browser is the bot's browser, in the same container; a stricter rule here just made the dock
+     # icon die with 'No usable sandbox!' in the official image while the agent's own Chromium ran fine.
+     from tools.browser_tool_session import CHROMIUM_SANDBOX_BYPASS_ARGS, _needs_chromium_sandbox_bypass
++    if control_mode() == "computer_use":
++        bypass = _needs_chromium_sandbox_bypass() if sandbox_bypass is None else sandbox_bypass
++        if bypass:
++            raise RuntimeError("The normal desktop browser requires Chromium sandbox support.")
++        return [exe, f"--user-data-dir={user_data_dir}", "--no-first-run",
++                "--no-default-browser-check", f"--disk-cache-size={DISK_CACHE_BYTES}"]
+     # The profile is persistent by design (logins survive handoffs); its HTTP cache is not worth a
+     # gateway's disk: uncapped it grows for months toward a hosted instance's 6 GB.
+     return [exe, f"--user-data-dir={user_data_dir}", "--remote-debugging-port=0", "--no-first-run",
+             "--no-default-browser-check", "--test-type", f"--disk-cache-size={DISK_CACHE_BYTES}",
+             *(CHROMIUM_SANDBOX_BYPASS_ARGS if (_needs_chromium_sandbox_bypass() if sandbox_bypass is None
+                                               else sandbox_bypass) else ())]
++
 +
 +def socket_temp_env(env: dict) -> dict[str, str]:
 +    """Only shorten browser temp roots, never its persistent profile or Hermes scratch policy."""
@@ -19,17 +57,23 @@ diff --git a/tools/bot_desktop/browser.py b/tools/bot_desktop/browser.py
 +    if len(os.fsencode(root)) > SOCKET_TMPDIR_MAX_LEN:
 +        root = "/tmp"
 +    return {key: root for key in keys}
-+
-+
+ 
+ 
  def dock_exec_line(exe: str, user_data_dir: str, *, sandbox_bypass: Optional[bool] = None) -> str:
-@@ -121,1 +135,5 @@ def dock_exec_line(exe: str, user_data_dir: str, *, sandbox_bypass: Optional[bool] =
+@@ -112,7 +144,11 @@
+     def quote(arg: str) -> str:
+         quoted = "".join("\\" + ch if ch in '"`$\\' else ch for ch in arg)
+         return '"' + quoted.replace("\\", "\\\\") + '"'
 -    return "Exec=" + " ".join(quote(arg) for arg in dock_argv(exe, user_data_dir, sandbox_bypass=sandbox_bypass))
 +    temp = socket_temp_env(os.environ)
 +    prefix = ([shutil.which("env") or "env", *(f"{key}={value}" for key, value in temp.items())]
 +              if temp else [])
 +    return "Exec=" + " ".join(quote(arg) for arg in
 +                              [*prefix, *dock_argv(exe, user_data_dir, sandbox_bypass=sandbox_bypass)])
-@@ -201,6 +222,7 @@ def env_for_agent(env: dict) -> dict:
+ 
+ 
+ def running_instance_cdp_port(user_data_dir: str, *, exclude_session: Optional[str] = None) -> Optional[int]:
+@@ -175,6 +211,7 @@
      where Chromium's singleton swallows the dock's launch into the windowless process. Only runs while a
      screen is up (:func:`runtime.desktop_env`), so the heavier build is pinned just when it is the point.
      """
@@ -40,11 +84,10 @@ diff --git a/tools/bot_desktop/browser.py b/tools/bot_desktop/browser.py
 diff --git a/tools/bot_desktop/launcher.sh b/tools/bot_desktop/launcher.sh
 --- a/tools/bot_desktop/launcher.sh
 +++ b/tools/bot_desktop/launcher.sh
-@@ -247,5 +247,13 @@ if [[ -n "${HERMES_BD_BROWSER_EXEC:-}" && -n "${HERMES_BD_BROWSER_EXEC_LINE:-}" && -r
+@@ -247,6 +247,14 @@
    [[ -f "$d" ]] && sed -i "s|^Exec=.*|$(printf '%s' "$HERMES_BD_BROWSER_EXEC_LINE" | sed 's/[&|\\]/\\&/g')|" "$d"
  fi
--
-+
+ 
 +# The system menu otherwise only sees distro browsers (Epiphany on NixOS).
 +# Use the same per-profile Chromium identity as the dock, never a second jar.
 +if [[ -n "${HERMES_BD_BROWSER_EXEC:-}" && -n "${HERMES_BD_BROWSER_EXEC_LINE:-}" ]]; then
@@ -55,3 +98,4 @@ diff --git a/tools/bot_desktop/launcher.sh b/tools/bot_desktop/launcher.sh
 +
  # Tests seed the config tree on a fake PATH and stop here (no X server needed).
  [[ -n "${HERMES_BD_SEED_ONLY:-}" ]] && exit 0
+ 

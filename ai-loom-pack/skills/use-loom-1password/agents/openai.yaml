@@ -1,0 +1,4 @@
+interface:
+  display_name: "Use LOOM 1Password"
+  short_description: "Use shared logins and maintain agent credentials on Main"
+  default_prompt: "Use $use-loom-1password with my enrolled profile for this credential task without displaying secret values."

@@ -24,11 +24,16 @@ func TestSourceWatchDurableArrivalAtomicSaveAndRename(t *testing.T) {
 	}
 	defer watch.Close()
 	inventorySeed(t, i, s, now, 32)
-	await := func(path string, present bool) {
+	await := func(path string, present bool, repair bool) {
 		t.Helper()
 		deadline := time.NewTimer(3 * time.Second)
 		defer deadline.Stop()
 		for {
+			if repair {
+				if err := i.Advance(t.Context(), s, time.Now(), 32); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var found bool
 			err := i.Store.WithInventory(t.Context(), s, func(r InventoryRecords) error {
 				e, err := r.Get(t.Context(), path)
@@ -49,7 +54,7 @@ func TestSourceWatchDurableArrivalAtomicSaveAndRename(t *testing.T) {
 		}
 	}
 	inventoryWrite(t, s, "a.md", "old")
-	await("a.md", true)
+	await("a.md", true, false)
 	first := inventoryRow(t, i, s, "a.md")
 	tmp := filepath.Join(s.Root, ".atomic")
 	if err := os.WriteFile(tmp, []byte("new"), 0600); err != nil {
@@ -70,8 +75,8 @@ func TestSourceWatchDurableArrivalAtomicSaveAndRename(t *testing.T) {
 	if err := os.Rename(filepath.Join(s.Root, "a.md"), filepath.Join(s.Root, "renamed.md")); err != nil {
 		t.Fatal(err)
 	}
-	await("a.md", false)
-	await("renamed.md", true)
+	await("a.md", false, false)
+	await("renamed.md", true, true)
 	inventoryWrite(t, s, "arrived/nested.md", "new")
 	// Directory creation is a durable bounded subtree request. Advance that page
 	// to cover files created before recursive registration finishes.
@@ -100,7 +105,7 @@ func TestSourceWatchDurableArrivalAtomicSaveAndRename(t *testing.T) {
 	if err := os.Remove(filepath.Join(s.Root, "renamed.md")); err != nil {
 		t.Fatal(err)
 	}
-	await("renamed.md", false)
+	await("renamed.md", false, false)
 }
 
 func TestSourceWatchScopeAndNoFollow(t *testing.T) {

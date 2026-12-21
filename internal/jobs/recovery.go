@@ -7,194 +7,20 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
-	"loom.local/loom/internal/projects"
+	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/realtime"
 	"loom.local/loom/internal/requestctx"
-	"loom.local/loom/internal/workers"
 )
 
-func (s Service) CancelJob(ctx context.Context, req requestctx.Context, input CancelJobInput) (Job, error) {
-	jobRef := strings.TrimSpace(input.JobRef)
-	if jobRef == "" {
-		return Job{}, fmt.Errorf("job_ref is required")
-	}
-	resolved, err := s.resolveJob(ctx, jobRef)
-	if err != nil {
-		return Job{}, err
-	}
-	if resolved.Status != StatusQueued {
-		return Job{}, fmt.Errorf("only queued jobs can be cancelled; job %s is %s", resolved.JobID, resolved.Status)
-	}
-	if err := projects.EnsureRuntimeActive(ctx, s.DB, projects.RuntimeRef{
-		ScopeID:      stringValue(resolved.ScopeID),
-		ResourceKind: "job_cancel",
-		ResourceRef:  resolved.JobID,
-	}); err != nil {
-		return Job{}, err
-	}
-
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return Job{}, err
-	}
-	defer tx.Rollback()
-
-	args := []any{resolved.JobID, req.ActorID}
-	predicate := jobBoxPredicate(ctx, &args)
-	job, err := scanJob(tx.QueryRowContext(ctx, `
-		UPDATE jobs.jobs j
-		SET status = 'cancelled',
-		    lease_owner = NULL,
-		    lease_expires_at = NULL,
-		    last_heartbeat_at = NULL,
-		    cancel_requested_at = now(),
-		    cancel_requested_by_actor_id = nullif($2, ''),
-		    cancelled_at = now(),
-		    failure_attention_status = 'archived',
-		    failure_attention_updated_at = now(),
-		    failure_attention_note = CASE
-		        WHEN failure_attention_status = 'active' THEN 'Cancelled before execution.'
-		        ELSE failure_attention_note
-		    END,
-		    updated_at = now()
-		WHERE job_id = $1
-		  AND status = 'queued'
-		  AND `+predicate+`
-		RETURNING `+jobReturningColumns()+`
-	`, args...))
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return Job{}, fmt.Errorf("job %s is no longer queued", resolved.JobID)
-		}
-		return Job{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, jobEventInput(req, job, events.TypeJobCancelled, StatusCancelled, "ok", map[string]any{
-		"job_id":       job.JobID,
-		"cancelled_by": req.ActorID,
-	})); err != nil {
-		return Job{}, err
-	}
-	if job.JobType == TypeApplicationBuild {
-		if err := workers.NotifyQueueTx(ctx, tx, workers.KindApplicationBuilder); err != nil {
-			return Job{}, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return Job{}, err
-	}
-	s.recordJobProgress(ctx, req, job, realtime.ProgressStatusCancelled, "cancelled", "Job was cancelled before execution.", realtime.ProgressSeverityWarning, map[string]any{
-		"job_id": job.JobID,
-	})
-	return job, nil
-}
-
-func (s Service) RetryJob(ctx context.Context, req requestctx.Context, input RetryJobInput) (Job, error) {
-	jobRef := strings.TrimSpace(input.JobRef)
-	if jobRef == "" {
-		return Job{}, fmt.Errorf("job_ref is required")
-	}
-	resolved, err := s.resolveJob(ctx, jobRef)
-	if err != nil {
-		return Job{}, err
-	}
-	if resolved.Status != StatusFailed && resolved.Status != StatusTimedOut {
-		return Job{}, fmt.Errorf("only failed or timed-out jobs can be retried; job %s is %s", resolved.JobID, resolved.Status)
-	}
-	if !input.Force && resolved.AttemptCount >= resolved.MaxAttempts {
-		return Job{}, fmt.Errorf("job %s exhausted attempts (%d/%d); pass force to requeue", resolved.JobID, resolved.AttemptCount, resolved.MaxAttempts)
-	}
-	if err := projects.EnsureRuntimeActive(ctx, s.DB, projects.RuntimeRef{
-		ScopeID:      stringValue(resolved.ScopeID),
-		ResourceKind: "job_retry",
-		ResourceRef:  resolved.JobID,
-	}); err != nil {
-		return Job{}, err
-	}
-
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return Job{}, err
-	}
-	defer tx.Rollback()
-
-	args := []any{resolved.JobID}
-	predicate := jobBoxPredicate(ctx, &args)
-	job, err := scanJob(tx.QueryRowContext(ctx, `
-		UPDATE jobs.jobs j
-		SET status = 'queued',
-		    output_json = '{}'::jsonb,
-		    progress_json = '{}'::jsonb,
-		    artifact_refs_json = '[]'::jsonb,
-		    lease_owner = NULL,
-		    lease_expires_at = NULL,
-		    next_attempt_at = NULL,
-		    manual_action_required = false,
-		    last_worker_run_id = NULL,
-		    last_heartbeat_at = NULL,
-		    cancel_requested_at = NULL,
-		    cancel_requested_by_actor_id = NULL,
-		    exit_code = NULL,
-		    failure_code = NULL,
-		    failure_message = NULL,
-		    failure_attention_status = 'active',
-		    failure_attention_updated_at = NULL,
-		    failure_attention_updated_by_actor_id = NULL,
-		    failure_attention_note = '',
-		    queued_at = now(),
-		    started_at = NULL,
-		    completed_at = NULL,
-		    failed_at = NULL,
-		    cancelled_at = NULL,
-		    updated_at = now()
-		WHERE job_id = $1
-		  AND status IN ('failed', 'timed_out')
-		  AND `+predicate+`
-		RETURNING `+jobReturningColumns()+`
-	`, args...))
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return Job{}, fmt.Errorf("job %s is no longer failed or timed out", resolved.JobID)
-		}
-		return Job{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, jobEventInput(req, job, events.TypeJobQueued, StatusQueued, "ok", map[string]any{
-		"job_id":           job.JobID,
-		"retried":          true,
-		"force":            input.Force,
-		"previous_status":  resolved.Status,
-		"previous_attempt": resolved.AttemptCount,
-	})); err != nil {
-		return Job{}, err
-	}
-	if err := workers.NotifyQueueTx(ctx, tx, workers.KindJobRunner); err != nil {
-		return Job{}, err
-	}
-	if job.JobType == TypeApplicationBuild {
-		if err := workers.NotifyQueueTx(ctx, tx, workers.KindApplicationBuilder); err != nil {
-			return Job{}, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return Job{}, err
-	}
-	s.recordJobProgress(ctx, req, job, realtime.ProgressStatusPending, "queued", "Failed job was requeued for explicit retry.", realtime.ProgressSeverityNormal, map[string]any{
-		"job_id":          job.JobID,
-		"previous_status": resolved.Status,
-		"force":           input.Force,
-	})
-	return job, nil
-}
-
 func (s Service) AcknowledgeJobAttention(ctx context.Context, req requestctx.Context, input JobAttentionInput) (Job, error) {
-	return s.updateJobFailureAttention(ctx, req, input, FailureAttentionStatusAcknowledged, events.TypeJobAttentionAcknowledged)
+	return s.updateJobFailureAttention(ctx, req, input, FailureAttentionStatusAcknowledged)
 }
 
 func (s Service) ArchiveJobAttention(ctx context.Context, req requestctx.Context, input JobAttentionInput) (Job, error) {
-	return s.updateJobFailureAttention(ctx, req, input, FailureAttentionStatusArchived, events.TypeJobAttentionArchived)
+	return s.updateJobFailureAttention(ctx, req, input, FailureAttentionStatusArchived)
 }
 
-func (s Service) updateJobFailureAttention(ctx context.Context, req requestctx.Context, input JobAttentionInput, status string, eventType string) (Job, error) {
+func (s Service) updateJobFailureAttention(ctx context.Context, req requestctx.Context, input JobAttentionInput, status string) (Job, error) {
 	jobRef := strings.TrimSpace(input.JobRef)
 	if jobRef == "" {
 		return Job{}, fmt.Errorf("job_ref is required")
@@ -240,12 +66,7 @@ func (s Service) updateJobFailureAttention(ctx context.Context, req requestctx.C
 		}
 		return Job{}, err
 	}
-	if _, err := events.AppendTx(ctx, tx, jobEventInput(req, job, eventType, job.Status, "ok", map[string]any{
-		"job_id":                   job.JobID,
-		"failure_attention_status": status,
-		"failure_attention_note":   note,
-		"previous_status":          resolved.Status,
-	})); err != nil {
+	if err := recordJobHistory(ctx, tx, req, job, "", "attention_"+status, note); err != nil {
 		return Job{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -309,35 +130,20 @@ func (s Service) SweepJobs(ctx context.Context, req requestctx.Context, input Sw
 	result.JobsTimedOut = int64(len(timedOut))
 	for _, job := range timedOut {
 		result.TimedOutJobIDs = append(result.TimedOutJobIDs, job.JobID)
-		if _, err := updateRunningAttemptTx(ctx, tx, job.JobID, StatusTimedOut); err != nil {
+		attempts, err := timeOutRunningAttempts(ctx, tx, job.JobID)
+		if err != nil {
 			return SweepResult{}, err
 		}
 		if _, err := updateRunnerForTimedOutJobTx(ctx, tx, job.JobID); err != nil {
 			return SweepResult{}, err
 		}
-		if _, err := events.AppendTx(ctx, tx, jobEventInput(req, job, events.TypeJobTimedOut, StatusTimedOut, "error", map[string]any{
-			"job_id":       job.JobID,
-			"failure_code": "runner_lease_expired",
-			"swept":        true,
-		})); err != nil {
-			return SweepResult{}, err
+		if len(attempts) == 0 {
+			attempts = []string{""}
 		}
-		runPayload := map[string]any{
-			"job_id":       job.JobID,
-			"failure_code": "runner_lease_expired",
-			"swept":        true,
-		}
-		runEvent := scriptRunEventInput(req, job, events.TypeScriptRunFailed, StatusTimedOut, "error", runPayload)
-		if job.JobType == TypeWorkflowRun {
-			runPayload["workflow_id"] = stringValue(job.WorkflowID)
-			runPayload["workflow_version_id"] = stringValue(job.WorkflowVersionID)
-			runEvent = workflowRunEventInput(req, job, events.TypeWorkflowRunFailed, StatusTimedOut, "error", runPayload)
-		} else {
-			runPayload["script_id"] = stringValue(job.ScriptID)
-			runPayload["script_version_id"] = stringValue(job.ScriptVersionID)
-		}
-		if _, err := events.AppendTx(ctx, tx, runEvent); err != nil {
-			return SweepResult{}, err
+		for _, attemptID := range attempts {
+			if err := recordJobHistory(ctx, tx, req, job, attemptID, StatusTimedOut, "runner_lease_expired"); err != nil {
+				return SweepResult{}, err
+			}
 		}
 	}
 
@@ -361,6 +167,18 @@ func (s Service) SweepJobs(ctx context.Context, req requestctx.Context, input Sw
 		})
 	}
 	return result, nil
+}
+
+// Record the actual transition in the same transaction as the job change.
+func recordJobHistory(ctx context.Context, tx *sql.Tx, req requestctx.Context, job Job, attemptID, action, note string) error {
+	req = jobEventRequest(req, job)
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO jobs.operator_history
+			(receipt_id, job_id, attempt_id, scope_id, actor_id, node_id, correlation_id, action, job_status, note)
+		VALUES ($1, $2, nullif($3, ''), $4, $5, $6, $7, $8, $9, $10)
+	`, ids.NewEventID(), job.JobID, attemptID, job.ScopeID,
+		req.ActorID, req.OriginNodeID, req.CorrelationID, action, job.Status, note)
+	return err
 }
 
 func normalizeSweepInput(input SweepInput) SweepInput {
@@ -502,19 +320,26 @@ func sweepAmbiguousJobs(ctx context.Context, tx *sql.Tx, input SweepInput) ([]Jo
 	return updated, nil
 }
 
-func updateRunningAttemptTx(ctx context.Context, tx *sql.Tx, jobID, status string) (int64, error) {
-	result, err := tx.ExecContext(ctx, `
+func timeOutRunningAttempts(ctx context.Context, tx *sql.Tx, jobID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `
 		UPDATE jobs.job_attempts
-		SET status = $2,
-		    failed_at = CASE WHEN $2 IN ('failed', 'timed_out', 'cancelled') THEN COALESCE(failed_at, now()) ELSE failed_at END,
-		    completed_at = CASE WHEN $2 = 'completed' THEN COALESCE(completed_at, now()) ELSE completed_at END
-		WHERE job_id = $1
-		  AND status = 'running'
-	`, jobID, status)
+		SET status = 'timed_out', failed_at = COALESCE(failed_at, now())
+		WHERE job_id = $1 AND status = 'running'
+		RETURNING job_attempt_id
+	`, jobID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected()
+	defer rows.Close()
+	var attempts []string
+	for rows.Next() {
+		var attemptID string
+		if err := rows.Scan(&attemptID); err != nil {
+			return nil, err
+		}
+		attempts = append(attempts, attemptID)
+	}
+	return attempts, rows.Err()
 }
 
 func updateRunnerForTimedOutJobTx(ctx context.Context, tx *sql.Tx, jobID string) (int64, error) {

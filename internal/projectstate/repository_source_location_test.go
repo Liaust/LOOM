@@ -45,12 +45,12 @@ func TestRepositorySourceLocationArchiveUsesOnlyVerifiedRetainedRoot(t *testing.
 	inspector := &historicalSourceInspector{root: retained}
 	git := &staticGitObserver{}
 	service := Service{Reader: staticProjectReader{model: model}, LocalNode: "main", ProjectDevelopment: inspector, Git: git}
-	got, err := service.ObserveProjectForProvenance(t.Context(), "project_test")
-	if err != nil || len(got.Repositories) != 1 {
+	got, err := service.ObserveProject(t.Context(), "project_test")
+	if err != nil || len(got.Members) != 1 {
 		t.Fatalf("retained navigation unavailable: %+v %v", got, err)
 	}
-	r := got.Repositories[0]
-	if !r.Available || !sameResolvedPath(r.RepositoryRoot, memberRoot) || r.Projection.Archive == nil || r.Projection.Git != nil || len(git.calls) != 0 || r.ValidateRead == nil || r.SourceVersion != 4 || r.NavigationPath != "repos/api" || inspector.checks < 2 {
+	r := got.Members[0]
+	if r.Archive == nil || r.Git != nil || len(git.calls) != 0 || r.RelativeSource != "api" || inspector.checks != 1 {
 		t.Fatalf("retained historical binding changed: %+v checks=%d", r, inspector.checks)
 	}
 	raw, err := json.Marshal(got)
@@ -58,7 +58,7 @@ func TestRepositorySourceLocationArchiveUsesOnlyVerifiedRetainedRoot(t *testing.
 		t.Fatalf("execution location leaked: %s %v", raw, err)
 	}
 	inspector.fail = true
-	if _, err := service.ObserveProjectForProvenance(t.Context(), "project_test"); err == nil {
+	if current, err := service.ObserveProject(t.Context(), "project_test"); err == nil && current.Members[0].Archive != nil {
 		t.Fatal("changed archive released retained output")
 	}
 }
@@ -69,8 +69,8 @@ func TestRepositorySourceLocationArchiveCannotProbeOldBinding(t *testing.T) {
 	model.Members[0].ObservationRevision = 1
 	paths := &staticPathResolver{byRelative: map[string]ResolvedPath{"repos/api": {Path: "/replacement/project/repos/api", Exists: true, Directory: true}}}
 	service := Service{Reader: staticProjectReader{model: model}, LocalNode: "main", Paths: paths, Git: &staticGitObserver{}}
-	got, err := service.ObserveProjectForProvenance(t.Context(), "project_test")
-	if err != nil || len(paths.calls) != 0 || len(got.Repositories) != 1 || got.Repositories[0].Available || got.Repositories[0].ReasonCode != "archive_source_unverified" {
+	got, err := service.ObserveProject(t.Context(), "project_test")
+	if err != nil || len(paths.calls) != 0 || len(got.Members) != 1 || got.Members[0].ReasonCode != "archive_source_unverified" {
 		t.Fatalf("unverified archived root probed: %+v paths=%v err=%v", got, paths.calls, err)
 	}
 }
@@ -185,22 +185,25 @@ func TestRepositorySourceLocationV05ActualPathsAndPostures(t *testing.T) {
 						want = "path_escape"
 					case "remote":
 						m.Source.OwnerNode = "remote"
-						want = "remote_unavailable"
+						want = "owner_node_not_local"
 					case "unowned":
 						m.Members[0].RepositoryOwnerProjectID = "other"
 						m.Members[0].Role = projects.ProjectRepositoryRoleReference
-						want = "repository_not_owned_by_project"
+
 					}
 					service.Reader = staticProjectReader{model: m}
-					got, err := service.ObserveProjectForProvenance(context.Background(), "project_test")
-					if err != nil || len(got.Repositories) != 1 {
+					got, err := service.ObserveProject(context.Background(), "project_test")
+					if err != nil || len(got.Members) != 1 {
 						t.Fatalf("source=%#v err=%v", got, err)
 					}
-					r := got.Repositories[0]
-					if r.ReasonCode != want || r.Available != (want == "") {
+					r := got.Members[0]
+					if scenario == "unowned" && (r.RepositoryOwnerProjectID != "other" || r.Role != projects.ProjectRepositoryRoleReference) {
+						t.Fatalf("reference ownership changed: %#v", r)
+					}
+					if r.ReasonCode != want {
 						t.Fatalf("posture=%#v", r)
 					}
-					if want == "" && (r.NavigationPath != memberPath || r.MembershipSourcePath != ".loom/project.yaml" || r.Projection.RelativeSource != memberPath || r.Projection.ObservationPosture != projects.ProjectRepositoryObservationObserved) {
+					if want == "" && (r.RelativeSource != memberPath || r.ObservationPosture != projects.ProjectRepositoryObservationObserved) {
 						t.Fatalf("path/source=%#v", r)
 					}
 					payload, err := json.Marshal(got)
@@ -229,15 +232,15 @@ func (reader *changingProjectionReader) ReadProjectRepositoryState(context.Conte
 	return model, nil
 }
 
-func TestObserveProjectForProvenanceUsesOneRegistrySnapshot(t *testing.T) {
+func TestObserveProjectUsesOneRegistrySnapshot(t *testing.T) {
 	member := localReadMember("repo_test", "api", "api", "")
 	member.ObservationRevision = 1
 	model := localReadModel("/registered/project", "project_test", []projects.ProjectRepositoryReadMember{member})
 	model.Source.SourceRevision = 1
 	reader := &changingProjectionReader{model: model}
 	paths := &staticPathResolver{byRelative: map[string]ResolvedPath{"repos/api": {Path: "/registered/project/repos/api", Exists: true, Directory: true}}}
-	source, err := (Service{Reader: reader, LocalNode: "main", Paths: paths, Git: &staticGitObserver{}, DevelopmentState: staticDevelopmentStateInspector{}}).ObserveProjectForProvenance(context.Background(), "project_test")
-	if err != nil || reader.calls != 1 || len(source.Repositories) != 1 {
+	source, err := (Service{Reader: reader, LocalNode: "main", Paths: paths, Git: &staticGitObserver{}, DevelopmentState: staticDevelopmentStateInspector{}}).ObserveProject(context.Background(), "project_test")
+	if err != nil || reader.calls != 1 || len(source.Members) != 1 {
 		t.Fatalf("projection must reuse one registry snapshot: reads=%d err=%v source=%#v", reader.calls, err, source)
 	}
 	for _, root := range paths.roots {

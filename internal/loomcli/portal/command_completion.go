@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"loom.local/loom/internal/automation"
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/jobs"
 	"loom.local/loom/internal/loomcli/ui"
 	"loom.local/loom/internal/objects"
@@ -66,20 +65,10 @@ func staticCommandSuggestionStages(input string, prefix string, start int, end i
 func commandContextAliasSuggestions(contextTokens []string, start int, end int) []CommandSuggestion {
 	key := strings.Join(lowerTokens(contextTokens), " ")
 	switch key {
-	case "add":
-		return []CommandSuggestion{
-			commandSuggestionWithCanonical("add main facet", "alias", "Add a facet to a project on the configured main backend.", "main facet ", start, end, "loom project facet add <project-ref> <facet> --backend", 111),
-			commandSuggestionWithCanonical("add facet", "alias", "Add a facet to a backend project.", "facet ", start, end, "loom project facet add <project-ref> <facet> --backend", 109),
-			commandSuggestionWithCanonical("add project facet", "alias", "Add a facet to a backend project.", "project facet ", start, end, "loom project facet add <project-ref> <facet> --backend", 105),
-		}
 	case "add main":
-		return []CommandSuggestion{
-			commandSuggestionWithCanonical("add main facet", "alias", "Add a facet to a project on the configured main backend.", "facet ", start, end, "loom project facet add <project-ref> <facet> --backend", 111),
-		}
+		return []CommandSuggestion{}
 	case "add project":
-		return []CommandSuggestion{
-			commandSuggestionWithCanonical("add project facet", "alias", "Add a facet to a backend project.", "facet ", start, end, "loom project facet add <project-ref> <facet> --backend", 105),
-		}
+		return []CommandSuggestion{}
 	case "validate":
 		return []CommandSuggestion{
 			commandSuggestionWithCanonical("validate main project", "alias", "Validate a project contract on the configured main backend.", "main project ", start, end, "loom project validate <project-ref> --backend", 108),
@@ -88,18 +77,6 @@ func commandContextAliasSuggestions(contextTokens []string, start int, end int) 
 		return []CommandSuggestion{
 			commandSuggestionWithCanonical("validate main project", "alias", "Validate a project contract on the configured main backend.", "project ", start, end, "loom project validate <project-ref> --backend", 108),
 		}
-	case "register":
-		return []CommandSuggestion{
-			commandSuggestionWithCanonical("register main project", "alias", "Register a project contract from the configured main backend.", "main project ", start, end, "loom project register <project-ref> --backend", 108),
-		}
-	case "register main":
-		return []CommandSuggestion{
-			commandSuggestionWithCanonical("register main project", "alias", "Register a project contract from the configured main backend.", "project ", start, end, "loom project register <project-ref> --backend", 108),
-		}
-	case "archive":
-		return []CommandSuggestion{
-			commandSuggestionWithCanonical("archive project", "alias", "Plan archive for a project without changing backend state.", "project ", start, end, "loom project archive <project-ref> --dry-run", 106),
-		}
 	case "inspect":
 		return []CommandSuggestion{
 			commandSuggestionWithCanonical("inspect project archive", "alias", "Inspect retained archive state for a project.", "project archive ", start, end, "loom project archive inspect <project-ref>", 104),
@@ -107,23 +84,6 @@ func commandContextAliasSuggestions(contextTokens []string, start int, end int) 
 	case "inspect project":
 		return []CommandSuggestion{
 			commandSuggestionWithCanonical("inspect project archive", "alias", "Inspect retained archive state for a project.", "archive ", start, end, "loom project archive inspect <project-ref>", 104),
-		}
-	case "restore":
-		return []CommandSuggestion{
-			commandSuggestionWithCanonical("restore project archive", "alias", "Plan a dry-run restore from a project archive.", "project archive ", start, end, "loom project archive restore <project-ref> --dry-run", 104),
-		}
-	case "restore project":
-		return []CommandSuggestion{
-			commandSuggestionWithCanonical("restore project archive", "alias", "Plan a dry-run restore from a project archive.", "archive ", start, end, "loom project archive restore <project-ref> --dry-run", 104),
-		}
-	case "create":
-		return []CommandSuggestion{
-			commandSuggestionWithCanonical("create main project", "alias", "Create and register a project on the configured main backend.", "main project ", start, end, "loom project scaffold <name> --backend --owner-node main --register", 108),
-			commandSuggestionWithCanonical("create project", "alias", "Create a local project scaffold.", "project ", start, end, "loom project scaffold <name>", 104),
-		}
-	case "create main":
-		return []CommandSuggestion{
-			commandSuggestionWithCanonical("create main project", "alias", "Create and register a project on the configured main backend.", "project ", start, end, "loom project scaffold <name> --backend --owner-node main --register", 108),
 		}
 	}
 	return nil
@@ -143,11 +103,7 @@ func commandRootSuggestions(start int, end int) []CommandSuggestion {
 		{Label: "lane", Description: "Send LOOM Lane files to main", Score: 114},
 		{Label: "box", Description: "Inspect the local LOOM Box", Score: 112},
 		{Label: "cloud", Description: "Inspect cloud backup status", Score: 110},
-		{Label: "project", Description: "Create and manage project contracts", Score: 108},
-		{Label: "capabilities", Description: "List and search callable capabilities", Score: 106},
-		{Label: "capability", Description: "Inspect or call one capability", Score: 104},
-		{Label: "providers", Description: "List capability providers", Score: 102},
-		{Label: "provider", Description: "Inspect one capability provider", Score: 100},
+		{Label: "project", Description: "Read legacy project records and recover saved operations", Score: 108},
 		{Label: "database", Description: "Inspect database and object-store state", Score: 98},
 		{Label: "object", Description: "Inspect indexed objects", Score: 96},
 		{Label: "search", Description: "Search indexed objects", Score: 94},
@@ -158,7 +114,7 @@ func commandRootSuggestions(start int, end int) []CommandSuggestion {
 		{Label: "automations", Description: "Inspect automation state", Score: 84},
 		{Label: "automation", Description: "Inspect one automation", Score: 82},
 		{Label: "schedules", Description: "List schedules", Score: 80},
-		{Label: "schedule", Description: "Inspect or fire one schedule", Score: 78},
+		{Label: "schedule", Description: "Inspect one historical schedule", Score: 78},
 		{Label: "jobs", Description: "Inspect job queues and failures", Score: 76},
 		{Label: "job", Description: "Inspect one job", Score: 74},
 		{Label: "node", Description: "List or inspect nodes", Score: 72},
@@ -185,21 +141,12 @@ type commandAliasDefinition struct {
 
 func commandRootAliasSuggestions(start int, end int) []CommandSuggestion {
 	definitions := []commandAliasDefinition{
-		{Label: "add main facet", InsertText: "add main facet ", CanonicalPreview: "loom project facet add <project-ref> <facet> --backend", Score: 116},
-		{Label: "add facet", InsertText: "add facet ", CanonicalPreview: "loom project facet add <project-ref> <facet> --backend", Score: 114},
 		{Label: "validate main project", InsertText: "validate main project ", CanonicalPreview: "loom project validate <project-ref> --backend", Score: 113},
-		{Label: "register main project", InsertText: "register main project ", CanonicalPreview: "loom project register <project-ref> --backend", Score: 112},
-		{Label: "archive project", InsertText: "archive project ", CanonicalPreview: "loom project archive <project-ref> --dry-run", Score: 111},
 		{Label: "inspect project archive", InsertText: "inspect project archive ", CanonicalPreview: "loom project archive inspect <project-ref>", Score: 110},
-		{Label: "restore project archive", InsertText: "restore project archive ", CanonicalPreview: "loom project archive restore <project-ref> --dry-run", Score: 109},
 		{Label: "push lane", InsertText: "push lane", CanonicalPreview: "loom lane send", Score: 112},
 		{Label: "mount storage", InsertText: "mount storage", CanonicalPreview: "loom storage mount-policy enable --local --repair", Score: 110},
 		{Label: "cloud status", InsertText: "cloud status", CanonicalPreview: "loom cloud status", Score: 108},
 		{Label: "create support bundle", InsertText: "create support bundle ", CanonicalPreview: "loom support bundle create", Score: 107},
-		{Label: "create project", InsertText: "create project ", CanonicalPreview: "loom project scaffold <name>", Score: 106},
-		{Label: "create main project", InsertText: "create main project ", CanonicalPreview: "loom project scaffold <name> --backend --owner-node main --register", Score: 105},
-		{Label: "list capabilities", InsertText: "list capabilities", CanonicalPreview: "loom capabilities list", Score: 92},
-		{Label: "list providers", InsertText: "list providers", CanonicalPreview: "loom providers list", Score: 90},
 		{Label: "list workers", InsertText: "list workers", CanonicalPreview: "loom workers list", Score: 88},
 		{Label: "list objects", InsertText: "list objects", CanonicalPreview: "loom object list", Score: 86},
 		{Label: "list schedules", InsertText: "list schedules", CanonicalPreview: "loom schedules list", Score: 84},
@@ -210,8 +157,6 @@ func commandRootAliasSuggestions(start int, end int) []CommandSuggestion {
 		{Label: "show sync status", InsertText: "show sync status ", CanonicalPreview: "loom sync status --node <node>", Score: 74},
 		{Label: "inspect object", InsertText: "inspect object ", CanonicalPreview: "loom object inspect <object-ref>", Score: 72},
 		{Label: "inspect worker", InsertText: "inspect worker ", CanonicalPreview: "loom worker inspect <worker-ref>", Score: 70},
-		{Label: "inspect capability", InsertText: "inspect capability ", CanonicalPreview: "loom capability inspect <capability-ref>", Score: 68},
-		{Label: "inspect provider", InsertText: "inspect provider ", CanonicalPreview: "loom provider inspect <provider-ref>", Score: 66},
 		{Label: "inspect schedule", InsertText: "inspect schedule ", CanonicalPreview: "loom schedule inspect <schedule-ref>", Score: 64},
 		{Label: "inspect job", InsertText: "inspect job ", CanonicalPreview: "loom job inspect <job-ref>", Score: 62},
 		{Label: "run indexer", InsertText: "run indexer", CanonicalPreview: "loom worker run main.indexer_text --once", Score: 60},
@@ -287,7 +232,8 @@ func commandSubcommandSuggestions(contextTokens []string, start int, end int) []
 		"setup":                    {"plan", "apply", "status", "doctor", "repair", "cleanup", "manifest", "uninstall", "workspace"},
 		"setup cleanup":            {"plan", "apply"},
 		"lane":                     {"status", "send", "publish", "repair", "acknowledge-pending", "acknowledge-transfer", "archive-transfer"},
-		"storage":                  {"status", "export", "mount-policy", "cloud-status", "tree", "list", "inspect", "inspect-path", "verify", "failures", "transfers", "fetch", "retention", "main-documents", "inventory", "doctor", "repair", "mount-status", "cleanup", "archive", "restore", "safe-to-delete", "safe-delete", "cloud-offload", "cloud-fetch", "benchmark"},
+		"storage":                  {"status", "export", "mount-policy", "cloud-status", "tree", "list", "inspect", "inspect-path", "verify", "failures", "transfers", "fetch", "retention", "main-documents", "inventory", "doctor", "repair", "mount-status", "cleanup", "archive", "restore", "workspace", "safe-to-delete", "safe-delete", "cloud-offload", "cloud-fetch", "benchmark"},
+		"storage workspace":        {"inspect", "recover"},
 		"storage export":           {"status"},
 		"storage cleanup":          {"plan", "apply"},
 		"storage repair":           {"catalog", "retention"},
@@ -296,16 +242,11 @@ func commandSubcommandSuggestions(contextTokens []string, start int, end int) []
 		"cloud":                    {"status", "doctor", "snapshot"},
 		"cloud snapshot":           {"status", "backend", "push", "list", "verify", "fetch", "restore-drill", "retention"},
 		"cloud snapshot backend":   {"status", "doctor", "init"},
-		"project":                  {"scaffold", "facet", "validate", "plan", "diff", "watch-plan", "workflows", "repos", "register", "status", "doctor", "activate", "deactivate", "archive", "apply-watch-policy", "sync-status", "backup-status"},
-		"project facet":            {"add"},
-		"project scaffold":         {"cleanup"},
+		"project":                  {"context", "inspect", "validate", "plan", "apply", "operation", "diff", "watch-plan", "workflows", "repos", "status", "doctor", "archive", "sync-status", "backup-status"},
 		"project workflows":        {"list", "inspect"},
 		"project repos":            {"list", "inspect", "status"},
-		"project archive":          {"inspect", "restore", "migrate-runtime"},
-		"capabilities":             {"list", "search"},
-		"providers":                {"list"},
-		"provider":                 {"inspect", "health"},
-		"capability":               {"inspect", "call"},
+		"project archive":          {"inspect", "recover", "restore", "reactivate", "migrate-runtime"},
+		"project archive restore":  {"recover"},
 		"object":                   {"list", "inspect", "ingest"},
 		"sync":                     {"status", "batches", "conflicts", "replicas", "private-backups", "deletion-requests", "deletion-request"},
 		"sync deletion-request":    {"inspect", "review", "approve", "deny", "complete"},
@@ -316,10 +257,10 @@ func commandSubcommandSuggestions(contextTokens []string, start int, end int) []
 		"indexes run":              {"text"},
 		"worker":                   {"inspect", "runs", "run"},
 		"workers":                  {"list"},
-		"schedule":                 {"inspect", "fire", "fires", "enable", "disable"},
-		"schedules":                {"list", "create", "status"},
-		"job":                      {"inspect", "logs", "outputs", "cancel", "retry", "acknowledge", "archive", "events"},
-		"jobs":                     {"status", "queue", "failures", "run"},
+		"schedule":                 {"inspect", "fires"},
+		"schedules":                {"list", "status", "hermes"},
+		"job":                      {"inspect", "logs", "outputs", "acknowledge", "archive", "events"},
+		"jobs":                     {"list", "status", "queue", "failures"},
 		"node":                     {"list", "inspect", "health"},
 		"database":                 {"status", "doctor", "compact", "objects", "indexes"},
 		"watched-roots":            {"status", "findings", "failures", "backups"},
@@ -384,36 +325,24 @@ func commandFlagSuggestions(input string, _ string, start int, end int) []Comman
 		flags = append([]string{"--live", "--force-live", "--local", "--cloud-config"}, flags...)
 	case strings.HasPrefix(key, "cloud snapshot status"):
 		flags = append([]string{"--live", "--force-live", "--local", "--node-id", "--cloud-config"}, flags...)
-	case strings.HasPrefix(key, "project scaffold cleanup"):
-		flags = append([]string{"--dry-run"}, flags...)
-	case strings.HasPrefix(key, "project scaffold"):
-		flags = append([]string{"--backend", "--register", "--slug", "--owner-node", "--preset", "--facets", "--directory", "--force", "--dry-run"}, flags...)
-	case strings.HasPrefix(key, "project facet add"):
-		flags = append([]string{"--backend", "--dry-run", "--force", "--no-register"}, flags...)
 	case strings.HasPrefix(key, "project validate"):
 		flags = append([]string{"--backend", "--strict"}, flags...)
 	case strings.HasPrefix(key, "project plan"):
 		flags = append([]string{"--backend", "--include-diagnostics"}, flags...)
-	case strings.HasPrefix(key, "project register"):
-		flags = append([]string{"--backend", "--strict", "--idempotency-key"}, flags...)
 	case strings.HasPrefix(key, "project repos list"), strings.HasPrefix(key, "project repos status"):
 		flags = append([]string{"--limit", "--after"}, flags...)
-	case strings.HasPrefix(key, "project archive restore"):
-		flags = append([]string{"--dry-run", "--to-node"}, flags...)
+	case strings.HasPrefix(key, "storage workspace recover "), strings.HasPrefix(key, "project archive recover "), strings.HasPrefix(key, "project archive restore recover "):
+		flags = append([]string{"--plan-digest", "--yes"}, flags...)
+	case strings.HasPrefix(key, "project archive reactivate "):
+		flags = append([]string{"--restore-operation", "--yes"}, flags...)
 	case strings.HasPrefix(key, "project archive migrate-runtime"):
 		flags = append([]string{"--dry-run", "--to-node"}, flags...)
-	case strings.HasPrefix(key, "project archive"):
-		flags = append([]string{"--dry-run", "--source", "--to", "--reason", "--skip-storage-archive", "--idempotency-key"}, flags...)
 	case strings.HasPrefix(key, "indexes run text"):
 		flags = append([]string{"--once"}, flags...)
 	case strings.HasPrefix(key, "indexes retry-failed"):
 		flags = append([]string{"--limit", "--object", "--project", "--scope", "--index-type"}, flags...)
 	case strings.HasPrefix(key, "sync status"):
 		flags = append([]string{"--node"}, flags...)
-	case strings.HasPrefix(key, "capabilities list"):
-		flags = append([]string{"--provider", "--class", "--node", "--scope", "--form", "--status", "--risk"}, flags...)
-	case strings.HasPrefix(key, "providers list"):
-		flags = append([]string{"--node", "--scope", "--type", "--status", "--health"}, flags...)
 	case strings.HasPrefix(key, "object list"):
 		flags = append([]string{"--project", "--scope", "--limit"}, flags...)
 	case strings.HasPrefix(key, "support bundle create"):
@@ -454,11 +383,11 @@ func longestCommandContextKey(tokens []string) string {
 	for length := len(tokens); length > 0; length-- {
 		key := strings.Join(lowerTokens(tokens[:length]), " ")
 		switch key {
-		case "box", "lane", "setup", "setup cleanup", "storage", "storage export",
+		case "box", "lane", "setup", "setup cleanup", "storage", "storage export", "storage workspace",
 			"storage cleanup", "storage repair", "storage mount-policy", "storage cloud-offload",
-			"cloud", "cloud snapshot", "cloud snapshot backend", "project", "project facet",
-			"project facet add", "project workflows", "project repos",
-			"project archive", "capabilities", "providers", "provider", "capability", "object", "sync",
+			"cloud", "cloud snapshot", "cloud snapshot backend", "project",
+			"project workflows", "project repos",
+			"project archive", "project archive restore", "object", "sync",
 			"indexes", "indexes queue", "indexes explain", "indexes rebuild", "indexes run",
 			"worker", "workers", "schedule", "schedules", "job", "jobs", "node", "database", "database compact",
 			"watched-roots", "watched-roots backups", "backup", "backup contracts", "backup contracts status", "backup contracts preflight", "backup contracts create", "backup contracts enable", "backup contracts disable", "backup contracts recheck", "backup contracts retry-activation", "backup contracts delete", "support", "support acceptance", "support bundle",
@@ -485,30 +414,11 @@ func dynamicCommandSuggestions(ctx context.Context, client Client, correlationID
 		}
 		result := []CommandSuggestion{}
 		for _, worker := range envelope.Data {
+			if lower[1] == "run" && worker.WorkerKind == workers.KindJobRunner {
+				continue
+			}
 			ref := firstNonEmpty(worker.WorkerKey, worker.WorkerInstanceID)
 			result = append(result, commandSuggestion(ref, "worker", workerDisplayName(worker), ref, start, end))
-		}
-		return result
-	case "capability":
-		envelope, err := client.ListCapabilities(ctx, correlationID, capabilities.CapabilityFilter{Limit: 50, Status: capabilities.EndpointStatusActive})
-		if err != nil {
-			return nil
-		}
-		result := []CommandSuggestion{}
-		for _, capability := range envelope.Data {
-			ref := firstNonEmpty(capability.CapabilityEndpoint.CompactAddress, capability.CapabilityEndpoint.CapabilityEndpointID)
-			result = append(result, commandSuggestion(ref, "capability", capabilityLabel(capability), ref, start, end))
-		}
-		return result
-	case "provider":
-		envelope, err := client.ListProviders(ctx, correlationID, capabilities.ProviderFilter{Limit: 50, Status: capabilities.ProviderStatusActive, RequireActiveEndpoint: true})
-		if err != nil {
-			return nil
-		}
-		result := []CommandSuggestion{}
-		for _, provider := range envelope.Data {
-			ref := firstNonEmpty(provider.Provider.CompactAddress, provider.Provider.ProviderID)
-			result = append(result, commandSuggestion(ref, "provider", firstNonEmpty(provider.Provider.DisplayName, ref), ref, start, end))
 		}
 		return result
 	case "object":
@@ -589,17 +499,13 @@ func dynamicCompletionKind(tokens []string) string {
 		switch strings.Join(tokens[:2], " ") {
 		case "worker run", "worker inspect":
 			return "worker"
-		case "capability inspect", "capability call":
-			return "capability"
-		case "provider inspect":
-			return "provider"
 		case "object inspect":
 			return "object"
-		case "project validate", "project plan", "project register", "project archive":
+		case "project validate", "project plan", "project archive":
 			return "project"
-		case "schedule inspect", "schedule fire":
+		case "schedule inspect", "schedule fires":
 			return "schedule"
-		case "job inspect", "job logs", "job outputs", "job retry", "job cancel", "job acknowledge", "job archive":
+		case "job inspect", "job logs", "job outputs", "job events", "job acknowledge", "job archive":
 			return "job"
 		case "node inspect":
 			return "node"
@@ -609,7 +515,7 @@ func dynamicCompletionKind(tokens []string) string {
 	}
 	if len(tokens) >= 3 {
 		switch strings.Join(tokens[:3], " ") {
-		case "project facet add", "project archive inspect", "project archive restore", "project archive migrate-runtime":
+		case "project archive inspect", "project archive restore", "project archive migrate-runtime":
 			return "project"
 		case "project repos list", "project repos status":
 			if len(tokens) <= 4 {
@@ -759,10 +665,6 @@ func normalizeCommandRecordKind(kind string) string {
 	switch kind {
 	case "worker":
 		return "worker"
-	case "capability", "capability_endpoint":
-		return "capability"
-	case "provider":
-		return "provider"
 	case "object", "search_result":
 		return "object"
 	case "schedule", "direct_endpoint":

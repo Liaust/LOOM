@@ -262,6 +262,14 @@ func (s SQLStore) FileAt(ctx context.Context, collection, key string) (f File, e
 	return
 }
 
+// Pending work and journals retain their current binding. A held request
+// without a journal has no filesystem effects to resume.
+func (s SQLStore) FileOperationBusy(ctx context.Context, fileID string) (busy bool, err error) {
+	err = s.q().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notes_workspace.operations
+ WHERE file_id=$1 AND (state='pending' OR (state='held' AND COALESCE(record->>'journal','')<>'')))`, fileID).Scan(&busy)
+	return
+}
+
 // Reservations are prepared journal entries, not another queue. Callers hold the
 // filesystem and collection locks; aliases must see the same physical reservation.
 func (s SQLStore) PathBusy(ctx context.Context, collection, key, except string) (bool, error) {
@@ -341,30 +349,19 @@ func (s SQLStore) CommitPath(ctx context.Context, op Operation, file File, base 
 	}
 	defer tx.Rollback()
 	locked := SQLStore{DB: s.DB, query: tx}
-	raw, err := json.Marshal(file)
-	if err != nil {
+	if destination := op.VacantDestination; destination != nil {
+		if file.Deleted || destination.ID == file.ID || destination.CollectionID != file.CollectionID ||
+			destination.RelativePath != file.RelativePath || destination.PathKey != file.PathKey || destination.EntryKind != file.EntryKind {
+			return ErrIntentMismatch
+		}
+		if err := locked.retireVacantDestination(ctx, *destination, op.Request.OperationID); err != nil {
+			return err
+		}
+	}
+	if err := locked.updatePathFile(ctx, file, op.File.PathVersion); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE notes_workspace.files SET path_key=$2,deleted=$3,record=$4 WHERE file_id=$1 AND NOT deleted AND COALESCE((record->>'path_version')::bigint,0)=$5`, file.ID, file.PathKey, file.Deleted, raw, op.File.PathVersion)
-	if err != nil {
-		return err
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
-		return ErrStalePath
-	}
-	change := PathChange{FileID: file.ID, OperationID: op.Request.OperationID, Version: file.PathVersion, FromPath: op.File.RelativePath, Deleted: file.Deleted}
-	if !file.Deleted {
-		change.ToPath = file.RelativePath
-	}
-	raw, err = json.Marshal(change)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO notes_workspace.path_history(file_id,path_version,operation_id,record) VALUES($1,$2,$3,$4)`, file.ID, file.PathVersion, op.Request.OperationID, raw); err != nil {
+	if err := locked.savePathChange(ctx, op.File, file, op.Request.OperationID); err != nil {
 		return err
 	}
 	if err := locked.SaveBase(ctx, base); err != nil {
@@ -377,6 +374,54 @@ func (s SQLStore) CommitPath(ctx context.Context, op Operation, file File, base 
 		return errors.Join(ErrPathCommitUncertain, err)
 	}
 	return nil
+}
+
+func (s SQLStore) updatePathFile(ctx context.Context, file File, previousVersion uint64) error {
+	raw, err := json.Marshal(file)
+	if err != nil {
+		return err
+	}
+	result, err := s.q().ExecContext(ctx, `UPDATE notes_workspace.files SET path_key=$2,deleted=$3,record=$4 WHERE file_id=$1 AND NOT deleted AND COALESCE((record->>'path_version')::bigint,0)=$5`, file.ID, file.PathKey, file.Deleted, raw, previousVersion)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrStalePath
+	}
+	return nil
+}
+
+func (s SQLStore) savePathChange(ctx context.Context, previous, file File, operationID string) error {
+	change := PathChange{FileID: file.ID, OperationID: operationID, Version: file.PathVersion, FromPath: previous.RelativePath, Deleted: file.Deleted}
+	if !file.Deleted {
+		change.ToPath = file.RelativePath
+	}
+	raw, err := json.Marshal(change)
+	if err != nil {
+		return err
+	}
+	_, err = s.q().ExecContext(ctx, `INSERT INTO notes_workspace.path_history(file_id,path_version,operation_id,record) VALUES($1,$2,$3,$4)`, file.ID, file.PathVersion, operationID, raw)
+	return err
+}
+
+func (s SQLStore) retireVacantDestination(ctx context.Context, previous File, renameID string) error {
+	file := previous
+	file.PathVersion++
+	file.Deleted = true
+	if err := s.updatePathFile(ctx, file, previous.PathVersion); err != nil {
+		return err
+	}
+	id := "notes_path_release_" + identity([]string{renameID, file.ID})
+	op := Operation{Request: Request{OperationID: id, FileID: file.ID, Kind: "path_release"}, File: previous, State: Accepted,
+		Reason: "released previous binding at the empty rename destination; history retained", ResultFile: &file}
+	if _, err := s.Receive(ctx, op); err != nil {
+		return err
+	}
+	return s.savePathChange(ctx, previous, file, id)
 }
 
 func (s SQLStore) PathHistory(ctx context.Context, fileID string, afterVersion uint64, limit int) ([]PathChange, error) {

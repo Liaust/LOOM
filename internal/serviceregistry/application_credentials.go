@@ -54,6 +54,9 @@ func (r ApplicationRuntime) materializeApplicationCredentials(ctx context.Contex
 			return err
 		}
 		p := g.Grant.Credentials[ref]
+		if p.OpenBaoBinding != "" {
+			return applicationError("credential.policy_invalid")
+		}
 		if _, err := os.Lstat(p.Path); err == nil {
 			if err = applicationValidateCredentials(ApplicationGrant{Credentials: map[string]ApplicationCredentialPolicy{ref: p}}, r.Store.OwnerUID); err != nil {
 				return err
@@ -115,6 +118,10 @@ func applicationCredentialResolutionError(err error) error {
 }
 
 func applicationPublishCredential(ctx context.Context, path string, value []byte, uid uint32) error {
+	return applicationPublishCredentialChecked(ctx, path, value, uid, nil)
+}
+
+func applicationPublishCredentialChecked(ctx context.Context, path string, value []byte, uid uint32, authorize func() error) error {
 	dir := filepath.Dir(path)
 	if applicationCheckParents(path, uid) != nil || applicationCustody(dir, uid, true) != nil {
 		return applicationError("credential.custody")
@@ -136,6 +143,11 @@ func applicationPublishCredential(ctx context.Context, path string, value []byte
 	}
 	if err == nil {
 		err = ctx.Err()
+	}
+	if err == nil && authorize != nil {
+		if err = authorize(); err != nil {
+			return err
+		}
 	}
 	// No overwrite, even on a lost-reply retry. The caller holds the owner lock.
 	if err == nil {

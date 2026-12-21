@@ -4,10 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
+	"path"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type SearchInput struct {
@@ -22,18 +26,57 @@ type SearchPage struct {
 	Examined   int     `json:"examined"`
 	Skipped    int     `json:"skipped"`
 }
-type searchDirectory struct{ path, cursor string }
 type searchLease struct {
 	mu                sync.Mutex
 	input             SearchInput
-	queue             []searchDirectory
-	pending           []Entry
+	queue             []string
+	directory         *directoryLease
 	token             string
 	lastToken         string
 	lastPage          SearchPage
 	used              time.Time
 	examined, skipped int
 	truncated         bool
+	statRevision      bool
+}
+
+func (s *Service) removeSearchLocked(lease *searchLease) {
+	for key, candidate := range s.searches {
+		if candidate == lease {
+			delete(s.searches, key)
+		}
+	}
+	if lease.directory != nil {
+		lease.directory.close()
+		lease.directory = nil
+	}
+}
+
+// Cursor aliases share one lease. Retire only idle searches, never an active
+// page, and remove every alias together so abandoned queries cannot block new work.
+func (s *Service) makeSearchRoomLocked(needed int, current *searchLease) bool {
+	for len(s.searches)+needed > 32 {
+		var oldest *searchLease
+		for _, candidate := range s.searches {
+			if candidate == current || !candidate.mu.TryLock() {
+				continue
+			}
+			if oldest == nil || candidate.used.Before(oldest.used) {
+				if oldest != nil {
+					oldest.mu.Unlock()
+				}
+				oldest = candidate
+			} else {
+				candidate.mu.Unlock()
+			}
+		}
+		if oldest == nil {
+			return false
+		}
+		s.removeSearchLocked(oldest)
+		oldest.mu.Unlock()
+	}
+	return true
 }
 
 // Search is an explicit, bounded filesystem observation, independent of Notes
@@ -55,118 +98,165 @@ func (s *Service) Search(ctx context.Context, in SearchInput) (SearchPage, error
 	if in.Limit < 1 || in.Limit > MaxLimit {
 		return SearchPage{}, ErrInvalidPath
 	}
-	if _, err = s.root(in.Root); err != nil {
+	root, err := s.root(in.Root)
+	if err != nil {
+		return SearchPage{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return SearchPage{}, err
 	}
 	s.searchMu.Lock()
 	if s.searches == nil {
 		s.searches = map[string]*searchLease{}
 	}
-	for k, l := range s.searches {
-		if s.now().Sub(l.used) > 2*time.Minute {
-			delete(s.searches, k)
+	now := s.now()
+	for _, l := range s.searches {
+		if now.Sub(l.used) > 2*time.Minute && l.mu.TryLock() {
+			s.removeSearchLocked(l)
+			l.mu.Unlock()
 		}
 	}
-	var lease *searchLease
-	if in.Cursor != "" {
-		lease = s.searches[in.Cursor]
-	} else {
-		if len(s.searches) >= 32 {
+	key := in.Cursor
+	fresh := key == ""
+	lease := s.searches[key]
+	if fresh {
+		if !s.makeSearchRoomLocked(1, nil) {
 			s.searchMu.Unlock()
-			return SearchPage{}, ErrInvalidCursor
+			return SearchPage{}, ErrSearchBusy
 		}
-		lease = &searchLease{input: in, queue: []searchDirectory{{path: in.Path}}, used: s.now()}
-	}
-	if lease == nil {
-		s.searchMu.Unlock()
-		return SearchPage{}, ErrInvalidCursor
+		key = rand.Text()
+		lease = &searchLease{input: in, queue: []string{in.Path}, used: now, statRevision: wantsStatRevision(ctx)}
+		lease.mu.Lock()
+		s.searches[key] = lease
 	}
 	s.searchMu.Unlock()
-	lease.mu.Lock()
+	if lease == nil {
+		return SearchPage{}, ErrInvalidCursor
+	}
+	if !fresh {
+		lease.mu.Lock()
+	}
 	defer lease.mu.Unlock()
-	failed := true
-	defer func() {
-		if failed {
-			s.searchMu.Lock()
-			for key, value := range s.searches {
-				if value == lease {
-					delete(s.searches, key)
-				}
-			}
-			s.searchMu.Unlock()
-		}
-	}()
-	if lease.input.Root != in.Root || lease.input.Path != in.Path || lease.input.Query != in.Query || lease.input.Limit != in.Limit {
+	s.searchMu.Lock()
+	attached := s.searches[key] == lease
+	s.searchMu.Unlock()
+	if !attached || lease.statRevision != wantsStatRevision(ctx) || lease.input.Root != in.Root ||
+		lease.input.Path != in.Path || lease.input.Query != in.Query || lease.input.Limit != in.Limit {
 		return SearchPage{}, ErrInvalidCursor
 	}
 	if in.Cursor != "" && in.Cursor == lease.lastToken {
-		failed = false
 		return cloneSearchPage(lease.lastPage), nil
 	}
 	if in.Cursor != "" && in.Cursor != lease.token {
 		return SearchPage{}, ErrInvalidCursor
 	}
+	failed := true
+	defer func() {
+		if failed {
+			s.searchMu.Lock()
+			s.removeSearchLocked(lease)
+			s.searchMu.Unlock()
+		}
+	}()
 	page := SearchPage{Entries: []Entry{}, Coverage: "partial"}
+	if lease.directory != nil && !lease.directory.current() {
+		return SearchPage{}, ErrInvalidCursor
+	}
 	started := time.Now()
-	examined := 0
-	for (len(lease.queue) > 0 || len(lease.pending) > 0) && len(page.Entries) < in.Limit && examined < 4096 && time.Since(started) < 750*time.Millisecond {
+	needle := strings.ToLower(in.Query)
+	for work := 0; len(lease.queue) > 0 && len(page.Entries) < in.Limit && work < 4096 &&
+		lease.examined < 250000 && time.Since(started) < 750*time.Millisecond; work++ {
 		if err = ctx.Err(); err != nil {
 			return SearchPage{}, err
 		}
-		if len(lease.pending) == 0 {
-			dir := lease.queue[0]
-			listing, e := s.List(ctx, ListInput{Root: in.Root, Path: dir.path, Cursor: dir.cursor, Limit: 200})
-			if e != nil {
-				if errors.Is(e, fs.ErrPermission) || errors.Is(e, fs.ErrNotExist) {
+		folder := lease.queue[0]
+		if lease.directory == nil {
+			if mandatoryExcluded(folder) || rebuildable(folder) {
+				lease.skipped++
+				lease.queue = lease.queue[1:]
+				continue
+			}
+			lease.directory, err = s.newDirectoryLease(root, ListInput{Path: folder}, now)
+			if err != nil {
+				if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrNotDirectory) {
 					lease.skipped++
 					lease.queue = lease.queue[1:]
 					continue
 				}
-				return SearchPage{}, e
-			}
-			lease.pending = listing.Entries
-			if listing.HasMore {
-				lease.queue[0].cursor = listing.NextCursor
-			} else {
-				lease.queue = lease.queue[1:]
-			}
-			if len(lease.pending) == 0 {
-				examined++
-				continue
+				return SearchPage{}, err
 			}
 		}
-		child := lease.pending[0]
-		lease.pending = lease.pending[1:]
-		examined++
-		lease.examined++
-		if child.Kind == "directory" {
-			if child.Name == ".git" {
-				continue
+		dir := lease.directory
+		if len(dir.pending) == 0 && !dir.eof {
+			dir.pending, err = dir.directory.ReadDir(128)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return SearchPage{}, err
 			}
-			if len(lease.queue) >= 4096 || strings.Count(child.RelativePath, "/") >= 64 {
+			dir.eof = errors.Is(err, io.EOF)
+		}
+		if len(dir.pending) == 0 {
+			if !dir.current() {
+				return SearchPage{}, ErrInvalidCursor
+			}
+			dir.close()
+			lease.directory = nil
+			lease.queue = lease.queue[1:]
+			continue
+		}
+		child := dir.pending[0]
+		dir.pending = dir.pending[1:]
+		lease.examined++
+		name := child.Name()
+		if !utf8.ValidString(name) {
+			return SearchPage{}, fmt.Errorf("%w: unsupported filename encoding", ErrInvalidPath)
+		}
+		// Use directory-entry type and name for discovery. A matching file and
+		// any traversed directory are reopened through the no-follow owner.
+		if !child.IsDir() && (!child.Type().IsRegular() || !strings.Contains(strings.ToLower(name), needle)) {
+			continue
+		}
+		relative := path.Join(folder, name)
+		if (name == ".git" && child.IsDir()) || mandatoryExcluded(relative) || rebuildable(relative) {
+			continue
+		}
+		if child.IsDir() {
+			if len(lease.queue) >= 4096 || strings.Count(relative, "/") >= 64 {
 				lease.truncated = true
 				continue
 			}
-			lease.queue = append(lease.queue, searchDirectory{path: child.RelativePath})
-		} else if child.Kind == "file" && strings.Contains(strings.ToLower(child.Name), strings.ToLower(in.Query)) {
-			// Reopen through the no-follow source owner, never trust a stale lstat path.
-			current, e := s.Stat(ctx, in.Root, child.RelativePath)
-			if e != nil || current.Kind != "file" {
-				lease.skipped++
-				continue
-			}
-			page.Entries = append(page.Entries, current)
+			lease.queue = append(lease.queue, relative)
+			continue
 		}
-		if lease.examined >= 250000 {
-			lease.truncated = true
-			lease.queue = nil
-			lease.pending = nil
-			break
+		current, err := s.Stat(ctx, in.Root, relative)
+		if errors.Is(err, ErrStatRevisionUnavailable) || errors.Is(err, ErrRootChanged) || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return SearchPage{}, ctx.Err()
+			}
+			return SearchPage{}, err
+		}
+		if err != nil || current.Kind != "file" {
+			lease.skipped++
+			continue
+		}
+		page.Entries = append(page.Entries, current)
+	}
+	if err := ctx.Err(); err != nil {
+		return SearchPage{}, err
+	}
+	if lease.directory != nil && !lease.directory.current() {
+		return SearchPage{}, ErrInvalidCursor
+	}
+	if lease.examined >= 250000 && len(lease.queue) > 0 {
+		lease.truncated = true
+		lease.queue = nil
+		if lease.directory != nil {
+			lease.directory.close()
+			lease.directory = nil
 		}
 	}
 	page.Examined = lease.examined
 	page.Skipped = lease.skipped
-	page.HasMore = len(lease.queue) > 0 || len(lease.pending) > 0
+	page.HasMore = len(lease.queue) > 0
 	if !page.HasMore {
 		page.Coverage = "complete"
 		if lease.truncated || lease.skipped > 0 {
@@ -177,6 +267,23 @@ func (s *Service) Search(ctx context.Context, in SearchInput) (SearchPage, error
 		page.NextCursor = rand.Text()
 	}
 	s.searchMu.Lock()
+	if s.searches[key] != lease {
+		s.searchMu.Unlock()
+		return SearchPage{}, ErrInvalidCursor
+	}
+	if in.Cursor == "" {
+		delete(s.searches, key)
+	}
+	needed := 0
+	for _, key := range []string{in.Cursor, page.NextCursor} {
+		if key != "" && s.searches[key] == nil {
+			needed++
+		}
+	}
+	if !s.makeSearchRoomLocked(needed, lease) {
+		s.searchMu.Unlock()
+		return SearchPage{}, ErrSearchBusy
+	}
 	if lease.lastToken != "" {
 		delete(s.searches, lease.lastToken)
 	}

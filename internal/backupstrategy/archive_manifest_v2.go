@@ -8,15 +8,32 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/provenance"
-
 	"loom.local/loom/internal/hermesprofile"
+	"loom.local/loom/internal/provenance"
 )
 
+const RecoveryProfileCoreOnly = "core_only"
+
+// A separate reference namespace keeps a Core-only archive distinct from a
+// paired archive, even when both were made from the same operational package.
+const (
+	DirectArchiveCoreRefPrefix         = DirectArchiveWholeRootRefPrefix + "core-"
+	DirectArchiveCategoryCoreRefPrefix = "history-core-"
+	DirectArchiveFilesystemRefPrefix   = "history-filesystems-core-"
+)
+
+// ValidArchiveRecoveryProfile binds the declared recovery contract to its archive namespace.
+func ValidArchiveRecoveryProfile(profile, ref string) bool {
+	coreRef := strings.HasPrefix(ref, DirectArchiveCoreRefPrefix) || strings.HasPrefix(ref, DirectArchiveCategoryCoreRefPrefix) || IsFilesystemArchive(ref)
+	return profile == "" && !coreRef || profile == RecoveryProfileCoreOnly && coreRef
+}
+
 type DirectArchiveRequestV2 struct {
+	RecoveryProfile     string                          `json:"recovery_profile,omitempty"`
 	HermesRecovery      []hermesprofile.Evidence        `json:"hermes_recovery,omitempty"`
 	Schema              string                          `json:"schema"`
 	VerificationProfile string                          `json:"verification_profile"`
@@ -27,7 +44,7 @@ type DirectArchiveRequestV2 struct {
 	Roots               []DirectArchiveRoot             `json:"roots"`
 	Exclusions          []DirectArchiveExclusion        `json:"exclusions"`
 	OperationalPackage  DirectArchiveOperationalPackage `json:"operational_package"`
-	ProvenancePackage   DirectArchiveProvenancePackage  `json:"provenance_package"`
+	ProvenancePackage   DirectArchiveProvenancePackage  `json:"provenance_package,omitzero"`
 }
 
 type DirectArchiveManifestPrepareInputV2 struct {
@@ -38,6 +55,7 @@ type DirectArchiveManifestPrepareInputV2 struct {
 }
 
 type DirectArchiveManifestV2 struct {
+	RecoveryProfile     string                                    `json:"recovery_profile,omitempty"`
 	HermesRecovery      []hermesprofile.Evidence                  `json:"hermes_recovery,omitempty"`
 	Schema              string                                    `json:"schema"`
 	VerificationProfile string                                    `json:"verification_profile"`
@@ -52,7 +70,7 @@ type DirectArchiveManifestV2 struct {
 	Exclusions          []DirectArchiveExclusion                  `json:"exclusions"`
 	Roots               []DirectArchiveRootManifestV2             `json:"roots"`
 	OperationalPackage  DirectArchiveOperationalPackageManifestV2 `json:"operational_package"`
-	ProvenancePackage   DirectArchiveProvenancePackageManifestV2  `json:"provenance_package"`
+	ProvenancePackage   DirectArchiveProvenancePackageManifestV2  `json:"provenance_package,omitzero"`
 }
 
 type DirectArchiveRootManifestV2 struct {
@@ -132,9 +150,10 @@ func PrepareDirectArchiveManifestV2(ctx context.Context, input DirectArchiveMani
 	envelopeStarted := time.Now()
 	roots := make([]DirectArchiveRootManifestV2, 0, len(request.Roots))
 	for _, root := range request.Roots {
-		roots = append(roots, DirectArchiveRootManifestV2{Name: root.Name, SourcePath: root.Path, ArchivePath: directArchivePath(root.Path)})
+		roots = append(roots, DirectArchiveRootManifestV2{Name: root.Name, SourcePath: root.Path, ArchivePath: filesystemArchivePath(root.Path)})
 	}
 	manifest := DirectArchiveManifestV2{
+		RecoveryProfile:     request.RecoveryProfile,
 		HermesRecovery:      append([]hermesprofile.Evidence(nil), request.HermesRecovery...),
 		Schema:              DirectArchiveManifestSchemaV2,
 		VerificationProfile: DirectArchiveVerificationProfileRoutineIncrementalV1,
@@ -184,7 +203,8 @@ func VerifyDirectArchiveV2PackageStability(ctx context.Context, input DirectArch
 		request.ProvenancePackage.Path != expected.ManifestV2.ProvenancePackage.SourcePath ||
 		request.ProvenancePackage.PackageID != expected.ManifestV2.ProvenancePackage.PackageID ||
 		request.ProvenancePackage.ManifestSHA256 != expected.ManifestV2.ProvenancePackage.ManifestSHA256 ||
-		request.ProvenancePackage.Verify == nil {
+		request.RecoveryProfile != expected.ManifestV2.RecoveryProfile ||
+		(request.RecoveryProfile != RecoveryProfileCoreOnly && request.ProvenancePackage.Verify == nil) {
 		return fmt.Errorf("%w: v2 package stability identity mismatch", ErrDirectArchiveRequestInvalid)
 	}
 	current, err := prepareDirectArchivePackagesV2(ctx, request)
@@ -222,15 +242,13 @@ func prepareDirectArchivePackagesV2(ctx context.Context, request DirectArchiveRe
 	if operational.Status != "succeeded" || operational.Manifest == nil {
 		return directArchivePreparedPackagesV2{}, fmt.Errorf("%w: operational package verification failed: %s", ErrDirectArchiveRequestInvalid, summarizeOperationalFindings(operational.Findings))
 	}
-	provenanceVerification, err := request.ProvenancePackage.Verify(ctx, request.ProvenancePackage.Path, request.ProvenancePackage.ManifestSHA256)
-	if err != nil {
-		return directArchivePreparedPackagesV2{}, fmt.Errorf("%w: provenance package verification failed: %v", ErrDirectArchiveRequestInvalid, err)
-	}
-	if provenanceVerification.ManifestSHA256 != request.ProvenancePackage.ManifestSHA256 || !validDirectArchiveProvenanceSchemaHead(provenanceVerification.SchemaHead) || provenanceVerification.CompletedAt.IsZero() || provenanceVerification.CompletedAt.Location() != time.UTC || provenanceVerification.DumpSizeBytes <= 0 || !validDirectArchiveGraphDigest(provenanceVerification.GraphDigest) {
-		return directArchivePreparedPackagesV2{}, fmt.Errorf("%w: provenance package verification evidence is incomplete", ErrDirectArchiveRequestInvalid)
-	}
 
 	hardlinks := make(map[directArchiveHardlinkKey]string)
+	if IsFilesystemArchive(request.ArchiveRef) {
+		if _, ok := operational.Manifest.KnowledgeDump(); !ok {
+			return directArchivePreparedPackagesV2{}, fmt.Errorf("%w: filesystem backup requires the verified Knowledge dump", ErrDirectArchiveRequestInvalid)
+		}
+	}
 	operationalEntries, operationalBytes, err := inspectDirectArchiveTree(ctx, operational.PackageDir, directArchivePath(operational.PackageDir), nil, hardlinks)
 	if err != nil {
 		return directArchivePreparedPackagesV2{}, fmt.Errorf("inspect verified operational package: %w", err)
@@ -245,6 +263,26 @@ func prepareDirectArchivePackagesV2(ctx context.Context, request DirectArchiveRe
 	if operationalBytes != operational.TotalBytes {
 		return directArchivePreparedPackagesV2{}, fmt.Errorf("%w: verified operational package byte total changed", ErrDirectArchiveSourceChanged)
 	}
+	result := directArchivePreparedPackagesV2{
+		Operational: DirectArchiveOperationalPackageManifestV2{
+			Schema: OperationalPackageSchema, SourcePath: operational.PackageDir,
+			ArchivePath: directArchivePath(operational.PackageDir), PackageID: operational.PackageID,
+			ManifestSHA256: operational.ManifestSHA256, SchemaHead: operational.SchemaHead,
+			CreatedAt: operational.CreatedAt, ArtifactCount: operational.ArtifactCount,
+			EntryCount: int64(len(operationalEntries)), TotalBytes: operationalBytes,
+			EntriesSHA256: operationalDigest, Entries: operationalEntries,
+		},
+	}
+	if request.RecoveryProfile == RecoveryProfileCoreOnly {
+		return result, nil
+	}
+	provenanceVerification, err := request.ProvenancePackage.Verify(ctx, request.ProvenancePackage.Path, request.ProvenancePackage.ManifestSHA256)
+	if err != nil {
+		return directArchivePreparedPackagesV2{}, fmt.Errorf("%w: provenance package verification failed: %v", ErrDirectArchiveRequestInvalid, err)
+	}
+	if provenanceVerification.ManifestSHA256 != request.ProvenancePackage.ManifestSHA256 || !validDirectArchiveProvenanceSchemaHead(provenanceVerification.SchemaHead) || provenanceVerification.CompletedAt.IsZero() || provenanceVerification.CompletedAt.Location() != time.UTC || provenanceVerification.DumpSizeBytes <= 0 || !validDirectArchiveGraphDigest(provenanceVerification.GraphDigest) {
+		return directArchivePreparedPackagesV2{}, fmt.Errorf("%w: provenance package verification evidence is incomplete", ErrDirectArchiveRequestInvalid)
+	}
 	provenanceEntries, provenanceBytes, err := inspectDirectArchiveTree(ctx, request.ProvenancePackage.Path, directArchivePath(request.ProvenancePackage.Path), nil, hardlinks)
 	if err != nil {
 		return directArchivePreparedPackagesV2{}, fmt.Errorf("inspect verified provenance package: %w", err)
@@ -256,24 +294,16 @@ func prepareDirectArchivePackagesV2(ctx context.Context, request DirectArchiveRe
 	if err != nil {
 		return directArchivePreparedPackagesV2{}, err
 	}
-	return directArchivePreparedPackagesV2{
-		Operational: DirectArchiveOperationalPackageManifestV2{
-			Schema: OperationalPackageSchema, SourcePath: operational.PackageDir,
-			ArchivePath: directArchivePath(operational.PackageDir), PackageID: operational.PackageID,
-			ManifestSHA256: operational.ManifestSHA256, SchemaHead: operational.SchemaHead,
-			CreatedAt: operational.CreatedAt, ArtifactCount: operational.ArtifactCount,
-			EntryCount: int64(len(operationalEntries)), TotalBytes: operationalBytes,
-			EntriesSHA256: operationalDigest, Entries: operationalEntries,
-		},
-		Provenance: DirectArchiveProvenancePackageManifestV2{
-			Schema: provenance.RecoveryManifestSchema, SourcePath: request.ProvenancePackage.Path,
-			ArchivePath: directArchivePath(request.ProvenancePackage.Path), PackageID: request.ProvenancePackage.PackageID,
-			ManifestSHA256: provenanceVerification.ManifestSHA256, SchemaHead: provenanceVerification.SchemaHead,
-			GraphDigest: provenanceVerification.GraphDigest, CompletedAt: provenanceVerification.CompletedAt,
-			DumpSizeBytes: provenanceVerification.DumpSizeBytes, EntryCount: int64(len(provenanceEntries)),
-			TotalBytes: provenanceBytes, EntriesSHA256: provenanceDigest, Entries: provenanceEntries,
-		},
-	}, nil
+
+	result.Provenance = DirectArchiveProvenancePackageManifestV2{
+		Schema: provenance.RecoveryManifestSchema, SourcePath: request.ProvenancePackage.Path,
+		ArchivePath: directArchivePath(request.ProvenancePackage.Path), PackageID: request.ProvenancePackage.PackageID,
+		ManifestSHA256: provenanceVerification.ManifestSHA256, SchemaHead: provenanceVerification.SchemaHead,
+		GraphDigest: provenanceVerification.GraphDigest, CompletedAt: provenanceVerification.CompletedAt,
+		DumpSizeBytes: provenanceVerification.DumpSizeBytes, EntryCount: int64(len(provenanceEntries)),
+		TotalBytes: provenanceBytes, EntriesSHA256: provenanceDigest, Entries: provenanceEntries,
+	}
+	return result, nil
 }
 
 func normalizeDirectArchiveRequestV2(request DirectArchiveRequestV2) (DirectArchiveRequestV2, error) {
@@ -287,13 +317,16 @@ func normalizeDirectArchiveRequestV2(request DirectArchiveRequestV2) (DirectArch
 	if err != nil || request.ArchiveClass == "" || archiveClass != request.ArchiveClass {
 		return request, fmt.Errorf("%w: exact archive class is required", ErrDirectArchiveRequestInvalid)
 	}
+	if !ValidArchiveRecoveryProfile(request.RecoveryProfile, request.ArchiveRef) {
+		return request, fmt.Errorf("%w: recovery profile does not match archive reference", ErrDirectArchiveRequestInvalid)
+	}
 	legacy, err := normalizeDirectArchiveRequestWithBoxRoots(DirectArchiveRequest{
 		Schema: DirectArchiveRequestSchema, NodeID: request.NodeID, ArchiveRef: request.ArchiveRef,
 		ArchiveClass: request.ArchiveClass, CreatedAt: request.CreatedAt,
 		Roots:              append([]DirectArchiveRoot(nil), request.Roots...),
 		Exclusions:         append([]DirectArchiveExclusion(nil), request.Exclusions...),
 		OperationalPackage: request.OperationalPackage, ProvenancePackage: request.ProvenancePackage,
-	}, true)
+	}, true, request.RecoveryProfile == RecoveryProfileCoreOnly)
 	if err != nil {
 		return request, err
 	}
@@ -311,7 +344,14 @@ func normalizeDirectArchiveRequestV2(request DirectArchiveRequestV2) (DirectArch
 	if err := rejectDirectArchiveExclusionOverlaps(request.Exclusions); err != nil {
 		return request, err
 	}
-	if err := rejectDirectArchiveResolvedPathAliases(request); err != nil {
+	if IsFilesystemArchive(request.ArchiveRef) {
+		for _, root := range request.Roots {
+			resolved, err := filepath.EvalSymlinks(root.Path)
+			if err != nil || resolved != root.Path {
+				return request, fmt.Errorf("%w: filesystem mount path must resolve exactly", ErrDirectArchiveRequestInvalid)
+			}
+		}
+	} else if err := rejectDirectArchiveResolvedPathAliases(request); err != nil {
 		return request, err
 	}
 	return request, nil
@@ -331,33 +371,43 @@ func rejectDirectArchiveExclusionOverlaps(exclusions []DirectArchiveExclusion) e
 }
 
 func rejectDirectArchiveResolvedPathAliases(request DirectArchiveRequestV2) error {
-	type namedPath struct {
-		name string
-		path string
+	paths := append([]DirectArchiveRoot(nil), request.Roots...)
+	paths = append(paths, DirectArchiveRoot{Name: "operational package", Path: request.OperationalPackage.Path})
+	if request.RecoveryProfile != RecoveryProfileCoreOnly {
+		paths = append(paths, DirectArchiveRoot{Name: "provenance package", Path: request.ProvenancePackage.Path})
 	}
-	paths := make([]namedPath, 0, len(request.Roots)+2)
-	for _, root := range request.Roots {
-		paths = append(paths, namedPath{name: "root " + root.Name, path: root.Path})
-	}
-	paths = append(paths,
-		namedPath{name: "operational package", path: request.OperationalPackage.Path},
-		namedPath{name: "provenance package", path: request.ProvenancePackage.Path},
-	)
-	for index := range paths {
-		resolved, err := filepath.EvalSymlinks(paths[index].path)
+	return ValidateDirectArchiveRootPaths(paths, strings.HasPrefix(request.ArchiveRef, DirectArchiveWholeRootRefPrefix))
+}
+
+// ValidateDirectArchiveRootPaths rejects aliases before a writer can treat one
+// owner's storage as another root. Known custody children can share the
+// physical Storage traversal only if they resolve to the same child path.
+func ValidateDirectArchiveRootPaths(paths []DirectArchiveRoot, wholeRoots bool) error {
+	resolved := make([]DirectArchiveRoot, len(paths))
+	for i, root := range paths {
+		value, err := filepath.EvalSymlinks(root.Path)
 		if err != nil {
-			return fmt.Errorf("%w: resolve %s path: %v", ErrDirectArchiveRequestInvalid, paths[index].name, err)
+			return fmt.Errorf("%w: resolve %s path: %v", ErrDirectArchiveRequestInvalid, root.Name, err)
 		}
-		paths[index].path = filepath.Clean(resolved)
+		resolved[i] = DirectArchiveRoot{Name: root.Name, Path: value}
 	}
-	for i := range paths {
-		for j := i + 1; j < len(paths); j++ {
-			if directArchivePathsOverlap(paths[i].path, paths[j].path) {
-				return fmt.Errorf("%w: resolved archive paths overlap or alias", ErrDirectArchiveRequestInvalid)
+	for i, left := range resolved {
+		for j := i + 1; j < len(resolved); j++ {
+			right := resolved[j]
+			if wholeRoots && (directArchiveIncludesSameStorageChild(paths[i], paths[j], left, right) || directArchiveIncludesSameStorageChild(paths[j], paths[i], right, left)) {
+				continue
+			}
+			if directArchivePathsOverlap(left.Path, right.Path) || directArchivePathsOverlap(paths[i].Path, paths[j].Path) {
+				return fmt.Errorf("%w: archive roots %s and %s overlap or alias", ErrDirectArchiveRequestInvalid, left.Name, right.Name)
 			}
 		}
 	}
 	return nil
+}
+
+func directArchiveIncludesSameStorageChild(parent, child, resolvedParent, resolvedChild DirectArchiveRoot) bool {
+	return DirectArchiveStorageContains(parent, child) && DirectArchiveStorageContains(resolvedParent, resolvedChild) &&
+		strings.TrimPrefix(child.Path, parent.Path) == strings.TrimPrefix(resolvedChild.Path, resolvedParent.Path)
 }
 
 func validateDirectArchiveManifestV2(manifest DirectArchiveManifestV2) error {
@@ -371,6 +421,9 @@ func validateDirectArchiveManifestV2(manifest DirectArchiveManifestV2) error {
 
 	if manifest.Schema != DirectArchiveManifestSchemaV2 || manifest.VerificationProfile != DirectArchiveVerificationProfileRoutineIncrementalV1 || manifest.Backend != DirectArchiveBackendBorg {
 		return fmt.Errorf("%w: unsupported v2 archive manifest schema, profile, or backend", ErrDirectArchiveRequestInvalid)
+	}
+	if !ValidArchiveRecoveryProfile(manifest.RecoveryProfile, manifest.ArchiveRef) {
+		return fmt.Errorf("%w: recovery profile does not match archive reference", ErrDirectArchiveRequestInvalid)
 	}
 	if strings.TrimSpace(manifest.Repository) == "" || manifest.Repository != strings.TrimSpace(manifest.Repository) {
 		return fmt.Errorf("%w: invalid repository identity", ErrDirectArchiveRequestInvalid)
@@ -398,12 +451,15 @@ func validateDirectArchiveManifestV2(manifest DirectArchiveManifestV2) error {
 
 	rootNames := make(map[string]struct{}, len(manifest.Roots))
 	rootPaths := make([]string, 0, len(manifest.Roots))
+	roots := make([]DirectArchiveRoot, 0, len(manifest.Roots))
 	for index, root := range manifest.Roots {
 		if err := validateArchiveIdentity(root.Name); err != nil {
 			return err
 		}
 		sourcePath, err := exactAbsolutePath(root.SourcePath)
-		if err != nil || sourcePath == string(filepath.Separator) || directArchivePath(sourcePath) != root.ArchivePath || directArchivePortablePathsOverlap(root.ArchivePath, DirectArchiveEvidenceDir) {
+		diskRoot := filesystemArchiveRoot(manifest.ArchiveRef, DirectArchiveRoot{Name: root.Name, Path: root.SourcePath})
+		if err != nil || !diskRoot && sourcePath == string(filepath.Separator) || filesystemArchivePath(sourcePath) != root.ArchivePath ||
+			!diskRoot && directArchivePortablePathsOverlap(root.ArchivePath, DirectArchiveEvidenceDir) {
 			return fmt.Errorf("%w: root %q has invalid path evidence", ErrDirectArchiveRequestInvalid, root.Name)
 		}
 		if index > 0 && manifest.Roots[index-1].Name >= root.Name {
@@ -414,10 +470,14 @@ func validateDirectArchiveManifestV2(manifest DirectArchiveManifestV2) error {
 		}
 		rootNames[root.Name] = struct{}{}
 		rootPaths = append(rootPaths, sourcePath)
+		roots = append(roots, DirectArchiveRoot{Name: root.Name, Path: sourcePath})
 	}
 	for i := range rootPaths {
 		for j := i + 1; j < len(rootPaths); j++ {
-			if directArchivePathsOverlap(rootPaths[i], rootPaths[j]) {
+			if manifest.HasWholeUserRoots() && (DirectArchiveStorageContains(roots[i], roots[j]) || DirectArchiveStorageContains(roots[j], roots[i])) {
+				continue
+			}
+			if !filesystemRootPair(manifest.ArchiveRef, roots[i], roots[j]) && directArchivePathsOverlap(rootPaths[i], rootPaths[j]) {
 				return fmt.Errorf("%w: manifest roots overlap", ErrDirectArchiveRequestInvalid)
 			}
 		}
@@ -440,10 +500,41 @@ func validateDirectArchiveManifestV2(manifest DirectArchiveManifestV2) error {
 		return err
 	}
 
+	if manifest.HasWholeUserRoots() {
+		if _, ok := rootNames[MainBoxArchiveRoot]; !ok {
+			return fmt.Errorf("%w: main Box root is required", ErrDirectArchiveRequestInvalid)
+		}
+		if _, ok := rootNames[UserStorageArchiveRoot]; !ok {
+			return fmt.Errorf("%w: user Storage root is required", ErrDirectArchiveRequestInvalid)
+		}
+		for _, excluded := range DirectArchiveExcludedPaths(roots, manifest.Exclusions) {
+			for _, root := range roots {
+				if root.Path == excluded || strings.HasPrefix(root.Path, excluded+string(filepath.Separator)) {
+					return fmt.Errorf("%w: exclusion hides canonical root %q", ErrDirectArchiveRequestInvalid, root.Name)
+				}
+			}
+		}
+	}
+
+	if manifest.HasFilesystems() {
+		if err := validateFilesystemRoots(roots); err != nil {
+			return err
+		}
+		if !FilesystemPackageExcluded(roots, manifest.Exclusions, manifest.OperationalPackage.SourcePath) {
+			return fmt.Errorf("%w: filesystem archive overlaps the operational package store", ErrDirectArchiveRequestInvalid)
+		}
+		rootPaths = nil
+	}
 	archiveEntries := make(map[string]DirectArchiveEntry)
 	opPath, err := validateDirectArchiveOperationalPackageManifestV2(manifest.OperationalPackage, rootPaths, archiveEntries)
 	if err != nil {
 		return err
+	}
+	if manifest.RecoveryProfile == RecoveryProfileCoreOnly {
+		if !reflect.DeepEqual(manifest.ProvenancePackage, DirectArchiveProvenancePackageManifestV2{}) {
+			return fmt.Errorf("%w: Core-only manifest cannot declare a provenance package", ErrDirectArchiveRequestInvalid)
+		}
+		return nil
 	}
 	provPath, err := validateDirectArchiveProvenancePackageManifestV2(manifest.ProvenancePackage, rootPaths, archiveEntries)
 	if err != nil {

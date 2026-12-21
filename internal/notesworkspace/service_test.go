@@ -113,6 +113,14 @@ func (m *memoryStore) PathBusy(_ context.Context, collection, key, except string
 	}
 	return false, nil
 }
+func (m *memoryStore) FileOperationBusy(_ context.Context, fileID string) (bool, error) {
+	for _, op := range m.ops {
+		if op.File.ID == fileID && (op.State == Pending || (op.State == Held && op.Journal != "")) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 func (m *memoryStore) CommitPath(_ context.Context, op Operation, file File, base Base) error {
 	if m.beforeCommitPath != nil {
 		if err := m.beforeCommitPath(op); err != nil {
@@ -125,8 +133,17 @@ func (m *memoryStore) CommitPath(_ context.Context, op Operation, file File, bas
 	}
 	for _, other := range m.files {
 		if !file.Deleted && !other.Deleted && other.ID != file.ID && other.CollectionID == file.CollectionID && other.PathKey == file.PathKey {
-			return ErrPathBusy
+			if op.VacantDestination == nil || other != *op.VacantDestination {
+				return ErrPathBusy
+			}
 		}
+	}
+	if previous := op.VacantDestination; previous != nil {
+		released := *previous
+		released.PathVersion++
+		released.Deleted = true
+		m.files[released.ID] = released
+		m.history = append(m.history, PathChange{FileID: released.ID, Version: released.PathVersion, FromPath: released.RelativePath, Deleted: true})
 	}
 	m.files[file.ID] = clone(file)
 	m.bases[base.ID] = clone(base)

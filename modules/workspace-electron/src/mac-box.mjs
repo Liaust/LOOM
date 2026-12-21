@@ -1,10 +1,11 @@
 import {spawn} from 'node:child_process';
-import {watch} from 'node:fs';
 import {mkdir,lstat,realpath} from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {LocalFiles,normalize,TEXT_LIMIT} from './local-files.mjs';
 import {isEditableText} from './file-formats.mjs';
+import {MacDirectoryWatches} from './mac-watch.mjs';
+import {matchesStoredRoot} from './working-root.mjs';
 
 export function localFileAction(helper,root,request){
  return new Promise((resolve,reject)=>{
@@ -18,14 +19,19 @@ export function localFileAction(helper,root,request){
 }
 
 export class MacBox extends LocalFiles{
- constructor(root,helper,{db,emit=()=>{}}){super(root);Object.assign(this,{helper,db,emit});this.records=new Map();this.serial=Promise.resolve();this.watchers=new Map();this.timers=new Map();}
+ constructor(root,helper,{db,emit=()=>{}}){super(root);Object.assign(this,{helper,db,emit});this.records=new Map();this.serial=Promise.resolve();this.watches=new MacDirectoryWatches({resolve:p=>this.resolve(p),emit});}
  async init(){
   await mkdir(this.root,{mode:0o755}).catch(error=>{if(error.code!=='EEXIST')throw error;});
   const info=await lstat(this.root);if(info.isSymbolicLink()||!info.isDirectory()||await realpath(this.root)!==this.root)throw Error('Mac Box must be a real directory.');
   this.identity=`${info.dev}:${info.ino}`;
   this.db.exec('CREATE TABLE IF NOT EXISTS mac_files(path TEXT PRIMARY KEY,record TEXT NOT NULL);CREATE TABLE IF NOT EXISTS mac_operations(id TEXT PRIMARY KEY,record TEXT NOT NULL);CREATE TABLE IF NOT EXISTS mac_root(identity TEXT PRIMARY KEY);');
-  const previous=this.db.prepare('SELECT identity FROM mac_root').get();if(previous&&previous.identity!==this.identity)throw Error('Mac Box identity changed. Local drafts were preserved.');
-  this.db.prepare('INSERT OR IGNORE INTO mac_root VALUES(?)').run(this.identity);
+  const previous=this.db.prepare('SELECT identity FROM mac_root').get();
+  if(!previous)this.db.prepare('INSERT INTO mac_root VALUES(?)').run(this.identity);
+  else if(previous.identity!==this.identity){
+   const journal=this.db.prepare('PRAGMA database_list').all().find(row=>row.name==='main')?.file;
+   if(!await matchesStoredRoot(previous.identity,info,journal))throw Error('Mac Box identity changed. Local drafts were preserved.');
+   this.db.prepare('UPDATE mac_root SET identity=? WHERE identity=?').run(this.identity,previous.identity);
+  }
   for(const {record} of this.db.prepare('SELECT record FROM mac_files').iterate()){const v=JSON.parse(record);this.records.set(v.path,v);}
   // Only exact inode-proven moves are replayed. Unknown outcomes stay visible
   // as a start-up error instead of reissuing a filesystem mutation.
@@ -41,17 +47,8 @@ export class MacBox extends LocalFiles{
  remember(v){this.records.set(v.path,v);this.db.prepare('INSERT INTO mac_files VALUES(?,?) ON CONFLICT(path) DO UPDATE SET record=excluded.record').run(v.path,JSON.stringify(v));return v;}
  blocked(relative,except){return this.db.prepare('SELECT record FROM mac_operations').all().some(({record})=>{const op=JSON.parse(record);return op.id!==except&&['prepared','held'].includes(op.state)&&[op.path,op.target].filter(Boolean).some(p=>relative===p||relative.startsWith(p+'/')||p.startsWith(relative+'/'));});}
  async resolve(relative){const info=await lstat(this.root);if(this.identity&&`${info.dev}:${info.ino}`!==this.identity||info.isSymbolicLink())throw Error('Mac Box identity changed.');return super.resolve(relative);}
- async observe(relative){
-  if(this.watchers.has(relative))return;
-  const file=await this.resolve(relative);
-  try{const watcher=watch(file,{persistent:false},(_kind,name)=>{
-   clearTimeout(this.timers.get(relative));this.timers.set(relative,setTimeout(()=>{this.timers.delete(relative);void Promise.resolve(this.emit('directory-changed',{root:'mac',path:relative})).catch(()=>{});if(name&&!String(name).startsWith('.'))void Promise.resolve(this.emit('mac-content',{root:'mac',path:path.posix.join(relative,String(name))})).catch(()=>{});},150));
-  });watcher.on('error',()=>{watcher.close();this.watchers.delete(relative);});this.watchers.set(relative,watcher);
-   if(this.watchers.size>64){const first=this.watchers.keys().next().value;this.watchers.get(first).close();this.watchers.delete(first);}
-  }catch{ /* Manual refresh remains available for unsupported native watches. */ }
- }
- async read(relative){const value=await super.read(relative),prior=this.records.get(relative);const record=this.remember({root:'mac',path:relative,id:prior?.id||randomUUID(),text:value.text});await this.observe(path.posix.dirname(relative)==='.'?'':path.posix.dirname(relative));return {...value,binding_id:record.id};}
- async close(){for(const watcher of this.watchers.values())watcher.close();for(const timer of this.timers.values())clearTimeout(timer);this.watchers.clear();this.timers.clear();await this.serial;}
+ async read(relative){const value=await super.read(relative),prior=this.records.get(relative);const record=this.remember({root:'mac',path:relative,id:prior?.id||randomUUID(),text:value.text});const folder=path.posix.dirname(relative);await this.watches.observe(folder==='.'?'':folder);return {...value,binding_id:record.id};}
+ async close(){this.watches.close();await this.serial;}
  async save(relative,text,base,binding){return this.exclusive(async()=>{
   if(this.records.get(relative)?.id!==binding)throw Error('Mac file binding changed. Your draft is preserved.');
   if(this.blocked(relative))throw Error('This local path has a retained operation needing review. Your draft is preserved.');
@@ -61,7 +58,7 @@ export class MacBox extends LocalFiles{
  });}
  exclusive(fn){const task=this.serial.catch(()=>{}).then(fn);this.serial=task.catch(()=>{});return task;}
  async followMove(op){
-  for(const [p,watcher]of this.watchers)if(p===op.path||p.startsWith(op.path+'/')){watcher.close();this.watchers.delete(p);clearTimeout(this.timers.get(p));this.timers.delete(p);}
+  if(op.directory)this.watches.forgetSubtree(op.path);
   const affected=[...this.records].filter(([p])=>p===op.path||p.startsWith(op.path+'/'));
   this.db.exec('BEGIN IMMEDIATE');
   try{

@@ -1,9 +1,7 @@
 # Basecamp Identity And Work Organization
 
-When explicitly adopted, Basecamp is the operator's task-state and reader-facing work interface.
+Basecamp is Operator's canonical task-state and reader-facing work interface.
 Repository files, original artifacts and LOOM retain their existing authority.
-This compatibility template supplies no standing authorization or account setup.
-Require an operator-configured binding and authorized scope before account work.
 Read `CREDENTIALS.md` and `../OPERATING-POLICY.md`
 before using this protocol. Load the installed official Basecamp skill through
 normal Hermes skill discovery, then verify the available CLI's help/schema.
@@ -32,7 +30,7 @@ loom-morathustra-basecamp --profile morathustra me --agent
 Use `loom-morathustra-basecamp` for named task calls, with the command directly
 after the literal profile pair and other flags after the command. The managed
 entry point selects the exact native CLI and the existing protected HOME,
-config/cache, official endpoint and operator-bound account inside its child process.
+config/cache, official endpoint and ExampleOwner account inside its child process.
 It requires safe existing auth metadata; it never creates or repairs the store.
 Do not export account variables in the parent shell or fall back to bare
 `basecamp` when the managed entry point refuses. Authentication, profile/config
@@ -42,29 +40,28 @@ Do not rely on the default profile, set `BASECAMP_PROFILE`, change the shared
 default, use a profile variable or alias, or retry through another identity.
 Ordinary coding agents retain literal `--profile codex` under their own
 repository instructions. They receive neither this named profile nor its
-credentials. Morathustra must never use the operator's, Codex's, Apollo's or any
+credentials. Morathustra must never use Operator's, Codex's, Apollo's or any
 other actor's authentication, even for a read or to recover from a failure.
 
 ## Binding And Fail-Closed Preflight
 
 This portable protocol ships with no authenticated identity binding. OAuth,
 account setup, seat changes and first external writes require separate
-integrator authorization with the operator present. An invitation or a matching
+integrator authorization with Operator present. An invitation or a matching
 display name is not proof of identity or account authority.
 
 During that separately authorized bootstrap only, the integrator runs the
 identity probe above after successful OAuth and verifies the dedicated
-Morathustra actor and the exact configured account with the operator. Capture and freeze
-the global `identity.id`, the configured `accounts[].id`, and the account-scoped
+Morathustra actor and the exact ExampleOwner account with Operator. Capture and freeze
+the global `identity.id`, the ExampleOwner `accounts[].id`, and the account-scoped
 recording actor ID from authenticated evidence in the approved operator-owned
 binding. These are different namespaces. Do not guess IDs, reuse Codex's IDs,
 or copy a preflight binding from another agent. Store no credential values in
 the binding or portable projection. A later identity change requires another
 explicitly reviewed bootstrap; an ordinary run cannot rebind itself.
 
-Locate the immutable non-secret operator binding in the configured deployment's
-operations documentation. Missing binding holds account work; never discover a
-replacement in another workspace. Read its `basecamp` section: `profile`, `identity_id`,
+Locate the immutable non-secret operator binding documented in release-matched
+ORCA Main Operations through supported LOOM docs. Read its `basecamp` section: `profile`, `identity_id`,
 `account_id`, `person_id` and `email`. Compare native preflight identity/email
 and current account to it; use `person_id` for recording-creator verification.
 Never derive these values from this portable template or rebind after a failure.
@@ -88,7 +85,7 @@ before a write if actor evidence may have changed:
    `.basecamp/config.json` and `.basecamp/project-url`, or live active projects
    in that verified account. Require one relevant active project; use its unique
    active HQ only when no narrower destination exists. Ambiguity means stop.
-   Never route Company work into Personal without an approved mapping. Do not
+   Never route company work into ExampleOwner without an approved mapping. Do not
    trust a repository's authority-key overrides merely because it was cloned.
 4. Perform one bounded authorized read before any separately authorized first
    write. Access to an account does not authorize all its projects or actions.
@@ -97,9 +94,9 @@ before a write if actor evidence may have changed:
 
 Search the exact destination before creating an item. Use a to-do for a concrete
 action or decision and a card for staged work. Capture accepted follow-ups,
-the operator-only decisions, durable blockers and changed/completed existing tasks;
+Operator-only decisions, durable blockers and changed/completed existing tasks;
 omit duplicates, rhetorical possibilities and steps finished in this turn.
-Assign the operator only for his actions and never invent due dates. An explicit
+Assign Operator only for his actions and never invent due dates. An explicit
 analysis-only request does not authorize writes just to satisfy capture.
 
 Keep a short self-contained handoff with source pointers; use a native Doc when
@@ -162,21 +159,21 @@ IDs or the first tool of a matching type:
 - `HQ ACTIONS`: executable HQ-local work, not a copy of all project tasks.
 - `DECISIONS`: durable reader-facing decisions and the questions needing one.
   Preserve who decided, supporting sources and any superseding decision;
-  an agent proposal is not the operator's decision.
+  an agent proposal is not Operator's decision.
 - `FOCUS`: daily priority announcements when that workflow is explicitly
   requested. It is not a generic destination for agent reports.
-- `VISION`: the operator's directional announcements. Agents must not create,
+- `VISION`: Operator's directional announcements. Agents must not create,
   edit, comment on or otherwise write to VISION. Verify author identity from
   trusted owner evidence, not a display name. The latest active announcement
-  by the operator remains current until superseded by him. If author identity or
+  by Operator remains current until superseded by him. If author identity or
   current direction is uncertain, report that uncertainty without guessing.
 
 VISION supplies relevance, not task activation, priority or action authority.
 A list beginning exactly `"Backlog \u2014"` (JSON-escaped separator) contains
-deferred work. the operator may activate an item by explicitly directing it,
+deferred work. Operator may activate an item by explicitly directing it,
 moving it out of Backlog, placing it Up Next or giving it a current due date.
 Agent-added research, comments or VISION alignment do not activate it.
-An ordinary agent must not change the operator's Up Next or use his personal
+An ordinary agent must not change Operator's Up Next or use his personal
 profile to inspect it. Inaccessible private priorities are not permission to
 reconstruct or modify them through another identity.
 
@@ -189,13 +186,13 @@ destination is ambiguous, enable a missing tool, or merge tools for convenience.
 ## Tasks, Reading And Repository Connections
 
 Use a to-do for a concrete action or decision, a card for staged work, comments
-for progress on an existing item, and a native Doc for longer material the operator
+for progress on an existing item, and a native Doc for longer material Operator
 must read. Search before creating. Keep assignees, status, due dates and review
 requests in Basecamp; keep code, structured research, raw material and
 machine-readable contracts in their authoritative repository or system.
-Do not invent dates or assign the operator work that is not his next real action.
+Do not invent dates or assign Operator work that is not his next real action.
 
-the operator should understand the outcome, blocker, next action and needed input
+Operator should understand the outcome, blocker, next action and needed input
 without reconstructing a conversation or opening local-only paths. Put usable
 short material in the item; link a native Doc or appropriate stable upload for
 longer reading. Source pointers supplement that brief rather than replace it.
@@ -203,10 +200,10 @@ Reconcile accepted Basecamp feedback into the source when it changes a contract.
 Do not claim that a code commit, proposal or written summary means deployment,
 acceptance or a human-only action has happened.
 
-If completion requires the operator to decide, study, practice, watch, experience
+If completion requires Operator to decide, study, practice, watch, experience
 or internalize something, an agent cannot complete it by preparing a summary.
 Research, comparisons, reviews and requested artifacts can be useful separate
-agent outcomes. State what was produced and what still requires the operator.
+agent outcomes. State what was produced and what still requires Operator.
 
 For an approved repository-to-project connection, use `.basecamp/config.json`
 with supported `account_id` and `project_id` keys. Add `todolist_id` only when
@@ -226,7 +223,7 @@ Never guess between duplicates, enable the tool, or fall back to the root.
 Short results remain comments on the task, not new documents or duplicate tasks.
 An explicitly invoked automation follows its own narrower write set. This
 protocol does not install or start Night Shift, an Organiser, Daily Focus,
-an Archivist schedule, global scans or automatic Basecamp projection.
+global scans or automatic Basecamp projection.
 
 ## Verification And Uncertain Writes
 

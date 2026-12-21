@@ -3,9 +3,12 @@ package notesworkspacesync
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -29,6 +32,10 @@ type sharedSourceWatch struct {
 	healthy  atomic.Bool
 	watching atomic.Bool
 	reason   atomic.Value
+	stamp    func() string
+	refresh  func(bool) string
+	readMu   sync.Mutex
+	onFeed   func()
 }
 
 func (w *sharedSourceWatch) Healthy() bool  { return w.healthy.Load() }
@@ -37,6 +44,12 @@ func (w *sharedSourceWatch) Close() error   { w.once.Do(func() { w.cancel(); <-w
 func (w *sharedSourceWatch) WatchReason() string {
 	reason, _ := w.reason.Load().(string)
 	return reason
+}
+
+func (w *sharedSourceWatch) onFeedChange(wake func()) {
+	w.readMu.Lock()
+	defer w.readMu.Unlock()
+	w.onFeed = wake
 }
 
 type sharedWatchFailure string
@@ -68,6 +81,24 @@ func sourceWatchLeaseDetail(watch SourceWatch) string {
 	return "watch_lease_unhealthy"
 }
 
+// Both owner files are atomically replaced. A reconnect can detect a feed or
+// owner-state change with two stats, even when the wake notification was lost.
+func sharedSourceFeedStamp(store watchedroots.Store, rootKey string) string {
+	var stamps []string
+	for _, file := range []string{store.SourceHintsPath(rootKey), filepath.Join(store.RootDir(rootKey), "watch-observation.json")} {
+		info, err := os.Lstat(file)
+		if err != nil || !info.Mode().IsRegular() {
+			return ""
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return ""
+		}
+		stamps = append(stamps, fmt.Sprintf("%d:%d:%d:%d", stat.Dev, stat.Ino, info.Size(), info.ModTime().UnixNano()))
+	}
+	return key(stamps...)
+}
+
 // Subscribe to the existing owner's bounded durable hints, not its source tree.
 // The scanner may clear its own hints without losing the Notes invalidation.
 func StartSharedSourceWatch(ctx context.Context, dataDir string, scope InventoryScope, persist func(context.Context, string) error) (SourceWatch, error) {
@@ -84,9 +115,11 @@ func StartSharedSourceWatch(ctx context.Context, dataDir string, scope Inventory
 		return nil, sharedWatchFailure("watch_owner_directory_unavailable")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	w := &sharedSourceWatch{watcher: watcher, cancel: cancel, done: make(chan struct{})}
+	w := &sharedSourceWatch{watcher: watcher, cancel: cancel, done: make(chan struct{}),
+		stamp: func() string { return sharedSourceFeedStamp(store, scope.WatchKey) }}
 	seen := map[string]string{}
-	read := func(initial bool) error {
+	var configHash, consumed string
+	read := func(stamp string) error {
 		observation, err := store.LoadWatchObservation(scope.WatchKey)
 		if err != nil {
 			return sharedWatchFailure("watch_observation_unavailable")
@@ -104,12 +137,11 @@ func StartSharedSourceWatch(ctx context.Context, dataDir string, scope Inventory
 		if feed.ConfigHash == "" || len(feed.Hints) > 4096 {
 			return sharedWatchFailure("watch_feed_invalid")
 		}
-		recovering := !w.healthy.Load()
-		w.healthy.Store(true)
-		w.reason.Store("")
-		if initial || recovering {
-			if err := persist(ctx, ""); err != nil {
-				return sharedWatchFailure("watch_hint_persistence_failed")
+		repair := !w.healthy.Load() || configHash != feed.ConfigHash
+		for key := range seen {
+			if _, ok := feed.Hints[key]; !ok {
+				repair = true
+				break
 			}
 		}
 		next := make(map[string]string, len(feed.Hints))
@@ -118,7 +150,17 @@ func StartSharedSourceWatch(ctx context.Context, dataDir string, scope Inventory
 				return sharedWatchFailure("watch_hint_identity_mismatch")
 			}
 			next[key] = hint.Generation
-			if initial || seen[key] == hint.Generation {
+			if seen[key] != hint.Generation && hint.HintKind == watchedroots.DirtyHintRescanRequired {
+				repair = true
+			}
+		}
+		if repair {
+			if err := persist(ctx, ""); err != nil {
+				return sharedWatchFailure("watch_hint_persistence_failed")
+			}
+		}
+		for key, hint := range feed.Hints {
+			if repair || seen[key] == hint.Generation {
 				continue
 			}
 			relative := hint.RelativePath
@@ -136,9 +178,15 @@ func StartSharedSourceWatch(ctx context.Context, dataDir string, scope Inventory
 			}
 		}
 		seen = next
+		configHash = feed.ConfigHash
+		w.healthy.Store(true)
+		w.reason.Store("")
+		if stamp == w.stamp() {
+			consumed = stamp
+		}
 		return nil
 	}
-	if err = read(true); err != nil {
+	if err = read(w.stamp()); err != nil {
 		w.healthy.Store(false)
 		if !recoverableOwnerWatch(sourceWatchDetail(err)) {
 			cancel()
@@ -149,13 +197,37 @@ func StartSharedSourceWatch(ctx context.Context, dataDir string, scope Inventory
 	}
 	w.watching.Store(true)
 	fail := func(reason string) {
+		alreadyFailed := !w.healthy.Load() && w.WatchReason() == reason
 		w.reason.Store(reason)
 		w.healthy.Store(false)
 		if !recoverableOwnerWatch(reason) {
 			w.watching.Store(false)
 		}
-		_ = persist(ctx, "")
+		if !alreadyFailed {
+			_ = persist(ctx, "")
+		}
 	}
+	refresh := func(notify bool) string {
+		w.readMu.Lock()
+		defer w.readMu.Unlock()
+		if ctx.Err() != nil || !w.Watching() {
+			return ""
+		}
+		stamp := w.stamp()
+		if stamp != "" && stamp == consumed && w.Healthy() {
+			return consumed
+		}
+		consumed = ""
+		if err := read(stamp); err != nil {
+			fail(sourceWatchDetail(err))
+		} else if notify && consumed != "" && w.onFeed != nil {
+			// A feed can advance solely through out-of-scope hints. The owner
+			// still needs to checkpoint that it has checked this version.
+			w.onFeed()
+		}
+		return consumed
+	}
+	w.refresh = refresh
 	go func() {
 		defer close(w.done)
 		defer watcher.Close()
@@ -165,24 +237,29 @@ func StartSharedSourceWatch(ctx context.Context, dataDir string, scope Inventory
 			select {
 			case <-ctx.Done():
 				return
-			case _, ok := <-watcher.Errors:
-				if ok {
+			case <-watcher.Errors:
+				if ctx.Err() == nil {
+					w.readMu.Lock()
 					fail("watch_event_stream_failed")
+					w.readMu.Unlock()
 				}
 				return
 			case event, ok := <-watcher.Events:
 				if !ok {
+					if ctx.Err() == nil {
+						w.readMu.Lock()
+						fail("watch_event_stream_failed")
+						w.readMu.Unlock()
+					}
 					return
 				}
 				name := filepath.Base(event.Name)
 				if name != "source-hints.json" && name != "watch-observation.json" {
 					continue
 				}
-				if err := read(false); err != nil && !errors.Is(err, context.Canceled) {
-					fail(sourceWatchDetail(err))
-					if !recoverableOwnerWatch(sourceWatchDetail(err)) {
-						return
-					}
+				refresh(true)
+				if !w.Watching() {
+					return
 				}
 			}
 		}

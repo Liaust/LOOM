@@ -77,12 +77,12 @@ func (s Server) withBoxContext(next http.Handler) http.Handler {
 }
 
 func boxContextRoute(r *http.Request) bool {
-	for _, prefix := range []string{"/v1/project", "/v1/knowledge/", "/v1/provenance/", "/v1/files/", "/v1/storage/workspace-archive/", "/v1/jobs", "/v1/schedules", "/v1/schedule-fires", "/v1/automations", "/v1/invocations"} {
+	for _, prefix := range []string{"/v1/project", "/v1/knowledge/", "/v1/files/", "/v1/storage/workspace-archive/", "/v1/jobs", "/v1/schedules", "/v1/schedule-fires", "/v1/automations", "/v1/invocations"} {
 		if strings.HasPrefix(r.URL.Path, prefix) {
 			return true
 		}
 	}
-	return r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/scripts/") && strings.HasSuffix(r.URL.Path, "/run")
+	return false
 }
 
 // boxSelection supplies default discovery context, not authentication or an ACL.

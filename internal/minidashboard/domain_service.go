@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"loom.local/loom/internal/maintenance"
 )
 
 const (
@@ -13,10 +15,16 @@ const (
 )
 
 type ProtectionSnapshot struct {
-	Local    ProtectionState
-	Cloud    ProtectionState
-	Coverage CoverageState
-	Findings FindingSummary
+	Local              ProtectionState
+	Cloud              ProtectionState
+	Coverage           CoverageState
+	Findings           FindingSummary
+	HistoricalFindings FindingSummary
+	DiagnosticFindings FindingSummary
+	RetiredFindings    FindingSummary
+	LastPackageAttempt *maintenance.BackupRunObservation
+	LastUploadAttempt  *maintenance.BackupRunObservation
+	CurrentProtection  string
 }
 
 type DomainDependencies struct {

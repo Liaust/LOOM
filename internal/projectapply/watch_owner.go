@@ -89,10 +89,7 @@ func (o WatchOwner) Apply(ctx context.Context, call ActionCall) (Observation, er
 	if err != nil {
 		return Observation{}, err
 	}
-	current, err := o.Resolver.currentPrerequisitesFor(ctx, call.Principal, x, call.Expected)
-	if err != nil {
-		return Observation{}, err
-	}
+	current := currentPrerequisitesFor(call.Principal, x, call.Expected)
 	if !same(current, call.Expected) {
 		return Observation{}, fail(pc.DeclarationPlanStale, "watch_prerequisite_changed")
 	}

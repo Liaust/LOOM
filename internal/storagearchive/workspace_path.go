@@ -11,7 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"loom.local/loom/internal/filepolicy"
 	"loom.local/loom/internal/ids"
+	"loom.local/loom/internal/nodeagent/watchedroots"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/storagecatalog"
 	"loom.local/loom/internal/workspaceactions"
@@ -87,8 +89,14 @@ func (s WorkspacePathService) validateRefs(p WorkspacePathPlan) error {
 		}
 	}
 	if p.Kind == "relocate_project" {
-		if p.Move.Destination.Root != WorkspaceRootBox || !strings.HasPrefix(p.Move.Source.RelativePath, "Projects/") || !strings.HasPrefix(p.Move.Destination.RelativePath, "Projects/") {
-			return fmt.Errorf("registered projects relocate within Box Projects")
+		if p.Move.Destination.Root != WorkspaceRootBox {
+			return fmt.Errorf("registered projects relocate within their current Box")
+		}
+		for _, ref := range []WorkspacePathRef{p.Move.Source, p.Move.Destination} {
+			decision := filepolicy.EvaluateBuiltIn(filepolicy.ProfileManaged, ref.RelativePath)
+			if decision.RuleCategory == filepolicy.RuleCategoryMandatorySafety || decision.RuleCategory == filepolicy.RuleCategoryReconstructible || watchedroots.IsNotesRecoveryPath(ref.RelativePath) {
+				return fmt.Errorf("registered project location intersects a managed path")
+			}
 		}
 	} else if p.Move.Destination.Root != WorkspaceRootStorage || !retainedDestination(p.Move.Destination.RelativePath) {
 		return fmt.Errorf("choose a named Storage Projects, Library or Records destination")
@@ -100,6 +108,9 @@ func (s WorkspacePathService) validateRefs(p WorkspacePathPlan) error {
 }
 
 func (s WorkspacePathService) Plan(ctx context.Context, kind, projectID, from, to, actor, reason string) (p WorkspacePathPlan, err error) {
+	if kind != "relocate_project" {
+		return p, fmt.Errorf("new workspace path reviews require an ordinary project move")
+	}
 	if s.Snapshot == nil || s.Dependencies == nil || s.WithNotesLock == nil || s.Commit == nil || s.ReadersReady == nil || !validWorkspaceActorID(actor) || !workspaceProjectIDPattern.MatchString(projectID) || strings.TrimSpace(reason) == "" || len(reason) > maxWorkspaceArchiveReasonBytes {
 		return p, fmt.Errorf("workspace location owners unavailable")
 	}
@@ -109,12 +120,7 @@ func (s WorkspacePathService) Plan(ctx context.Context, kind, projectID, from, t
 	if err != nil {
 		return p, err
 	}
-	destRoot := WorkspaceRootBox
-	if kind == "retain_child" {
-		destRoot = WorkspaceRootStorage
-		p.Move.CustodyID = "project-child:" + p.Move.ID
-	}
-	p.Move.Destination, err = pathOperationRef(s.Roots, destRoot, to)
+	p.Move.Destination, err = pathOperationRef(s.Roots, WorkspaceRootBox, to)
 	if err != nil {
 		return p, err
 	}
@@ -129,15 +135,15 @@ func (s WorkspacePathService) Plan(ctx context.Context, kind, projectID, from, t
 		if e != nil {
 			return e
 		}
-		if detail.Registration == nil || detail.Project.Project.Status != "active" {
-			return fmt.Errorf("active registered project required")
+		if detail.Registration == nil {
+			return fmt.Errorf("current project registration required")
 		}
 		if e = projects.EnsureProjectMutable(detail.Project.Project, "filesystem", p.Move.ID); e != nil {
 			return e
 		}
 		root := detail.Registration.ProjectRoot
-		if kind == "relocate_project" && root != p.Move.Source.AbsolutePath || kind == "retain_child" && (root == p.Move.Source.AbsolutePath || !workspaceactions.Within(p.Move.Source.AbsolutePath, root)) {
-			return fmt.Errorf("select the exact project root or a strict project child")
+		if root != p.Move.Source.AbsolutePath {
+			return fmt.Errorf("select the exact project root")
 		}
 		related, e := workspaceactions.RelatedProjects(ctx, s.Catalog.DB, p.Move.Source.AbsolutePath, p.Move.Destination.AbsolutePath)
 		if e != nil {
@@ -240,6 +246,9 @@ func (s WorkspacePathService) Apply(ctx context.Context, id, digest string) (p W
 	p, r, err = s.Load(ctx, id, digest)
 	if err != nil || r.State == "complete" {
 		return
+	}
+	if p.Kind == "retain_child" && r.State == "planned" {
+		return p, r, ErrWorkspaceArchiveNotCommitted
 	}
 	if r.State == "cancelled" {
 		err = fmt.Errorf("cancelled operation cannot be applied")

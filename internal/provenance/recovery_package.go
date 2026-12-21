@@ -20,6 +20,8 @@ import (
 )
 
 const (
+	BackupStateInterrupted = "interrupted"
+	BackupStateComplete    = "complete"
 	RecoveryManifestSchema = "loom.backup.manifest.v0.10"
 	RecoveryManifestFile   = "manifest.json"
 	RecoveryDumpFile       = "loom_provenance.dump"

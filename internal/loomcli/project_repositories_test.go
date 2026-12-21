@@ -146,7 +146,7 @@ func TestProjectRepositoriesArchivedOutputIsReadOnlyAndCommandsHaveNoMutation(t 
 	if !strings.Contains(output, "Access: read-only archived repository state; member mutation actions are unavailable") {
 		t.Fatalf("archived output missing read-only posture:\n%s", output)
 	}
-	root := NewRootCommand()
+	root := newProjectTestRoot()
 	projectCommand, _, err := root.Find([]string{"project"})
 	if err != nil {
 		t.Fatal(err)

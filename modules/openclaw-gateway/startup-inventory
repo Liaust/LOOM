@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Run inside the trusted launcher's authenticated environment.
+set -euo pipefail
+
+refuse() {
+  printf '%s\n' 'Gateway startup inventory unavailable.' >&2
+  exit 1
+}
+
+[[ $# == 1 ]] || refuse
+mode=$1
+scope=null
+case $mode in
+  empty)
+    [[ ! ${LOOM_OPENCLAW_ADMISSION_CONFIG+x} ]] || refuse
+    ;;
+  research)
+    # Read only the binding from the same private file format as the bridge.
+    # Use one descriptor so the privacy checks and read apply to the same file.
+    scope=$(node - "${LOOM_OPENCLAW_ADMISSION_CONFIG-}" 2>/dev/null <<'JS'
+const { closeSync, constants, fstatSync, openSync, readSync } = require("node:fs");
+const { isAbsolute, normalize } = require("node:path");
+const file = process.argv[2];
+if (!isAbsolute(file) || normalize(file) !== file) process.exit(1);
+
+const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+try {
+  const stat = fstatSync(fd);
+  if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.size > 4096) {
+    throw new Error("Expected a bounded private file");
+  }
+  const data = Buffer.alloc(4097);
+  const size = readSync(fd, data, 0, data.length, null);
+  if (size !== stat.size) throw new Error("Admission binding size changed during read");
+  const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data.subarray(0, size));
+  const { agentId, namespace } = JSON.parse(json);
+  const slug = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+  if (typeof agentId !== "string" || !slug.test(agentId) ||
+      typeof namespace !== "string" || !slug.test(namespace)) {
+    throw new Error("Invalid admission binding");
+  }
+  process.stdout.write(JSON.stringify({ agentId, prefix: `agent:${agentId}:${namespace}-` }));
+} finally {
+  closeSync(fd);
+}
+JS
+    ) || refuse
+    ;;
+  *) refuse ;;
+esac
+
+config_path=${OPENCLAW_CONFIG_PATH-}
+[[ $config_path == /* && $config_path != */ ]] || refuse
+cli="${config_path%/*}/node_modules/openclaw/openclaw.mjs"
+[[ -f $cli && -r $cli ]] || refuse
+
+# Keep the frozen preview's health gate. In research, the health session count
+# is a cached summary and may differ from the native listing below.
+if ! {
+  timeout -k 5s 45s node "$cli" gateway health --json --timeout 15000 |
+    jq -es --arg mode "$mode" '
+      length == 1 and (.[0] |
+        type == "object" and .ok == true and (.channels | type == "object" and length == 0) and
+        (.sessions.count | type == "number" and . == floor and . >= 0 and . <= 9007199254740991) and
+        ($mode == "research" or .sessions.count == 0))' >/dev/null
+} 2>/dev/null; then
+  refuse
+fi
+
+# Request one sentinel row beyond the accepted capacity. Require an unpaged
+# listing and emit the projection only after both the CLI and jq succeed.
+limit=129
+summary=$({
+  timeout -k 5s 45s node "$cli" sessions --all-agents --json --limit "$limit" |
+    jq -ces --arg mode "$mode" --argjson scope "$scope" --argjson limit "$limit" '
+      def owned_session:
+        type == "object" and .agentId == $scope.agentId and
+        (.sessionId | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,95}\\z")) and
+        (.key | type == "string" and startswith($scope.prefix) and
+          (ltrimstr($scope.prefix) | test("\\Aassignment_attempt_[0-9a-hjkmnp-tv-z]{26}\\z")));
+
+      select(length == 1) | .[0] |
+      select(type == "object" and .limitApplied == $limit and .hasMore == false and
+        (.sessions | type == "array") and .count == (.sessions | length) and
+        .totalCount == .count and .count < $limit) |
+      select(if $mode == "empty" then .count == 0 else
+        all(.sessions[]; owned_session) and (.sessions |
+          (map(.key) | unique | length) == length and
+          (map(.sessionId) | unique | length) == length)
+      end) |
+      {ok: true, channels: 0, sessions: .count}'
+} 2>/dev/null) || refuse
+printf '%s\n' "$summary"

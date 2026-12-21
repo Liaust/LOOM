@@ -67,9 +67,17 @@ func (s Service) read(ctx context.Context, collection, relative string, textOnly
 			}
 			var content []byte
 			var exists bool
+			var witness inodeIdentity
 			err = nil
 			if !absentParent {
-				content, exists, err = readBytesAt(parent.current(), name, limit)
+				if reference {
+					content, exists, err = readBytesAt(parent.current(), name, limit)
+				} else {
+					content, exists, err = readBytesWithIdentityAt(parent.current(), name, limit, &witness)
+					if err == nil {
+						err = parent.check()
+					}
+				}
 			}
 			if err == nil && !reference {
 				err = validateContent(content)
@@ -92,6 +100,9 @@ func (s Service) read(ctx context.Context, collection, relative string, textOnly
 				return fmt.Errorf("source path case/Unicode or entry-kind collision")
 			}
 			base := makeBase(f, src.Generation, exists, content)
+			if !reference {
+				base = makeTextBase(f, src.Generation, exists, content, witness)
+			}
 			if err := store.SaveBase(ctx, base); err != nil {
 				return err
 			}
@@ -109,7 +120,7 @@ func (s Service) Receive(ctx context.Context, request Request) (Operation, error
 		return Operation{}, fmt.Errorf("notes workspace is not configured")
 	}
 	if request.OperationID == "" || len(request.OperationID) > 1024 {
-		return Operation{}, fmt.Errorf("operation identity required (at most 1024 bytes)")
+		return Operation{}, fmt.Errorf("%w: operation identity required (at most 1024 bytes)", ErrInvalidOperation)
 	}
 	if err := validateRequest(request); err != nil {
 		return Operation{}, err
@@ -252,7 +263,7 @@ func (s Service) Apply(ctx context.Context, id string) (out Operation, err error
 			}
 			op = result
 			if op.State == Accepted {
-				base := makeBase(op.File, src.Generation, true, op.Request.Content)
+				base := makeTextBase(op.File, src.Generation, true, op.Request.Content, *op.PublicationIdentity)
 				if err := store.SaveBase(ctx, base); err != nil {
 					return err
 				}
@@ -297,21 +308,21 @@ func validateRequest(r Request) error {
 	switch requestKind(r) {
 	case KindEdit:
 		if r.DestinationPath != "" {
-			return fmt.Errorf("edit cannot include destination")
+			return fmt.Errorf("%w: edit cannot include destination", ErrInvalidOperation)
 		}
 	case KindDelete:
 		if r.DestinationPath != "" || len(r.Content) != 0 {
-			return fmt.Errorf("delete cannot include destination or content")
+			return fmt.Errorf("%w: delete cannot include destination or content", ErrInvalidOperation)
 		}
 	case KindRename:
 		if len(r.Content) != 0 {
-			return fmt.Errorf("rename content must be a separate edit")
+			return fmt.Errorf("%w: rename content must be a separate edit", ErrInvalidOperation)
 		}
 		if err := validatePath(r.DestinationPath); err != nil {
 			return err
 		}
 	default:
-		return fmt.Errorf("unsupported Notes operation kind")
+		return fmt.Errorf("%w: unsupported Notes operation kind", ErrInvalidOperation)
 	}
 	return nil
 }

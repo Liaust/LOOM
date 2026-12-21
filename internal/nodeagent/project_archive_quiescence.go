@@ -43,7 +43,7 @@ type ProjectArchiveQuiescenceError struct {
 
 func isProjectArchiveQuiescenceDispatch(config Config, dispatch routing.RemoteDispatchPayload) bool {
 	for _, action := range []string{"quiesce", "release"} {
-		address := capabilities.NodeSystemProviderAddress(addressSegment(config.NodeKey)) + ".project.archive." + action
+		address := nodeSystemProviderAddress(config.NodeKey) + ".project.archive." + action
 		if dispatch.CapabilityAddress == address && (dispatch.Operation == address || dispatch.Operation == "capability:"+address) {
 			return true
 		}

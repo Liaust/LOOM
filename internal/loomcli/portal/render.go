@@ -15,20 +15,19 @@ import (
 )
 
 const (
-	ScreenHome         = "home"
-	ScreenDoctor       = "doctor"
-	ScreenTimeline     = "timeline"
-	ScreenBox          = "box"
-	ScreenProjects     = "projects"
-	ScreenServices     = "services"
-	ScreenNotes        = "notes"
-	ScreenBackground   = "background"
-	ScreenAutomations  = "automations"
-	ScreenJobs         = "jobs"
-	ScreenNodes        = "nodes"
-	ScreenCapabilities = "capabilities"
-	ScreenDatabase     = "database"
-	ScreenStorage      = "storage"
+	ScreenHome        = "home"
+	ScreenDoctor      = "doctor"
+	ScreenTimeline    = "timeline"
+	ScreenBox         = "box"
+	ScreenProjects    = "projects"
+	ScreenServices    = "services"
+	ScreenNotes       = "notes"
+	ScreenBackground  = "background"
+	ScreenAutomations = "automations"
+	ScreenJobs        = "jobs"
+	ScreenNodes       = "nodes"
+	ScreenDatabase    = "database"
+	ScreenStorage     = "storage"
 )
 
 func NormalizeScreen(screen string) string {
@@ -55,8 +54,6 @@ func NormalizeScreen(screen string) string {
 		return ScreenJobs
 	case ScreenNodes, "watched-roots", "watched_roots", "nodes and watched roots":
 		return ScreenNodes
-	case ScreenCapabilities, "providers":
-		return ScreenCapabilities
 	case ScreenDatabase, "databases", "objects", "object database", "database and objects", "knowledge":
 		return ScreenDatabase
 	case ScreenStorage, "main storage", "loom main storage", "main-storage", "storage surface", "archives", "transfers":
@@ -143,8 +140,6 @@ func RenderScreenWithState(input RenderInput) string {
 		renderNotes(&builder, state)
 	case ScreenNodes:
 		renderNodes(&builder, state)
-	case ScreenCapabilities:
-		renderCapabilitiesExplorer(&builder, state)
 	case ScreenDatabase:
 		renderDatabase(&builder, state)
 	case ScreenStorage:
@@ -286,15 +281,13 @@ func searchBoxCopy(input PortalSearchInput) (string, string) {
 	switch input.Mode {
 	case PortalSearchModeScoped:
 		if !input.ScopeComplete {
-			return "Scoped Search", "#doctor, #box, #notes, #projects, #capabilities, #storage, #database, #workers, #automation, #jobs, #nodes"
+			return "Scoped Search", "#doctor, #box, #notes, #projects, #storage, #database, #workers, #automation, #jobs, #nodes"
 		}
 		switch input.Scope {
 		case "doctor":
 			return "Doctor Search", "#doctor storage"
 		case "box":
 			return "Box Search", "#box documents"
-		case "capabilities":
-			return "Capability Search", "#capabilities main@system"
 		case "workers":
 			return "Worker Search", "#workers indexer"
 		case "database":
@@ -310,7 +303,7 @@ func searchBoxCopy(input PortalSearchInput) (string, string) {
 		case "nodes":
 			return "Node Search", "#nodes workspace"
 		default:
-			return "Scoped Search", "#capabilities main@system"
+			return "Scoped Search", "#projects"
 		}
 	default:
 		return "Command Palette", "type to navigate, # for scoped search, $ for commands"
@@ -324,7 +317,7 @@ func emptySearchMessage(input PortalSearchInput) string {
 			if strings.TrimSpace(input.ScopeRaw) != "" {
 				return "No matching scopes."
 			}
-			return "Type a scope: #doctor, #box, #notes, #projects, #capabilities, #storage, #database, #workers, #automation, #jobs, or #nodes."
+			return "Type a scope: #doctor, #box, #notes, #projects, #storage, #database, #workers, #automation, #jobs, or #nodes."
 		}
 		return "No matching records in this scope."
 	default:
@@ -359,8 +352,6 @@ func screenTitle(screen string) string {
 		return "LOOM Notes"
 	case ScreenNodes:
 		return "Nodes And Watched Roots"
-	case ScreenCapabilities:
-		return "Capabilities And Providers"
 	case ScreenDatabase:
 		return "Object Store Diagnostics"
 	case ScreenStorage:
@@ -409,7 +400,7 @@ func screenDescription(screen string) string {
 	case ScreenTimeline:
 		return "Running, recent, and failed operations across LOOM"
 	case ScreenProjects:
-		return "Projects, facets, exposed capabilities, automations, and data policy"
+		return "Projects, facets, automations, and data policy"
 	case ScreenServices:
 		return "Registered services, observed process state, health, and bounded operations"
 	case ScreenBox:
@@ -424,8 +415,6 @@ func screenDescription(screen string) string {
 		return "Notes source roots, file types, projection, and notes search context"
 	case ScreenNodes:
 		return "Nodes, watched roots, sync, and workspace backups"
-	case ScreenCapabilities:
-		return "Providers and callable capabilities"
 	case ScreenDatabase:
 		return "Object store records, text-index diagnostics, and sync records"
 	case ScreenStorage:
@@ -542,10 +531,9 @@ func renderAutomations(builder *strings.Builder, state ScreenState) {
 					firstNonEmpty(integration.DisplayName, integration.IntegrationKey, integration.IntegrationID),
 					renderStatus(firstNonEmpty(integration.Status, "-")),
 				)
-				fmt.Fprintf(builder, "      integration_id=%s actor=%s auth_level=%s\n",
+				fmt.Fprintf(builder, "      integration_id=%s actor=%s\n",
 					firstNonEmpty(integration.IntegrationID, "-"),
 					firstNonEmpty(integration.ActorID, "-"),
-					intPtrOrDash(integration.MainAuthLevel),
 				)
 				row++
 			}
@@ -763,7 +751,7 @@ func renderJobsDoctorRoute(builder *strings.Builder, data JobsData, rawDetails b
 		return
 	}
 	renderAttentionSection(builder, "Jobs Attention")
-	renderEmpty(builder, fmt.Sprintf("Doctor owns %d jobs/indexing issue(s). Use Retry/Logs action groups here for explicit operator actions.", issues))
+	renderEmpty(builder, fmt.Sprintf("Doctor owns %d jobs/indexing issue(s). Use Repair or Logs for failure attention, index work, and captured logs.", issues))
 	if !rawDetails {
 		renderEmpty(builder, "Press tab for failed job rows, index failures, queue entries, and recent index statuses.")
 	}
@@ -1129,7 +1117,7 @@ func renderAutomationFailures(builder *strings.Builder, state ScreenState, row *
 		renderEmpty(builder, "No automation failures returned by the backend.")
 		return
 	}
-	renderEmpty(builder, fmt.Sprintf("Doctor owns %d automation issue(s). Use Controls/Logs groups here for explicit operator actions.", len(data.InvocationFailures)+len(data.DirectEventFailures)))
+	renderEmpty(builder, fmt.Sprintf("Doctor owns %d automation issue(s). Use Logs to inspect the recorded events and invocations.", len(data.InvocationFailures)+len(data.DirectEventFailures)))
 	if !state.RawDetails {
 		renderEmpty(builder, "Press tab for failed invocation and direct-event rows.")
 		return
@@ -1320,357 +1308,21 @@ func selectedContentIndex(items []SelectableItem, selectedIndex int) int {
 	return 0
 }
 
-func renderCapabilitiesExplorer(builder *strings.Builder, state ScreenState) {
-	data := state.Data.Capabilities
-	explorer := normalizeCapabilityExplorerState(data)
-
-	renderCapabilityTaskSummary(builder, data)
-	renderSection(builder, "Capability Explorer")
-	fmt.Fprintf(builder, "  %s\n", portalRenderContext().Styles.Muted.Render(capabilityExplorerBreadcrumb(explorer)))
-	items := ScreenRecordItems(state)
-	if len(items) == 0 {
-		if len(data.Providers) == 0 {
-			renderEmpty(builder, "No providers returned by the backend.")
-		}
-		if len(data.Capabilities) == 0 {
-			renderEmpty(builder, "No capabilities returned by the backend.")
-		}
-	} else {
-		start, end := visibleCapabilityExplorerWindow(len(items), state.SelectedIndex, capabilityExplorerVisibleRowLimit(portalRenderContext().Height))
-		if start > 0 || end < len(items) {
-			renderEmpty(builder, fmt.Sprintf("Showing %d-%d of %d. Use j/k or arrow keys to move.", start+1, end, len(items)))
-		}
-		if start > 0 {
-			renderEmpty(builder, fmt.Sprintf("%d rows above", start))
-		}
-		for idx := start; idx < end; idx++ {
-			renderCapabilityExplorerSelectableItem(builder, items[idx], idx, state.SelectedIndex, state.RawDetails, explorer)
-		}
-		if end < len(items) {
-			renderEmpty(builder, fmt.Sprintf("%d rows below", len(items)-end))
-		}
-	}
-
-	if explorer.Level == CapabilityExplorerNodes {
-		advertisements := capabilityAdvertisementRows(data)
-		attentionAdvertisements := capabilityAdvertisementAttentionRows(data)
-		if len(attentionAdvertisements) > 0 || state.RawDetails {
-			renderSection(builder, "Provider Advertisements")
-		}
-		if len(attentionAdvertisements) > 0 && !state.RawDetails {
-			for _, row := range attentionAdvertisements {
-				renderCapabilityExplorerRow(builder, row, -1, state.SelectedIndex, false)
-			}
-			if hidden := len(advertisements) - len(attentionAdvertisements); hidden > 0 {
-				renderEmpty(builder, fmt.Sprintf("%d non-actionable provider advertisements hidden. Press tab for details.", hidden))
-			}
-		} else if state.RawDetails {
-			if len(advertisements) == 0 {
-				renderEmpty(builder, "No provider advertisements returned by the backend.")
-				return
-			}
-			limit := 5
-			if len(advertisements) < limit {
-				limit = len(advertisements)
-			}
-			for idx := 0; idx < limit; idx++ {
-				renderCapabilityExplorerRow(builder, advertisements[idx], -1, state.SelectedIndex, true)
-			}
-			if len(advertisements) > limit {
-				renderEmpty(builder, fmt.Sprintf("%d more provider advertisements hidden.", len(advertisements)-limit))
-			}
-		}
-	}
-}
-
-func capabilityExplorerVisibleRowLimit(height int) int {
-	if height <= 0 {
-		return 0
-	}
-	limit := height - 14
-	if limit < 4 {
-		return 4
-	}
-	if limit > 20 {
-		return 20
-	}
-	return limit
-}
-
-func visibleCapabilityExplorerWindow(total int, selected int, limit int) (int, int) {
-	if total <= 0 {
-		return 0, 0
-	}
-	if limit <= 0 || total <= limit {
-		return 0, total
-	}
-	selected = clampIndex(selected, total)
-	start := selected - limit/2
-	if start < 0 {
-		start = 0
-	}
-	end := start + limit
-	if end > total {
-		end = total
-		start = end - limit
-		if start < 0 {
-			start = 0
-		}
-	}
-	return start, end
-}
-
-func renderCapabilityExplorerSelectableItem(builder *strings.Builder, item SelectableItem, index int, selected int, rawDetails bool, explorer CapabilityExplorerState) {
-	marker := renderSelectedMarker(index, selected)
-	width := portalRenderContext().Width
-	switch item.RecordKind {
-	case "capability_scope":
-		fmt.Fprintf(builder, "  %s %s  %s\n",
-			marker,
-			trimForWidth(firstNonEmpty(item.RecordLabel, item.Label), usableWidth(width, 20)),
-			portalRenderContext().Styles.Muted.Render(item.Description),
-		)
-		if rawDetails {
-			fmt.Fprintf(builder, "      scope=%s\n", firstNonEmpty(item.RecordRef, "-"))
-		}
-	case "provider":
-		status := capabilityItemStatus(item)
-		hint := "space actions"
-		if explorer.ExpandedRef == item.RecordRef {
-			hint = "actions open"
-		}
-		fmt.Fprintf(builder, "  %s %s  %s  %s  %s\n",
-			marker,
-			trimForWidth(firstNonEmpty(item.RecordRef, item.RecordLabel, item.Label), usableWidth(width, 44)),
-			portalRenderContext().Styles.Muted.Render(item.Description),
-			renderStatus(status),
-			portalRenderContext().Styles.Muted.Render(hint),
-		)
-		if rawDetails {
-			renderCapabilityItemRawDetails(builder, item)
-		}
-	case "capability":
-		status := capabilityItemStatus(item)
-		hint := "space actions"
-		if explorer.ExpandedRef == item.RecordRef {
-			hint = "actions open"
-		}
-		fmt.Fprintf(builder, "  %s %s  %s  %s  %s\n",
-			marker,
-			trimForWidth(firstNonEmpty(item.RecordRef, item.RecordLabel, item.Label), usableWidth(width, 44)),
-			portalRenderContext().Styles.Muted.Render(item.Description),
-			renderStatus(status),
-			portalRenderContext().Styles.Muted.Render(hint),
-		)
-		if rawDetails {
-			renderCapabilityItemRawDetails(builder, item)
-		}
-	case "capability_inline_action":
-		action := PortalAction{}
-		if item.PrimaryAction != nil {
-			action = *item.PrimaryAction
-		}
-		status := renderRisk(action.Risk)
-		if action.Disabled() {
-			status = renderStatus("disabled")
-		}
-		fmt.Fprintf(builder, "    %s %s  %s  %s\n",
-			marker,
-			firstNonEmpty(item.Label, action.Label),
-			portalRenderContext().Styles.Muted.Render(firstNonEmpty(item.RecordLabel, action.TargetLabel, action.TargetRef)),
-			status,
-		)
-		if item.Description != "" {
-			fmt.Fprintf(builder, "      %s\n", portalRenderContext().Styles.Muted.Render(item.Description))
-		}
-		if action.Disabled() && action.DisabledReason != "" {
-			fmt.Fprintf(builder, "      %s\n", portalRenderContext().Styles.Disabled.Render(action.DisabledReason))
-		}
-		if rawDetails {
-			fmt.Fprintf(builder, "      action_id=%s raw=%s\n", firstNonEmpty(action.ID, item.ActionID, "-"), strings.Join(action.RawCommand, " "))
-		}
-	default:
-		fmt.Fprintf(builder, "  %s %s  %s\n", marker, firstNonEmpty(item.RecordLabel, item.Label), portalRenderContext().Styles.Muted.Render(item.Description))
-	}
-}
-
-func capabilityItemStatus(item SelectableItem) string {
-	for _, action := range appendCapabilityItemActions(item) {
-		if status := strings.TrimSpace(action.RawDetails["status"]); status != "" {
-			return status
-		}
-		if health := strings.TrimSpace(action.RawDetails["health"]); health != "" {
-			return health
-		}
-	}
-	return "-"
-}
-
-func appendCapabilityItemActions(item SelectableItem) []PortalAction {
-	actions := make([]PortalAction, 0, 1+len(item.RelatedActions))
-	if item.PrimaryAction != nil {
-		actions = append(actions, *item.PrimaryAction)
-	}
-	actions = append(actions, item.RelatedActions...)
-	return actions
-}
-
-func renderCapabilityItemRawDetails(builder *strings.Builder, item SelectableItem) {
-	for _, action := range appendCapabilityItemActions(item) {
-		if len(action.RawDetails) == 0 {
-			continue
-		}
-		switch item.RecordKind {
-		case "provider":
-			fmt.Fprintf(builder, "      provider_id=%s node=%s scope=%s health=%s availability=%s\n",
-				firstNonEmpty(action.RawDetails["provider_id"], "-"),
-				firstNonEmpty(action.RawDetails["node"], "-"),
-				firstNonEmpty(action.RawDetails["scope"], "-"),
-				firstNonEmpty(action.RawDetails["health"], "-"),
-				firstNonEmpty(action.RawDetails["availability"], "-"),
-			)
-		case "capability":
-			fmt.Fprintf(builder, "      endpoint_id=%s class=%s provider=%s provider_health=%s form=%s risk=%s auth=%s\n",
-				firstNonEmpty(action.RawDetails["capability_id"], "-"),
-				firstNonEmpty(action.RawDetails["class"], "-"),
-				firstNonEmpty(action.RawDetails["provider_address"], "-"),
-				firstNonEmpty(action.RawDetails["provider_health"], "-"),
-				firstNonEmpty(action.RawDetails["form"], "-"),
-				firstNonEmpty(action.RawDetails["risk"], "-"),
-				firstNonEmpty(action.RawDetails["auth_level"], "-"),
-			)
-		}
-		return
-	}
-	fmt.Fprintf(builder, "      kind=%s ref=%s\n", firstNonEmpty(item.RecordKind, "-"), firstNonEmpty(item.RecordRef, "-"))
-}
-
-func renderCapabilityExplorerRow(builder *strings.Builder, row CapabilityExplorerRow, index int, selected int, rawDetails bool) {
-	switch row.Kind {
-	case CapabilityExplorerRowScope:
-		fmt.Fprintf(builder, "  %s %s  %s\n",
-			renderSelectedMarker(index, selected),
-			row.Label,
-			portalRenderContext().Styles.Muted.Render(row.Description),
-		)
-		if rawDetails {
-			fmt.Fprintf(builder, "      scope=%s providers=%d capabilities=%d\n", row.Scope, row.ProviderCount, row.CapabilityCount)
-		}
-	case CapabilityExplorerRowProvider:
-		status := row.Status
-		if row.Provider != nil {
-			status = firstNonEmpty(row.Provider.Provider.Status, row.Provider.HealthStatus, row.Status, "-")
-		}
-		fmt.Fprintf(builder, "  %s %s  %s  %s\n",
-			renderSelectedMarker(index, selected),
-			firstNonEmpty(row.ProviderAddress, row.Address, row.Label),
-			portalRenderContext().Styles.Muted.Render(row.Description),
-			renderStatus(status),
-		)
-		if rawDetails && row.Provider != nil {
-			fmt.Fprintf(builder, "      provider_id=%s node=%s scope=%s health=%s availability=%s\n",
-				firstNonEmpty(row.Provider.Provider.ProviderID, "-"),
-				firstNonEmpty(row.Provider.Provider.NodeID, "-"),
-				firstNonEmpty(row.Provider.Provider.ScopeID, "-"),
-				firstNonEmpty(row.Provider.HealthStatus, "-"),
-				firstNonEmpty(row.Provider.AvailabilityStatus, "-"),
-			)
-		}
-	case CapabilityExplorerRowCapability:
-		risk := "-"
-		auth := 0
-		form := "-"
-		if row.Capability != nil {
-			risk = firstNonEmpty(row.Capability.CapabilityEndpoint.RiskLevel, "-")
-			auth = row.Capability.CapabilityEndpoint.ExecutionAuthorizationLevel
-			form = firstNonEmpty(row.Capability.CapabilityEndpoint.Form, "-")
-		}
-		fmt.Fprintf(builder, "  %s %s  %s  form=%s  risk=%s  auth=%d  %s\n",
-			renderSelectedMarker(index, selected),
-			firstNonEmpty(row.Address, row.Label),
-			portalRenderContext().Styles.Muted.Render(row.Description),
-			form,
-			risk,
-			auth,
-			renderStatus(row.Status),
-		)
-		if rawDetails && row.Capability != nil {
-			fmt.Fprintf(builder, "      endpoint_id=%s class=%s provider=%s provider_health=%s\n",
-				firstNonEmpty(row.Capability.CapabilityEndpoint.CapabilityEndpointID, "-"),
-				firstNonEmpty(row.Capability.ClassName, "-"),
-				firstNonEmpty(row.Capability.ProviderAddress, "-"),
-				firstNonEmpty(row.Capability.ProviderHealth, "-"),
-			)
-		}
-	case CapabilityExplorerRowAdvertisement:
-		if row.Advertisement == nil {
-			return
-		}
-		advertisement := *row.Advertisement
-		fmt.Fprintf(builder, "  %s %s  node=%s  status=%s  received=%s\n",
-			renderSelectedMarker(index, selected),
-			firstNonEmpty(advertisement.ProviderAdvertisementID, "-"),
-			nodeFriendlyName(advertisement.OriginNodeID),
-			renderStatus(firstNonEmpty(advertisement.Status, "-")),
-			timeOrDash(advertisement.ReceivedAt),
-		)
-		if rawDetails {
-			fmt.Fprintf(builder, "      provider_id=%s hash=%s rejection=%s\n",
-				stringPtrOrDash(advertisement.ProviderID),
-				firstNonEmpty(advertisement.AdvertisementHash, "-"),
-				firstNonEmpty(advertisement.RejectionReason, "-"),
-			)
-		}
-	}
-}
-
-func capabilityExplorerBreadcrumb(explorer CapabilityExplorerState) string {
-	switch explorer.Level {
-	case CapabilityExplorerProviders:
-		return "Capabilities / " + firstNonEmpty(explorer.SelectedScope, "-")
-	case CapabilityExplorerCapabilities:
-		provider := firstNonEmpty(explorer.SelectedProvider, "-")
-		return "Capabilities / " + firstNonEmpty(explorer.SelectedScope, scopeFromAddress(provider), "-") + " / " + firstNonEmpty(capabilityProviderKeyFromAddress(provider), provider)
-	default:
-		return "Capabilities"
-	}
-}
-
 func renderMaintenanceDetails(builder *strings.Builder, state ScreenState, row *int) {
 	data := state.Data.Background
 
 	renderDetailsSection(builder, "Database Maintenance")
-	if !hasDBStatus(data.DBStatus) {
-		renderEmpty(builder, "No database maintenance status returned by the backend.")
-	} else {
-		fmt.Fprintf(builder, "  %s status=%s  migration=%s  current=%d latest=%d pending=%d\n",
-			renderSelectedMarker(*row, state.SelectedIndex),
-			renderStatus(firstNonEmpty(data.DBStatus.Status, "-")),
-			renderStatus(firstNonEmpty(data.DBStatus.MigrationStatus, "-")),
-			data.DBStatus.CurrentVersion,
-			data.DBStatus.LatestVersion,
-			data.DBStatus.Pending,
-		)
-		if data.DBStatus.LatestRun != nil {
-			fmt.Fprintf(builder, "      latest_run=%s status=%s started=%s\n",
-				firstNonEmpty(data.DBStatus.LatestRun.WorkerRunID, "-"),
-				renderStatus(firstNonEmpty(data.DBStatus.LatestRun.RunStatus, "-")),
-				timeOrDash(data.DBStatus.LatestRun.StartedAt),
-			)
-		}
-		if len(data.DBStatus.Warnings) > 0 {
-			fmt.Fprintf(builder, "      warnings=%d next=loom maintenance retention dry-run --json\n", len(data.DBStatus.Warnings))
-		}
-		if state.RawDetails && len(data.DBStatus.Retention.Plans) > 0 {
-			for idx, plan := range data.DBStatus.Retention.Plans {
-				if idx >= 4 {
-					fmt.Fprintf(builder, "      %d more retention plan row(s) hidden\n", len(data.DBStatus.Retention.Plans)-idx)
-					break
-				}
-				fmt.Fprintf(builder, "      retention %s candidates=%d keep=%s\n", plan.Table, plan.CandidateRows, plan.KeepRule)
+	renderDatabaseOverview(builder, data.DatabaseOverview, renderSelectedMarker(*row, state.SelectedIndex))
+	renderEmpty(builder, "Run "+databaseDetailedReport+" for the detailed database report.")
+	renderEmpty(builder, "Run "+databaseRetentionDryRun+" to preview retention.")
+	if data.DatabaseOverview != nil {
+		(*row)++
+		if state.RawDetails {
+			renderDatabaseOverviewTables(builder, data.DatabaseOverview.Tables)
+			for _, warning := range data.DatabaseOverview.Warnings {
+				renderEmpty(builder, warning)
 			}
 		}
-		(*row)++
 	}
 
 	renderDiagnosticsSection(builder, "Object Store")
@@ -1907,7 +1559,7 @@ func workerGroupName(kind string) string {
 	switch kind {
 	case workers.KindDBMaintenance, workers.KindMainBackup, workers.KindCloudSnapshotUpload, workers.KindObjectStore:
 		return "Main maintenance"
-	case workers.KindAutomationScheduler, workers.KindAutomationDispatcher, workers.KindDirectEventIngest:
+	case workers.KindAutomationDispatcher, workers.KindDirectEventIngest:
 		return "Automation"
 	case workers.KindIndexerText:
 		return "Search and indexing"
@@ -1938,13 +1590,6 @@ func ptrOrDash(value *string) string {
 
 func stringPtrOrDash(value *string) string {
 	return ptrOrDash(value)
-}
-
-func intPtrOrDash(value *int) string {
-	if value == nil {
-		return "-"
-	}
-	return fmt.Sprintf("%d", *value)
 }
 
 func timePtrOrDash(value *time.Time) string {

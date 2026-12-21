@@ -17,11 +17,7 @@ import (
 )
 
 type WorkspaceArchiveLifecycleService interface {
-	ReviewArchivePlan(context.Context, storagearchive.WorkspaceArchivePlanInput) (storagearchive.WorkspaceMovePlanReview, error)
-	ReviewRestorePlan(context.Context, storagearchive.WorkspaceRestorePlanInput) (storagearchive.WorkspaceMovePlanReview, error)
-	ReplanReviewed(context.Context, storagearchive.WorkspaceMovePlanReview) (storagearchive.WorkspaceArchivePlan, error)
-	ApplyArchive(context.Context, storagearchive.WorkspaceArchivePlan, string) (storagearchive.WorkspaceArchiveInspection, error)
-	ApplyRestore(context.Context, storagearchive.WorkspaceArchivePlan, string) (storagearchive.WorkspaceArchiveInspection, error)
+	InspectReviewedOperation(context.Context, storagearchive.WorkspaceMovePlanReview) (storagearchive.WorkspaceArchiveInspection, error)
 	InspectOperation(context.Context, string) (storagearchive.WorkspaceArchiveInspection, error)
 	RecoverOperation(context.Context, string) (storagearchive.WorkspaceArchiveInspection, error)
 }
@@ -33,7 +29,7 @@ type WorkspaceArchiveAuthorizer interface {
 }
 
 type workspaceArchivePolicyService interface {
-	Explain(context.Context, requestctx.Context, policy.DecisionInput) (policy.PolicyExplanation, error)
+	ExplainWorkspaceArchive(context.Context, requestctx.Context, string) (policy.PolicyExplanation, error)
 }
 
 type PolicyWorkspaceArchiveAuthorizer struct{ service workspaceArchivePolicyService }
@@ -49,10 +45,7 @@ func (err *WorkspaceArchiveAuthorizationError) Error() string {
 }
 
 func (authorizer PolicyWorkspaceArchiveAuthorizer) Authorize(ctx context.Context, req requestctx.Context, capability string) error {
-	explanation, err := authorizer.service.Explain(ctx, req, policy.DecisionInput{
-		Operation: "capability:" + capability,
-		Metadata:  json.RawMessage(`{"surface":"loomd_http","filesystem_authority":"none"}`),
-	})
+	explanation, err := authorizer.service.ExplainWorkspaceArchive(ctx, req, capability)
 	if err != nil {
 		return err
 	}
@@ -65,74 +58,16 @@ func (authorizer PolicyWorkspaceArchiveAuthorizer) Authorize(ctx context.Context
 	return nil
 }
 
-func (s Server) handleWorkspaceArchivePlan(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx, cancel, bound := s.workspaceArchiveRequestMeta(w, r)
-	defer cancel()
-	if !bound {
-		return
+func (s Server) handleRetiredWorkspaceArchivePlan(w http.ResponseWriter, r *http.Request) {
+	correlationID, _ := requestMeta(r)
+	if s.requireWorkspaceArchiveMethod(w, r, correlationID, http.MethodPost) {
+		s.writeWorkspaceArchiveRetired(w, correlationID, "plan")
 	}
-	if !s.requireWorkspaceArchiveMethod(w, r, correlationID, http.MethodPost) {
-		return
-	}
-	req, ok := s.authorizeWorkspaceArchive(w, ctx, correlationID, capabilities.WorkspaceArchivePlanCapability)
-	if !ok {
-		return
-	}
-	var input storagearchive.WorkspaceArchivePlanRequest
-	if !s.decodeWorkspaceArchiveRequest(w, r, correlationID, &input) {
-		return
-	}
-	service, ok := s.workspaceArchiveService(w, ctx, correlationID)
-	if !ok {
-		return
-	}
-	review, err := service.ReviewArchivePlan(ctx, storagearchive.WorkspaceArchivePlanInput{
-		OperationID: input.OperationID, Kind: input.Kind, ObjectID: input.ObjectID,
-		Slug: input.Slug, ActorID: req.ActorID, Reason: input.Reason,
-	})
-	if err == nil {
-		err = s.validateLifecycleBoxID(ctx, review.BoxID)
-	}
-	if err != nil {
-		s.writeWorkspaceArchiveError(w, correlationID, "plan", err)
-		return
-	}
-	s.writeBoundedWorkspaceArchiveJSON(w, correlationID, http.StatusOK, response.Success(correlationID, review))
 }
 
-func (s Server) handleWorkspaceArchiveRestorePlan(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx, cancel, bound := s.workspaceArchiveRequestMeta(w, r)
-	defer cancel()
-	if !bound {
-		return
-	}
-	if !s.requireWorkspaceArchiveMethod(w, r, correlationID, http.MethodPost) {
-		return
-	}
-	req, ok := s.authorizeWorkspaceArchive(w, ctx, correlationID, capabilities.WorkspaceArchiveRestorePlanCapability)
-	if !ok {
-		return
-	}
-	var input storagearchive.WorkspaceRestorePlanRequest
-	if !s.decodeWorkspaceArchiveRequest(w, r, correlationID, &input) {
-		return
-	}
-	service, ok := s.workspaceArchiveService(w, ctx, correlationID)
-	if !ok {
-		return
-	}
-	review, err := service.ReviewRestorePlan(ctx, storagearchive.WorkspaceRestorePlanInput{
-		OperationID: input.OperationID, ArchiveOperationID: input.ArchiveOperationID,
-		ActorID: req.ActorID, Reason: input.Reason,
-	})
-	if err == nil {
-		err = s.validateLifecycleBoxID(ctx, review.BoxID)
-	}
-	if err != nil {
-		s.writeWorkspaceArchiveError(w, correlationID, "restore-plan", err)
-		return
-	}
-	s.writeBoundedWorkspaceArchiveJSON(w, correlationID, http.StatusOK, response.Success(correlationID, review))
+func (s Server) writeWorkspaceArchiveRetired(w http.ResponseWriter, correlationID, target string) {
+	s.writeError(w, correlationID, http.StatusGone, "workspace_archive.retired", "workspace_archive", target,
+		"Use Files for ordinary moves. Inspect saved archive operations or recover their exact committed request.", nil)
 }
 
 func (s Server) handleWorkspaceArchiveApply(w http.ResponseWriter, r *http.Request) {
@@ -172,19 +107,16 @@ func (s Server) handleWorkspaceArchiveApplyKind(w http.ResponseWriter, r *http.R
 	if !ok {
 		return
 	}
-	plan, err := service.ReplanReviewed(ctx, input.Plan)
-	if err == nil {
-		err = s.validateLifecycleBoxID(ctx, plan.BoxID)
-	}
-	if err != nil {
-		s.writeWorkspaceArchiveError(w, correlationID, "apply", err)
+	inspection, err := service.InspectReviewedOperation(ctx, input.Plan)
+	if errors.Is(err, storagearchive.ErrWorkspaceArchiveNotCommitted) {
+		s.writeWorkspaceArchiveRetired(w, correlationID, "apply")
 		return
 	}
-	var inspection storagearchive.WorkspaceArchiveInspection
-	if kind == storagearchive.WorkspaceOperationArchive {
-		inspection, err = service.ApplyArchive(ctx, plan, input.PlanDigest)
-	} else {
-		inspection, err = service.ApplyRestore(ctx, plan, input.PlanDigest)
+	if err == nil {
+		err = s.validateLifecycleInspection(ctx, input.Plan.OperationID, inspection)
+	}
+	if err == nil && (inspection.Operation.ActorID != req.ActorID || inspection.Operation.OperationKind != kind || inspection.Operation.PlanDigest != input.PlanDigest) {
+		err = errors.New("saved workspace archive receipt does not match the authorized review")
 	}
 	if err != nil {
 		s.writeWorkspaceArchiveError(w, correlationID, "apply", err)

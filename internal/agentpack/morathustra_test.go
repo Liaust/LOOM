@@ -3,6 +3,7 @@ package agentpack
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/pem"
 	"fmt"
 	"io/fs"
 	"net"
@@ -64,7 +65,7 @@ func TestMorathustraHermesCompletePortableScaffoldAndExactReplay(t *testing.T) {
 		"OPERATING-POLICY.md", "TOOLING.md", "handoffs/HANDOFF-TEMPLATE.md",
 		"investigations/README.md", "recovery/README.md", "tmp/README.md",
 		"skills/installed/README.md", "protocols/README.md", "protocols/LOOM-ROUTING.md",
-		"protocols/PROVENANCE-AND-MEMORY.md", "protocols/PROJECT-DELEGATION.md",
+		"protocols/PROJECT-DELEGATION.md",
 		"protocols/SESSION-RETRIEVAL.md", "protocols/SKILL-CREATION-AND-PROMOTION.md",
 		"protocols/CREDENTIALS.md", "protocols/EXTERNAL-MESSAGING.md",
 		"protocols/BASECAMP.md", "protocols/GITHUB.md",
@@ -214,13 +215,13 @@ func TestMorathustraRejectsPrivateOrRuntimeTemplateMaterial(t *testing.T) {
 		{"protocols/extra.md", "fixture host /Users/example/private", true},
 		{"protocols/extra.md", "fixture host /home/example/private", true},
 		{"protocols/extra.md", `fixture host C:\Users\example\private`, true},
-		{"protocols/extra.md", "postgresql://fixture:example@invalid/database", true},
+		{"protocols/extra.md", "postgresql://fixture.invalid/database", true},
 		{"protocols/extra.md", "sqlite://fixture/state", true},
 		{"protocols/extra.md", "pass://fixture/item", true},
 		{"protocols/extra.md", "LOOM_PROVENANCE_DB_URL", true},
 		{"protocols/extra.md", "token=synthetic-not-a-secret", true},
 		{"protocols/extra.md", `{"refresh_token":"synthetic-not-a-secret"}`, true},
-		{"protocols/extra.md", "-----BEGIN PRIVATE KEY-----", true},
+		{"protocols/extra.md", string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("synthetic marker")})), true},
 		{"protocols/extra.md", "binary\x00fixture", true},
 	}
 	for index, test := range cases {
@@ -573,15 +574,16 @@ func TestWorkspaceMetadataParseErrorsDoNotEchoPrivateScalars(t *testing.T) {
 	}
 }
 
-// These portable ownership checks are not a runtime authorization sandbox or
-// evidence that an operator's profile has a particular catalogue or settings.
+// Source-contract regression for the accepted Phase 9D guidance. Actual native
+// staging/category/collision behavior is separately exercised in a temporary
+// Hermes fixture; these text checks are not a runtime authorization sandbox.
 func TestMorathustraNativeSkillOwnershipAndNixGuidance(t *testing.T) {
 	payloads := morathustraInstructions(t)
 	text := func(name string) string { return strings.Join(strings.Fields(string(payloads[name])), " ") }
 	for name, requirements := range map[string][]string{
 		"AGENTS.md": {
 			`category="created"`, ".hermes/skills/created/<name>/SKILL.md",
-			"never approve your own pending changes on the operator's behalf",
+			"never approve your own pending changes on Operator's behalf",
 			"Read-only modes owned by the same user are not a security sandbox",
 			"runtime state is not all immutable", "sessions, theme files and bounded task state",
 		},
@@ -596,8 +598,9 @@ func TestMorathustraNativeSkillOwnershipAndNixGuidance(t *testing.T) {
 		"WORKSPACE-MAP.md": {
 			".hermes/skills/created/<name>/SKILL.md", `category="created"`,
 			"The scaffold supplies only the SOUL there", "does not transfer ownership to the curator",
-			"no private inventory or live count",
-			"Do not infer a new-skill approval requirement from it", "platform-hidden skills remain on disk",
+			"Nineteen visible skills remained after unwanted skills were removed from selection",
+			"historical observation, not a curated or fixed catalogue or a ceiling",
+			"Do not infer a new-skill approval requirement from it", "four platform-hidden skills remain on disk",
 		},
 		"protocols/SKILL-CREATION-AND-PROMOTION.md": {
 			`skill_manage`, `action="create"`, `category="created"`,
@@ -605,7 +608,7 @@ func TestMorathustraNativeSkillOwnershipAndNixGuidance(t *testing.T) {
 			"skills.write_approval=true", "memory.write_approval=true", "skills.guard_agent_created=true",
 			"heuristic review", "not a security guarantee", "staged=true",
 			"/skills pending", "/skills diff <id>", "/skills approve <id>", "/skills reject <id>",
-			"Never approve your own pending changes on the operator's behalf",
+			"Never approve your own pending changes on Operator's behalf",
 			"Do not shadow a LOOM-installed skill name", "check both owners before choosing a name",
 			"No self-promotion", "Read-only modes owned by the same user are not a security sandbox",
 			"prune_builtins=false", "consolidate=false", "interval_hours=168", "min_idle_hours=2",
@@ -614,16 +617,17 @@ func TestMorathustraNativeSkillOwnershipAndNixGuidance(t *testing.T) {
 			"not an enforced gateway idle guard", `idle_for_seconds=float("inf")`,
 			"A restart is not needed merely to reload these settings", "Preserve active sessions",
 			"Foreground-created skills are user-owned", "Category alone does not transfer curator ownership",
-			"the operator must explicitly opt", "hermes curator adopt <name>",
+			"Operator must explicitly opt", "hermes curator adopt <name>",
 			"adoption does not reset the inactivity clock", "Never forge an ownership marker",
-			"not deletion", "no private inventory or live count", "optional configuration example",
-			"Do not infer a new-skill approval requirement from it", "Keep platform-hidden skills untouched",
+			"not deletion", "Nineteen visible skills remained after unwanted skills were removed from selection",
+			"historical observation, not a curated or fixed catalogue or a ceiling",
+			"Do not infer a new-skill approval requirement from it", "four platform-hidden Apple skills untouched",
 		},
 	} {
 		content := text(name)
 		for _, want := range requirements {
 			if !strings.Contains(content, want) {
-				t.Errorf("%s lost portable ownership guidance %q", name, want)
+				t.Errorf("%s lost Phase 9D guidance %q", name, want)
 			}
 		}
 	}
@@ -633,11 +637,25 @@ func TestMorathustraNativeSkillOwnershipAndNixGuidance(t *testing.T) {
 			t.Errorf("skill protocol contains unsupported/bypass instruction %q", forbidden)
 		}
 	}
-	if failures := instructionBoundaryFailures(protocol, []string{
-		"Inspect the actual installed catalogue and the operator's selected skills",
-		"only when authorized", "ORCA's legacy skills are retired",
-		"do not disable native Hermes tools",
-	}, []string{"Disable the following exact", "Nineteen visible skills remained"}); len(failures) != 0 {
-		t.Fatal(failures)
+	// The selection list is bounded at its own paragraph, so unrelated mentions
+	// elsewhere cannot hide an omission, extra name or duplicate.
+	start := strings.Index(protocol, "- airtable,")
+	end := strings.Index(protocol, "Nineteen visible skills remained")
+	if start < 0 || end <= start {
+		t.Fatal("missing exact bundled selection list")
+	}
+	got := strings.Split(strings.TrimSuffix(strings.TrimSpace(protocol[start+2:end]), "."), ",")
+	want := strings.Fields(`airtable arxiv ascii-video baoyu-infographic box claude-code
+        claude-design codebase-inspection codex competitor-news-monitor computer-use design-md dogfood
+        email-inbox-triage gif-search google-workspace hermes-agent-skill-authoring himalaya humanizer
+        inspecting-hermes-desktop-dom llm-wiki manim-video maps node-inspect-debugger notion obsidian
+        opencode p5js popular-web-designs product-price-monitor python-debugpy requesting-code-review
+        sdlc-review simplify-code songsee songwriting-and-ai-music spike systematic-debugging
+        teams-meeting-pipeline test-driven-development xurl youtube-content`)
+	for i := range got {
+		got[i] = strings.TrimSpace(got[i])
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("instruction disabled set drift: %v", got)
 	}
 }

@@ -2,11 +2,14 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
 	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/response"
+	"loom.local/loom/internal/storagearchive"
+	"loom.local/loom/internal/workspaceactions"
 )
 
 type workspacePathRequest struct {
@@ -32,7 +35,7 @@ func (in workspacePathRequest) matches(summary map[string]any) bool {
 }
 
 func (s Server) handleWorkspacePath(w http.ResponseWriter, r *http.Request) {
-	_, cid, ok := s.filesTransport(w, r)
+	_, cid, ok := s.fileMoveTransport(w, r)
 	if !ok {
 		return
 	}
@@ -76,21 +79,39 @@ func (s Server) handleWorkspacePath(w http.ResponseWriter, r *http.Request) {
 	if in.Action == "plan" {
 		toRoot, to := box.RootRef, in.To
 		if in.Kind == "retain_child" {
-			toRoot = "storage"
+			s.writeError(w, cid, http.StatusGone, "files.location_retired", "files", "workspace-path", "Use an explicit copy to keep the original across origins. Saved operations can be recovered.", nil)
+			return
 		}
 		if in.ToRoot != "" && in.ToRoot != toRoot {
 			s.writeError(w, cid, 400, "files.location_roots", "files", "workspace-path", "The destination root does not match this bound operation. Cross-Box transfer is not supported.", nil)
 			return
 		}
-		if toRoot == "storage" {
-			prefix, err := s.lifecycleStoragePrefix(ctx)
-			if err == nil {
-				to, err = boundStoragePath(prefix, to)
-			}
-			if err != nil {
-				s.writeError(w, cid, 400, "files.location_namespace", "files", "workspace-path", err.Error(), nil)
+
+		if !s.requireWorkspacePathWriteRoot(w, ctx, cid, box.RootRef, owner.Roots.BoxRoot) {
+			return
+		}
+		if in.Kind == "relocate_project" && in.Project == "" {
+			// Files normally submits only its bound paths. The old project
+			// selector remains accepted for clients replaying the old contract.
+			if s.services.DB == nil {
+				s.writeError(w, cid, 503, "files.location_unavailable", "files", "workspace-path", "The legacy location owner is unavailable.", nil)
 				return
 			}
+			from, fromErr := s.services.Files.WritableTarget(ctx, box.RootRef, in.From)
+			destination, toErr := s.services.Files.WritableTarget(ctx, box.RootRef, to)
+			if fromErr != nil || toErr != nil {
+				s.writeError(w, cid, 409, "files.location_binding", "files", "workspace-path", "Choose exact writable paths in the selected Box.", nil)
+				return
+			}
+			related, err := workspaceactions.RelatedProjects(ctx, s.services.DB, from, destination)
+			review := workspaceactions.Classify(workspaceactions.Input{
+				Action: "move", Root: box.RootRef, Path: in.From, ToRoot: box.RootRef, ToPath: to,
+			}, from, destination, related)
+			if err != nil || review.Decision != "relocate_project" || review.Project == nil {
+				s.writeError(w, cid, 409, "files.location_held", "files", "workspace-path", "No single compatible legacy location owner matched this selection. Review the move again in Files.", err)
+				return
+			}
+			in.Project = review.Project.ID
 		}
 		plan, err := owner.Plan(ctx, in.Kind, in.Project, in.From, to, actor.ActorID, "Reviewed filesystem operation in Loom.")
 		if err != nil {
@@ -129,9 +150,18 @@ func (s Server) handleWorkspacePath(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if in.Action == "apply" {
+			// Pending work still requires a current writable Box. Completed
+			// replays are receipt reads, and cancellation has its own proof.
+			if (record.State == "planned" || record.State == "prepared") && !s.requireWorkspacePathWriteRoot(w, ctx, cid, box.RootRef, owner.Roots.BoxRoot) {
+				return
+			}
 			plan, record, err = owner.Apply(ctx, in.ID, in.Hash)
 		} else {
 			plan, record, err = owner.Cancel(ctx, in.ID, in.Hash)
+		}
+		if errors.Is(err, storagearchive.ErrWorkspaceArchiveNotCommitted) {
+			s.writeError(w, cid, http.StatusGone, "files.location_retired", "files", "workspace-path", "This review was never committed. Use Files for ordinary moves or cancel the saved review.", nil)
+			return
 		}
 		if err != nil {
 			s.writeError(w, cid, 409, "files.location_held", "files", "workspace-path", err.Error(), nil)
@@ -144,4 +174,13 @@ func (s Server) handleWorkspacePath(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.WriteJSON(w, 200, response.Success(cid, summary))
+}
+
+func (s Server) requireWorkspacePathWriteRoot(w http.ResponseWriter, ctx context.Context, cid, rootRef, ownerRoot string) bool {
+	_, root, err := s.desktopRootContext(ctx, rootRef)
+	if err != nil || root.SourcePath != ownerRoot {
+		s.writeError(w, cid, http.StatusForbidden, "files.location_forbidden", "files", "workspace-path", "The selected Box is not a writable root of this file owner.", err)
+		return false
+	}
+	return true
 }

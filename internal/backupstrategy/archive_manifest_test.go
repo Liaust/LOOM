@@ -110,7 +110,7 @@ func TestDirectArchiveManifestBindsExactRootsExclusionsAndVerifiedPackage(t *tes
 			t.Fatal(err)
 		}
 	}
-	keptPath := filepath.Join(boxRoot, "Documents", "kept.txt")
+	keptPath := filepath.Join(boxRoot, "Documents", "nested", "kept.txt")
 	if err := os.MkdirAll(filepath.Dir(keptPath), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -166,12 +166,12 @@ func TestDirectArchiveManifestBindsExactRootsExclusionsAndVerifiedPackage(t *tes
 	for _, entry := range prepared.Manifest.Roots[0].Entries {
 		entries[entry.Path] = entry
 	}
-	kept := entries["Documents/kept.txt"]
+	kept := entries["Documents/nested/kept.txt"]
 	wantHash := sha256.Sum256([]byte("canonical bytes\n"))
 	if kept.Type != "file" || kept.SHA256 != hex.EncodeToString(wantHash[:]) || kept.Mode != 0o640 || kept.ModifiedUnixNano != mtime.UnixNano() {
 		t.Fatalf("file fidelity evidence = %#v", kept)
 	}
-	link := entries["Documents/kept-link"]
+	link := entries["Documents/nested/kept-link"]
 	if link.Type != "symlink" || link.LinkTarget != "kept.txt" {
 		t.Fatalf("symlink fidelity evidence = %#v", link)
 	}

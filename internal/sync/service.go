@@ -66,26 +66,27 @@ func (s Service) PushBatch(ctx context.Context, req requestctx.Context, input Pu
 		return PushBatchResult{}, fmt.Errorf("items are required")
 	}
 
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return PushBatchResult{}, err
+	}
+	defer tx.Rollback()
+	// One cursor owner per node also serializes retries of the same event
+	// receipt, including batches where no metadata item is present.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "sync-metadata:"+node.NodeID); err != nil {
+		return PushBatchResult{}, err
+	}
 	if input.IdempotencyKey != "" {
-		if existing, err := s.getBatchByIdempotency(ctx, node.NodeID, input.IdempotencyKey); err == nil {
+		if existing, err := getBatchByIdempotency(ctx, tx, node.NodeID, input.IdempotencyKey); err == nil {
+			if err := tx.Commit(); err != nil {
+				return PushBatchResult{}, err
+			}
 			result, err := s.batchResult(ctx, existing)
 			if err == nil && hasMetadataItems(input) && !metadataBatchReplayMatches(input, result) {
 				return PushBatchResult{}, fmt.Errorf("metadata batch idempotency payload mismatch")
 			}
 			return result, err
 		} else if err != sql.ErrNoRows {
-			return PushBatchResult{}, err
-		}
-	}
-
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return PushBatchResult{}, err
-	}
-	defer tx.Rollback()
-	if hasMetadataItems(input) {
-		// Serialize stream identities and cursor advancement across batches.
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "sync-metadata:"+node.NodeID); err != nil {
 			return PushBatchResult{}, err
 		}
 	}
@@ -409,7 +410,7 @@ func (s Service) ingestSyncedObject(ctx context.Context, req requestctx.Context,
 	}
 
 	if input.IdempotencyKey != "" {
-		if existing, err := s.getBatchByIdempotency(ctx, node.NodeID, input.IdempotencyKey); err == nil {
+		if existing, err := getBatchByIdempotency(ctx, s.DB, node.NodeID, input.IdempotencyKey); err == nil {
 			return s.syncedObjectResultFromBatch(ctx, objectService, existing)
 		} else if err != sql.ErrNoRows {
 			return SyncedObjectResult{}, err
@@ -579,21 +580,6 @@ func (s Service) StorePrivateBackup(ctx context.Context, req requestctx.Context,
 	eventReq.OriginNodeID = node.NodeID
 	eventReq.OriginNodeKey = node.NodeKey
 	eventReq.Source = "node-sync"
-	_, _ = events.NewService(s.DB).Append(ctx, events.AppendInput{
-		EventType:       events.TypeSyncPrivateBackupStored,
-		EventLevel:      "audit",
-		Request:         eventReq,
-		TargetKind:      "private_backup",
-		TargetID:        operation.PrivateBackupOperationID,
-		Status:          "stored",
-		Result:          "ok",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"private_backup_operation_id": operation.PrivateBackupOperationID,
-			"origin_node_id":              node.NodeID,
-			"coarse_size_bytes":           operation.CoarseSizeBytes,
-		},
-	})
 	s.recordPrivateBackupProgress(ctx, eventReq, operation)
 	return PrivateBackupResult{Operation: operation}, nil
 }
@@ -792,31 +778,8 @@ func (s Service) CreateDeletionRequest(ctx context.Context, req requestctx.Conte
 		"idempotency_key": input.IdempotencyKey,
 		"client_metadata": jsonObject(objectOrDefault(input.Metadata)),
 	}))
-	deletion, err := insertDeletionRequest(ctx, s.DB, ids.NewDeletionRequestID(), node.NodeID, input, metadata)
+	deletion, err := insertDeletionRequest(ctx, s.DB, ids.NewDeletionRequestID(), node.NodeID, req, input, metadata)
 	if err != nil {
-		return DeletionRequestResult{}, err
-	}
-	eventReq := req
-	eventReq.OriginNodeID = node.NodeID
-	eventReq.OriginNodeKey = node.NodeKey
-	eventReq.Source = "node-sync"
-	if _, err := events.NewService(s.DB).Append(ctx, events.AppendInput{
-		EventType:       events.TypeSyncDeletionRequested,
-		EventLevel:      "audit",
-		Request:         eventReq,
-		TargetKind:      input.TargetKind,
-		TargetID:        input.TargetRef,
-		Status:          "recorded",
-		Result:          "no_hard_delete",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"deletion_request_id": deletion.DeletionRequestID,
-			"origin_node_id":      node.NodeID,
-			"target_kind":         input.TargetKind,
-			"target_ref":          input.TargetRef,
-			"requested_action":    input.RequestedAction,
-		},
-	}); err != nil {
 		return DeletionRequestResult{}, err
 	}
 	return DeletionRequestResult{Request: deletion}, nil
@@ -1057,8 +1020,10 @@ func deletionRequestTransitionAllowed(from, to string) bool {
 	}
 }
 
-func (s Service) getBatchByIdempotency(ctx context.Context, nodeID, key string) (SyncBatch, error) {
-	return scanSyncBatch(s.DB.QueryRowContext(ctx, syncBatchSelectSQL()+`
+func getBatchByIdempotency(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, nodeID, key string) (SyncBatch, error) {
+	return scanSyncBatch(q.QueryRowContext(ctx, syncBatchSelectSQL()+`
 		WHERE origin_node_id = $1 AND idempotency_key = $2
 	`, nodeID, key))
 }
@@ -1469,11 +1434,12 @@ func (s Service) ingestBatchItemTx(ctx context.Context, tx *sql.Tx, req requestc
 	existing, err := getIngestedEventByLocalRefTx(ctx, tx, nodeID, item.LocalRef)
 	if err == nil {
 		if existing.PayloadHash == payloadHash {
-			result, err := insertBatchItemTx(ctx, tx, batchID, nodeID, item, ItemStatusDuplicate, existing.GlobalEventID, "", "", payloadHash)
+			result, err := insertBatchItemTx(ctx, tx, batchID, nodeID, item, ItemStatusDuplicate, existing.ReceiptID, "", "", payloadHash)
 			return result, nil, err
 		}
 		mainPayload := objectOrDefault(mustJSON(map[string]any{
 			"global_event_id": existing.GlobalEventID,
+			"receipt_id":      existing.ReceiptID,
 			"payload_hash":    existing.PayloadHash,
 		}))
 		conflict, err := insertConflictTx(ctx, tx, nodeID, batchID, item.LocalRef, ConflictDuplicatePayloadMismatch, "local event was already ingested with a different payload", payload, mainPayload)
@@ -1491,48 +1457,32 @@ func (s Service) ingestBatchItemTx(ctx context.Context, tx *sql.Tx, req requestc
 	if item.CreatedAt != nil && !item.CreatedAt.IsZero() {
 		createdAt = item.CreatedAt.UTC()
 	}
-	event, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       item.EventType,
-		EventLevel:      item.EventLevel,
-		Request:         req,
-		ScopeID:         req.ScopeID,
-		TargetKind:      "sync_event",
-		TargetID:        item.LocalRef,
-		Status:          "accepted",
-		Result:          "synced",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"origin_node_id":   nodeID,
-			"local_event_id":   item.LocalRef,
-			"local_sequence":   item.LocalSequence,
-			"stream_name":      item.StreamName,
-			"local_created_at": createdAt.Format(time.RFC3339Nano),
-			"payload":          jsonObject(payload),
-		},
-	})
-	if err != nil {
+	if err := events.ValidateTypeAndLevel(item.EventType, item.EventLevel); err != nil {
 		return SyncItemResult{}, nil, err
 	}
+	if strings.TrimSpace(req.ActorID) == "" {
+		return SyncItemResult{}, nil, fmt.Errorf("event actor_id is required")
+	}
+	receiptID := ids.NewIngestedEventID()
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO sync.ingested_events (
 			ingested_event_id, origin_node_id, local_event_id, local_sequence,
-			stream_name, event_type, event_level, local_created_at, global_event_id,
-			payload_hash, payload_json, metadata
+			stream_name, event_type, event_level, local_created_at,
+			payload_hash, payload_json, metadata, actor_id, scope_id, correlation_id
 		)
-		VALUES ($1, $2, $3, $4,
-		        $5, $6, $7, $8, $9,
-		        $10, $11, $12)
-	`, ids.NewIngestedEventID(), nodeID, item.LocalRef, item.LocalSequence,
-		item.StreamName, item.EventType, item.EventLevel, createdAt, event.EventID,
-		payloadHash, payload, objectOrDefault(item.Metadata))
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, nullif($13, ''), nullif($14, ''))
+	`, receiptID, nodeID, item.LocalRef, item.LocalSequence,
+		item.StreamName, item.EventType, item.EventLevel, createdAt,
+		payloadHash, payload, objectOrDefault(item.Metadata), req.ActorID, req.ScopeID, req.CorrelationID)
 	if err != nil {
 		return SyncItemResult{}, nil, err
 	}
-	result, err := insertBatchItemTx(ctx, tx, batchID, nodeID, item, ItemStatusAccepted, event.EventID, "", "", payloadHash)
+	result, err := insertBatchItemTx(ctx, tx, batchID, nodeID, item, ItemStatusAccepted, receiptID, "", "", payloadHash)
 	return result, nil, err
 }
 
 type ingestedEventRef struct {
+	ReceiptID     string
 	GlobalEventID string
 	PayloadHash   string
 }
@@ -1540,10 +1490,10 @@ type ingestedEventRef struct {
 func getIngestedEventByLocalRefTx(ctx context.Context, tx *sql.Tx, nodeID, localRef string) (ingestedEventRef, error) {
 	var ref ingestedEventRef
 	err := tx.QueryRowContext(ctx, `
-		SELECT global_event_id, payload_hash
+		SELECT coalesce(global_event_id, ingested_event_id), coalesce(global_event_id, ''), payload_hash
 		FROM sync.ingested_events
 		WHERE origin_node_id = $1 AND local_event_id = $2
-	`, nodeID, localRef).Scan(&ref.GlobalEventID, &ref.PayloadHash)
+	`, nodeID, localRef).Scan(&ref.ReceiptID, &ref.GlobalEventID, &ref.PayloadHash)
 	return ref, err
 }
 
@@ -2489,16 +2439,16 @@ func scanPrivateBackupOperation(scanner interface{ Scan(dest ...any) error }) (P
 	return operation, nil
 }
 
-func insertDeletionRequest(ctx context.Context, db *sql.DB, deletionRequestID, nodeID string, input DeletionRequestInput, metadata json.RawMessage) (DeletionRequest, error) {
+func insertDeletionRequest(ctx context.Context, db *sql.DB, deletionRequestID, nodeID string, req requestctx.Context, input DeletionRequestInput, metadata json.RawMessage) (DeletionRequest, error) {
 	return scanDeletionRequest(db.QueryRowContext(ctx, deletionRequestSelectSQL(`
 		INSERT INTO sync.deletion_requests (
 			deletion_request_id, origin_node_id, target_kind, target_ref,
-			requested_action, status, reason, metadata
+			requested_action, status, reason, metadata, requested_by_actor_id, request_correlation_id
 		)
 		VALUES ($1, $2, $3, $4,
-		        $5, 'pending_review', $6, $7)
+		        $5, 'pending_review', $6, $7, $8, nullif($9, ''))
 		RETURNING
-	`), deletionRequestID, nodeID, input.TargetKind, input.TargetRef, input.RequestedAction, input.Reason, objectOrDefault(metadata)))
+	`), deletionRequestID, nodeID, input.TargetKind, input.TargetRef, input.RequestedAction, input.Reason, objectOrDefault(metadata), req.ActorID, req.CorrelationID))
 }
 
 func (s Service) getDeletionRequestByIdempotency(ctx context.Context, nodeID, idempotencyKey string) (DeletionRequest, error) {

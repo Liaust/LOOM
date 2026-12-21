@@ -43,17 +43,17 @@ func TestNixBasecampReleasePin(t *testing.T) {
 		upstream.Locked.NarHash != "sha256-lmuOpPosN3RiTv6DtejEaaY59SOUmimpZI+H/rl/soo=" {
 		t.Fatalf("Basecamp release/source identity drift: %+v", upstream.Locked)
 	}
-	for name, want := range map[string]string{
-		lock.Nodes[raw.Root].Inputs["nixpkgs"]: "cd4ea8d57de16f4810bc5f14207bac45fbf19f67",
-		upstream.Inputs["nixpkgs"]:             "c27cdad491a991b11ed731760aa2ef8db0cb0410",
-	} {
-		var node struct{ Locked struct{ Rev string } }
-		if err := json.Unmarshal(raw.Nodes[name], &node); err != nil {
-			t.Fatal(err)
-		}
-		if node.Locked.Rev != want {
-			t.Fatalf("toolchain pin drift for %s: %s", name, node.Locked.Rev)
-		}
+	requireLoomPackagePins(t)
+	var toolchain struct {
+		Locked struct{ Owner, Repo, Rev, NarHash string }
+	}
+	if err := json.Unmarshal(raw.Nodes[upstream.Inputs["nixpkgs"]], &toolchain); err != nil {
+		t.Fatal(err)
+	}
+	if got := toolchain.Locked; got.Owner != "NixOS" || got.Repo != "nixpkgs" ||
+		got.Rev != "c27cdad491a991b11ed731760aa2ef8db0cb0410" ||
+		got.NarHash != "sha256-PYZq1qzCJXC2zGI0mH07vrZBsw6DRBAOX0jN1pPtqOQ=" {
+		t.Fatalf("Basecamp toolchain pin drift: %+v", got)
 	}
 	packageFile := readRepoFile(t, "nix/packages/basecamp-cli.nix")
 	for _, want := range []string{
@@ -143,7 +143,7 @@ in {
   sameTmpfiles = on.systemd.tmpfiles.rules == off.systemd.tmpfiles.rules;
 }`
 	cmd := exec.Command(nix, "--extra-experimental-features", "nix-command flakes",
-		"eval", "--offline", "--impure", "--json", ".#nixosConfigurations.hardware-main", "--apply", apply)
+		"eval", "--impure", "--json", ".#nixosConfigurations.hardware-main", "--apply", apply)
 	cmd.Dir = repoRoot(t)
 	payload, err := cmd.Output()
 	if err != nil {
@@ -167,7 +167,7 @@ in {
 		t.Fatal(err)
 	}
 	packageCmd := exec.Command(nix, "--extra-experimental-features", "nix-command flakes",
-		"eval", "--offline", "--raw", ".#packages.x86_64-linux.basecamp-cli.outPath")
+		"eval", "--raw", ".#packages.x86_64-linux.basecamp-cli.outPath")
 	packageCmd.Dir = repoRoot(t)
 	expected, err := packageCmd.Output()
 	if err != nil {
@@ -287,7 +287,7 @@ func TestNixMorathustraAccountBindings(t *testing.T) {
 	if err := json.Unmarshal(got.Binding, &binding); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"schema_version":1,"github":{"host":"github.com","login":"example-operator","id":100001},"basecamp":{"profile":"morathustra","identity_id":200001,"account_id":300001,"person_id":400001,"email":"agent@example.test"}}`
+	want := `{"schema_version":1,"github":{"host":"github.com","login":"ExampleOwner","id":900000011},"basecamp":{"profile":"morathustra","identity_id":90000003,"account_id":9000005,"person_id":90000008,"email":"morathustra@example.invalid"}}`
 	var expected map[string]any
 	_ = json.Unmarshal([]byte(want), &expected)
 	a, _ := json.Marshal(binding)
@@ -370,7 +370,7 @@ func TestNixMinaSelectedAccountBindings(t *testing.T) {
 	apply := `actual: let
  system = (import ./tests/nix/legacy_agent_host.nix) actual;
  make = binding: enabled: (system.extendModules { modules = [ ({ lib, ... }: {
-   loom.orca.enable = lib.mkForce false;
+   loom.orca.enable = lib.mkOverride 40 false;
    loom.morathustra.enable = lib.mkForce false;
    loom.morathustra.recoveryEnabled = lib.mkForce false;
    loom.morathustra.recoveryPublicKey = lib.mkForce "";

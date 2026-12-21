@@ -39,7 +39,6 @@ func DefaultCollectors() []Collector {
 		{Key: "doctor", Title: "Doctor", Profiles: []Profile{ProfileMinimal, ProfileDefault, ProfileFull}, PrivacyClass: PrivacyDiagnosticSummary, Collect: collectDoctor},
 		{Key: "setup", Title: "Setup", Profiles: []Profile{ProfileDefault, ProfileFull}, PrivacyClass: PrivacyDiagnosticSummary, Collect: collectSetup},
 		{Key: "database", Title: "Database And Migrations", Profiles: []Profile{ProfileDefault, ProfileFull}, PrivacyClass: PrivacyDiagnosticSummary, Collect: collectDatabase},
-		{Key: "provenance", Title: "Provenance Recovery Health", Profiles: []Profile{ProfileDefault, ProfileFull}, PrivacyClass: PrivacyDiagnosticSummary, Collect: collectProvenance},
 		{Key: "workers", Title: "Workers", Profiles: []Profile{ProfileDefault, ProfileFull}, PrivacyClass: PrivacyDiagnosticSummary, Collect: collectWorkers},
 		{Key: "jobs", Title: "Jobs", Profiles: []Profile{ProfileDefault, ProfileFull}, PrivacyClass: PrivacyDiagnosticSummary, Collect: collectJobs},
 		{Key: "notes", Title: "Notes And Knowledge", Profiles: []Profile{ProfileDefault, ProfileFull}, PrivacyClass: PrivacyDiagnosticSummary, Collect: collectNotes},

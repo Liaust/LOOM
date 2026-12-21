@@ -17,7 +17,7 @@ func TestIgnoreInspectHumanAndJSONAgree(t *testing.T) {
 	writeIgnoreCLITestFile(t, filepath.Join(root, "custom.bin"), "custom")
 	writeIgnoreCLITestFile(t, filepath.Join(root, "node_modules", "pkg.js"), "dependency")
 
-	human, stderr, err := executeRootCommand("ignore", "inspect", root, "--operation", "backup")
+	human, stderr, err := executeOwnerCommand(ownerTestRoot(newIgnoreCommand), "ignore", "inspect", root, "--operation", "backup")
 	if err != nil {
 		t.Fatalf("human inspect: %v stderr=%s", err, stderr)
 	}
@@ -27,7 +27,7 @@ func TestIgnoreInspectHumanAndJSONAgree(t *testing.T) {
 		}
 	}
 
-	stdout, stderr, err := executeRootCommand("--json", "ignore", "inspect", root, "--operation", "backup")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newIgnoreCommand), "--json", "ignore", "inspect", root, "--operation", "backup")
 	if err != nil {
 		t.Fatalf("json inspect: %v stderr=%s", err, stderr)
 	}
@@ -42,7 +42,7 @@ func TestIgnoreInspectHumanAndJSONAgree(t *testing.T) {
 
 func TestIgnoreExplainJSONGolden(t *testing.T) {
 	root := t.TempDir()
-	stdout, stderr, err := executeRootCommand("--json", "ignore", "explain", "ordinary.txt", "--root", root, "--operation", "lane")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newIgnoreCommand), "--json", "ignore", "explain", "ordinary.txt", "--root", root, "--operation", "lane")
 	if err != nil {
 		t.Fatalf("explain: %v stderr=%s", err, stderr)
 	}
@@ -65,7 +65,7 @@ func TestIgnoreExplainJSONGolden(t *testing.T) {
 func TestIgnoreExplainStableJSONTrace(t *testing.T) {
 	root := t.TempDir()
 	writeIgnoreCLITestFile(t, filepath.Join(root, ".loomignore"), "*.tmp\n!keep.tmp\n")
-	stdout, stderr, err := executeRootCommand("--json", "ignore", "explain", "keep.tmp", "--root", root, "--operation", "lane")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newIgnoreCommand), "--json", "ignore", "explain", "keep.tmp", "--root", root, "--operation", "lane")
 	if err != nil {
 		t.Fatalf("explain: %v stderr=%s", err, stderr)
 	}
@@ -82,7 +82,7 @@ func TestIgnoreInspectReportsErrorsAndTruncation(t *testing.T) {
 	root := t.TempDir()
 	writeIgnoreCLITestFile(t, filepath.Join(root, "a.txt"), "a")
 	writeIgnoreCLITestFile(t, filepath.Join(root, "b.txt"), "b")
-	stdout, stderr, err := executeRootCommand("--json", "ignore", "inspect", root, "--max-entries", "1")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newIgnoreCommand), "--json", "ignore", "inspect", root, "--max-entries", "1")
 	if err != nil {
 		t.Fatalf("truncated inspect: %v stderr=%s", err, stderr)
 	}
@@ -92,7 +92,7 @@ func TestIgnoreInspectReportsErrorsAndTruncation(t *testing.T) {
 	}
 
 	writeIgnoreCLITestFile(t, filepath.Join(root, ".loomignore"), "[bad\n")
-	stdout, _, err = executeRootCommand("--json", "ignore", "inspect", root)
+	stdout, _, err = executeOwnerCommand(ownerTestRoot(newIgnoreCommand), "--json", "ignore", "inspect", root)
 	if err == nil {
 		t.Fatal("expected malformed policy error")
 	}

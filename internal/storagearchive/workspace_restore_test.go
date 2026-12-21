@@ -422,18 +422,21 @@ func TestWorkspaceSurfaceReviewAndInspectionAreRedacted(t *testing.T) {
 	}
 }
 
-func TestWorkspaceReviewedPlanReplanningRejectsSurfaceFieldSubstitution(t *testing.T) {
+func TestWorkspaceReviewedRestoreReplayRejectsSurfaceFieldSubstitution(t *testing.T) {
 	fixture, archivePlan, _ := archivedRestoreFixture(t)
 	plan := planRestore(t, fixture, archivePlan.OperationID)
 	review, err := NewWorkspaceMovePlanReview(plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if replanned, err := fixture.service.ReplanReviewed(context.Background(), review); err != nil || replanned.PlanDigest != plan.PlanDigest {
-		t.Fatalf("exact replan=%#v err=%v", replanned, err)
+	if _, err := fixture.service.ApplyRestore(t.Context(), plan, plan.PlanDigest); err != nil {
+		t.Fatal(err)
+	}
+	if replay, err := fixture.service.InspectReviewedOperation(t.Context(), review); err != nil || replay.Operation.PlanDigest != plan.PlanDigest {
+		t.Fatalf("exact replay=%#v err=%v", replay, err)
 	}
 	review.Source.RelativePath = "archive/topics/substituted/workspace"
-	if _, err := fixture.service.ReplanReviewed(context.Background(), review); err == nil {
+	if _, err := fixture.service.InspectReviewedOperation(t.Context(), review); err == nil {
 		t.Fatal("accepted substituted review surface with another plan's digest")
 	}
 }

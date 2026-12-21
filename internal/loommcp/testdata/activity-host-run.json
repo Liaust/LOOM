@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "covered": {"from": "2026-01-02T06:00:00Z", "until": "2026-01-02T06:00:15Z"},
+  "last_observed_at": "2026-01-02T06:00:15Z",
+  "work": [
+    {
+      "kind": "service",
+      "scope": {"node_id": "node_01ARZ3NDEKTSV4RRFFQ69G5FAV"},
+      "service_id": "fixture-service",
+      "observed": {"from": "2026-01-02T06:00:00Z", "until": "2026-01-02T06:00:15Z"},
+      "cost": {"cpu_nanoseconds": 34},
+      "evidence": [{"source": "service", "id": "fixture-sample"}]
+    },
+    {
+      "kind": "service",
+      "scope": {"node_id": "node_01ARZ3NDEKTSV4RRFFQ69G5FAV"},
+      "service_id": "fixture-service",
+      "service_run": {"boot_id": "fixture-boot", "invocation_id": "fixture-invocation", "start_monotonic_us": 1000000},
+      "observed": {"from": "2026-01-02T06:00:01Z", "until": "2026-01-02T06:00:01.5Z"},
+      "transition": {"kind": "exit", "at": "2026-01-02T06:00:01.5Z", "evidence": {"source": "process", "id": "fixture-exit"}},
+      "outcomes": [{"kind": "service_process_result", "state": "failed", "evidence": {"source": "process", "id": "fixture-exit"}}],
+      "evidence": [{"source": "process", "id": "fixture-launch"}, {"source": "process", "id": "fixture-exit"}]
+    }
+  ],
+  "trend": [
+    {
+      "scope": {"node_id": "node_01ARZ3NDEKTSV4RRFFQ69G5FAV"},
+      "window": {"from": "2026-01-02T06:00:00Z", "until": "2026-01-02T06:00:15Z"},
+      "kind": "host_sample",
+      "covered": {"from": "2026-01-02T06:00:00Z", "until": "2026-01-02T06:00:15Z"},
+      "counters": {"cpu_nanoseconds": 90}
+    },
+    {
+      "scope": {"node_id": "node_01ARZ3NDEKTSV4RRFFQ69G5FAV"},
+      "window": {"from": "2026-01-02T06:00:00Z", "until": "2026-01-02T06:00:15Z"},
+      "kind": "service_sample",
+      "service_id": "fixture-service",
+      "covered": {"from": "2026-01-02T06:00:00Z", "until": "2026-01-02T06:00:15Z"},
+      "counters": {"cpu_nanoseconds": 34}
+    }
+  ],
+  "evidence": [{"source": "host", "id": "fixture-host"}, {"source": "service", "id": "fixture-sample"}, {"source": "process", "id": "fixture-launch"}, {"source": "process", "id": "fixture-exit"}],
+  "gaps": [
+    {"reason": "history_unavailable", "source": "history", "window": {"from": "2026-01-02T06:00:00Z", "until": "2026-01-02T06:01:00Z"}},
+    {"reason": "partial_coverage", "window": {"from": "2026-01-02T06:00:15Z", "until": "2026-01-02T06:01:00Z"}},
+    {"reason": "partial_coverage", "window": {"from": "2026-01-02T06:00:00Z", "until": "2026-01-02T06:01:00Z"}}
+  ],
+  "host_cpu": {"observed_nanoseconds": 90, "unknown_min_nanoseconds": 56, "unknown_max_nanoseconds": 56, "covered_seconds": 15},
+  "truncated": true
+}

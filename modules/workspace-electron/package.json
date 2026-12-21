@@ -4,15 +4,11 @@
   "private": true,
   "type": "module",
   "main": "src/main.mjs",
-  "engines": { "node": ">=24.0.0" },
   "scripts": {
-    "build:helper": "go build -trimpath -o ../../.loom-acceptance/workspace-desktop-v1/loom-workspace-fs ../../cmd/loom-workspace-fs",
     "build": "node scripts/build-renderer.mjs",
-    "prestart": "npm run build:helper && npm run build",
+    "prestart": "npm run build",
     "start": "electron .",
-    "pretest": "npm run build:helper",
     "test": "node --test test/*.test.mjs",
-    "prepackage:mac": "npm run build",
     "package:mac": "node scripts/package-mac.mjs",
     "check": "node --check src/main.mjs && node --check renderer/app.js"
   },
@@ -37,11 +33,13 @@
     "jsep": "1.6.0",
     "katex": "0.19.1",
     "lucide": "1.66.0",
+    "mammoth": "1.13.0",
     "marked": "18.1.2",
     "papaparse": "5.7.0",
     "pdfjs-dist": "6.5.438",
     "sigma": "4.0.4",
-    "yaml": "2.9.1"
+    "yaml": "2.9.1",
+    "yauzl": "3.4.0"
   },
   "devDependencies": {
     "@electron/packager": "20.3.0",

@@ -18,7 +18,7 @@ func TestProjectPhysicalClientFailureIsBoundedAndRetainsPartialData(t *testing.T
 	for _, mode := range []string{"partial", "oversize", "raw", "trailing", "unconfirmed", "empty_success"} {
 		t.Run(mode, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/v1/projects/test/archive/restore/apply" || r.Header.Get("Content-Type") != "application/json" {
+				if r.URL.Path != "/v1/projects/test/archive/restore/recover" || r.Header.Get("Content-Type") != "application/json" {
 					t.Error("incorrect typed route")
 				}
 				if mode != "unconfirmed" && mode != "empty_success" {
@@ -42,7 +42,7 @@ func TestProjectPhysicalClientFailureIsBoundedAndRetainsPartialData(t *testing.T
 			}))
 			defer server.Close()
 			client, _ := NewHTTP(server.URL)
-			out, err := client.ApplyProjectPhysicalRestore(context.Background(), "corr", "test", storagearchive.ProjectPhysicalApplyRequest{})
+			out, err := client.RecoverProjectPhysicalRestore(context.Background(), "corr", "test", storagearchive.ProjectPhysicalRecoverRequest{})
 			if err == nil || out.OK || strings.Contains(err.Error(), "private") {
 				t.Fatalf("unsafe failure %v %+v", err, out)
 			}
@@ -61,7 +61,7 @@ func TestProjectPhysicalClientRequestBound(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
 	defer server.Close()
 	c, _ := NewHTTP(server.URL)
-	if _, err := c.ReviewProjectPhysicalArchive(context.Background(), "corr", "test", strings.Repeat("x", storagearchive.MaximumWorkspaceSurfaceRequestBytes)); err == nil || requests != 0 {
+	if _, err := c.RecoverProjectPhysicalArchive(context.Background(), "corr", "test", storagearchive.ProjectPhysicalRecoverRequest{OperationID: strings.Repeat("x", storagearchive.MaximumWorkspaceSurfaceRequestBytes)}); err == nil || requests != 0 {
 		t.Fatal("oversized request sent")
 	}
 }

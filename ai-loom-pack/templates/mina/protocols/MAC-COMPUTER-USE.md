@@ -53,7 +53,7 @@ capture if an input reports a stale session.
 Remote `set_value` remains refused as mac_policy_refused and is excluded from
 the endpoint catalogue. Do not route around it with SSH, AppleScript, CDP or a
 new profile. Background/focus results are observations, not promises of
-invisible interaction. Disclose focus changes or conflicts with the operator's use
+invisible interaction. Disclose focus changes or conflicts with Operator's use
 and obtain needed consent before taking focus.
 
 After navigation, reconnect, app restart or window/target replacement, discard
@@ -123,7 +123,7 @@ actual error class without exposing private raw exception or stderr text.
 | mac_auth_failed | Authentication refused; operator credential review, no password or alternate-key fallback. |
 | mac_host_identity_mismatch | Host/user/runtime identity mismatch; stop for exact operator binding review. |
 | mac_desktop_unavailable | Desktop unavailable; no login/unlock or consent bypass. |
-| mac_permission_denied | App/runtime permission refused; the operator's actual consent is required where applicable. |
+| mac_permission_denied | App/runtime permission refused; Operator's actual consent is required where applicable. |
 | mac_driver_unavailable | Driver unavailable/incompatible; do not relabel it offline or install/repair automatically. |
 | mac_target_stale | Target/snapshot no longer valid; reconnect if needed and capture fresh state before another authorized input. |
 | mac_busy | Another input transaction owns the target; no queued input, wait and recheck state. |
@@ -144,7 +144,7 @@ The delivery contract's representative cases are:
 | Cancel after dispatch | mac_action_outcome_unknown | unknown | at most 1 |
 | Reconnect after unknown, before fresh capture | mac_target_stale | not_sent | 0 |
 
-These are synthetic contract examples, not observations of the operator's Mac.
+These are synthetic contract examples, not observations of Operator's Mac.
 Missing/malformed binding, absent delivery or unknown delivery is not not_sent
 proof. A generic startup error cannot establish that the Mac is asleep. Even
 when retryable_after_recheck is true, it means recheck state, not replay input.
@@ -171,4 +171,4 @@ screenshots, credential values, or private app/window titles into portable
 instructions or task receipts. Native capture caches can exist; this guidance
 does not claim a memory-only runtime or authorize cache/retention changes.
 Use returned images for the authorized task under its privacy boundary, and
-keep sensitive/external actions subject to the operator's required consent.
+keep sensitive/external actions subject to Operator's required consent.

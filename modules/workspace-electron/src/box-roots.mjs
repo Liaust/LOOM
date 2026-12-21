@@ -2,6 +2,10 @@ const identifier = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9
 export const isBoxRef = root => root === 'box' || typeof root === 'string' && /^box:[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(root);
 export const isWritableBox = descriptor => Boolean(descriptor && isBoxRef(descriptor.ref || descriptor.root_ref) && descriptor.available !== false && descriptor.read_only !== true && (descriptor.writable === true || (descriptor.ref || descriptor.root_ref) === 'box' && descriptor.writable !== false));
 
+export const isFilingRoot = ref => isBoxRef(ref) || ref === 'storage';
+export const isWritableFileRoot = descriptor => isWritableBox(descriptor) || Boolean(descriptor?.ref === 'storage' &&
+  descriptor.available === true && descriptor.writable === true && descriptor.read_only === false && descriptor.box_id);
+
 // The legacy alias is immutable. A catalog never derives identity from the
 // sidebar, and an unknown saved root is not a Personal destination.
 export class BoxRoots {
@@ -20,7 +24,11 @@ export class BoxRoots {
     }
     this.boxes = next;this.unavailable=unavailable;
   }
-  get(root) { return this.boxes.get(root); }
+  setStorage(value) {
+    this.storage = value?.ref === 'storage' && identifier(value.box_id) && identifier(value.box_key)
+      ? {...value, replica: 'storage'} : undefined;
+  }
+  get(root) { return root === 'storage' ? this.storage : this.boxes.get(root); }
   lookup(value) { return this.get(value)||[...this.boxes.values()].find(box=>box.box_id===value||box.box_key===value); }
   selection({root,box,box_id,all_boxes,activeBox}={}) {
     const explicit=[root,box,box_id,activeBox].filter(value=>value!==undefined&&value!==''&&value!==null);
@@ -32,6 +40,12 @@ export class BoxRoots {
   }
   identity(root, expected,expectedKey) {
     const box = this.get(root);
+    if (root === 'storage' && box) {
+      const owner = this.boxes.get('box');
+      if (owner?.box_id !== box.box_id || owner.box_key !== box.box_key || (expected && expected !== box.box_id) || (expectedKey && expectedKey !== box.box_key))
+        throw Error('Saved Storage identity does not match its configured owner.');
+      return {root, box_id:box.box_id, box_key:box.box_key};
+    }
     if (!box || !isWritableBox(box)) throw Error(`Box root ${root} is unavailable. Saved work remains bound to its original root.`);
     if (expected && box.box_id && expected !== box.box_id) throw Error('Saved Box identity conflicts with its registered root.');
     if (expectedKey && box.box_key && expectedKey !== box.box_key) throw Error('Saved Box replica key conflicts with its registered root.');
@@ -51,9 +65,9 @@ export class BoxRoots {
 export function savedRoot(record, fallback = 'box') {
   const roots = [record.root, record.request?.root, record.base?.root].filter(value => value !== undefined);
   const root = roots[0] || fallback;
-  if (!isBoxRef(root) || roots.some(value => value !== root) || !roots.length && record.box_id) throw Error('Saved operation has conflicting or missing Box root identity.');
+  if (!isFilingRoot(root) || roots.some(value => value !== root) || !roots.length && record.box_id) throw Error('Saved operation has conflicting or missing Box root identity.');
   return root;
 }
 export function sameBoxRoots(root, targetRoot = root) {
-  if (!isBoxRef(root) || root !== targetRoot) throw Error('Cross-Box transfer is not supported here. No files were changed.');
+  if (!isFilingRoot(root) || root !== targetRoot) throw Error('Cross-Box transfer is not supported here. No files were changed.');
 }

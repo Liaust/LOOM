@@ -20,11 +20,11 @@ type hermesOwnerPayload struct {
 	Agent     *hs.AgentSpec   `json:"agent,omitempty"`
 }
 
-func (r *LocalResolver) readHermesSchedules(ctx context.Context, x *localDeclaration) error {
+func (r *LocalResolver) readHermesAgents(ctx context.Context, x *localDeclaration) error {
 	x.HermesStates = map[pc.ResourceKey]hs.ProjectJob{}
 	needed := false
 	for _, res := range x.Analysis.Loaded.Declaration.Resources {
-		needed = needed || res.HermesSchedule != nil || res.Agent != nil
+		needed = needed || res.Agent != nil
 	}
 	if !needed && r.DB != nil {
 		// The existing operation journal preserves withdrawn ownership too. Do
@@ -33,7 +33,7 @@ func (r *LocalResolver) readHermesSchedules(ctx context.Context, x *localDeclara
 		if err := r.DB.QueryRowContext(ctx, `SELECT EXISTS (
 		 SELECT 1 FROM projects.declaration_operations o
 		 JOIN projects.declaration_action_receipts a USING(operation_id)
-		 WHERE o.project_id=$1 AND a.owner='hermesschedules')`, x.Target.ProjectID).Scan(&needed); err != nil {
+		 WHERE o.project_id=$1 AND a.owner='hermesschedules' AND a.action_id LIKE 'reconcile_agent:%')`, x.Target.ProjectID).Scan(&needed); err != nil {
 			return fail(pc.DeclarationTargetUnavailable, "hermes_owner_history_unavailable")
 		}
 	}
@@ -48,6 +48,9 @@ func (r *LocalResolver) readHermesSchedules(ctx context.Context, x *localDeclara
 		return fail(pc.DeclarationTargetUnavailable, "hermes_owner_unavailable")
 	}
 	for _, state := range out.Jobs {
+		if state.Kind != "agent" {
+			continue
+		}
 		key := pc.ResourceKey(state.Resource)
 		kind := hermesResourceKind(state)
 		if res, ok := x.Analysis.Loaded.Declaration.Resources[key]; ok && res.Kind != kind {
@@ -62,7 +65,7 @@ func (r *LocalResolver) readHermesSchedules(ctx context.Context, x *localDeclara
 }
 func addHermesPrerequisites(out *Prerequisites, x localDeclaration, original map[pc.ResourceKey]pc.DeclarationBinding) {
 	for key, b := range out.Bindings {
-		if b.Kind == pc.DeclarationHermesSchedule || b.Kind == pc.DeclarationAgent {
+		if b.Kind == pc.DeclarationAgent {
 			out.Revisions["hermesschedules:"+string(key)] = "absent"
 		}
 	}
@@ -76,20 +79,14 @@ func addHermesPrerequisites(out *Prerequisites, x localDeclaration, original map
 		out.Revisions["hermesschedules:"+string(key)] = state.Revision
 	}
 }
-func (r *LocalResolver) appendHermesSchedules(x localDeclaration, basis *pc.DeclarationPlanBasis, payloads map[string]json.RawMessage) error {
+func (r *LocalResolver) appendHermesAgents(x localDeclaration, basis *pc.DeclarationPlanBasis, payloads map[string]json.RawMessage) error {
 	keys := []pc.ResourceKey{}
 	for key, b := range basis.Bindings {
-		if b.Kind == pc.DeclarationHermesSchedule || b.Kind == pc.DeclarationAgent {
+		if b.Kind == pc.DeclarationAgent {
 			keys = append(keys, key)
 		}
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		ai, aj := basis.Bindings[keys[i]].Kind == pc.DeclarationAgent, basis.Bindings[keys[j]].Kind == pc.DeclarationAgent
-		if ai != aj {
-			return ai
-		}
-		return keys[i] < keys[j]
-	})
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
 	for _, key := range keys {
 		payload := hermesOwnerPayload{Source: r.HermesSource, ProjectID: x.Target.ProjectID, Resource: key}
 		kind := pc.DeclarationRetireResource
@@ -104,20 +101,6 @@ func (r *LocalResolver) appendHermesSchedules(x localDeclaration, basis *pc.Decl
 			payload.Agent = &spec
 			kind = pc.DeclarationReconcileAgent
 		}
-		if s := x.Analysis.Loaded.Declaration.Resources[key].HermesSchedule; s != nil {
-			if x.Input.Project.OwnerNode != r.HermesSource.Host {
-				return fail(pc.DeclarationIdentityConflict, "hermes_profile_host_mismatch")
-			}
-			spec, err := pc.HermesScheduleInput(*s, x.Target.ProjectRoot)
-			if err != nil {
-				return fail(pc.DeclarationInvalid, "hermes_spec_invalid")
-			}
-			payload.Spec = &spec
-			if s.Profile != "mina" {
-				payload.Spec.Profile = pc.AgentProfileID(x.Target.ProjectID, pc.ResourceKey(s.Profile))
-			}
-			kind = pc.DeclarationReconcileHermesSchedule
-		}
 		if kind != pc.DeclarationRetireResource && x.HermesStates[key].Drift {
 			return fail(pc.DeclarationPlanStale, "hermes_native_configuration_drift")
 		}
@@ -126,10 +109,7 @@ func (r *LocalResolver) appendHermesSchedules(x localDeclaration, basis *pc.Decl
 			return err
 		}
 		a := pc.DeclarationAction{ID: string(kind) + ":" + string(key), Kind: kind, Resource: key, Owner: pc.DeclarationOwnerHermes, TargetRef: x.Target.ProjectID + "/" + string(key), InputHash: hashBytes(raw), DependsOn: []string{"register_project:project"}, Authorization: basis.Actions[0].Authorization}
-		if payload.Spec != nil && payload.Spec.Profile != "" {
-			a.DependsOn = append(a.DependsOn, "reconcile_agent:"+x.Analysis.Loaded.Declaration.Resources[key].HermesSchedule.Profile)
-		}
-		if payload.Spec == nil && payload.Agent == nil {
+		if payload.Agent == nil {
 			a.ID += ":hermesschedules"
 		}
 		basis.Actions = append(basis.Actions, a)
@@ -145,11 +125,11 @@ func hermesResourceKind(j hs.ProjectJob) pc.DeclarationResourceKind {
 	return pc.DeclarationHermesSchedule
 }
 
-// HermesScheduleOwner uses the native token receipt as the external commit
+// HermesAgentOwner uses the native token receipt as the external commit
 // witness. PostgreSQL's declaration journal retains each completed operation.
-type HermesScheduleOwner struct{ Resolver *LocalResolver }
+type HermesAgentOwner struct{ Resolver *LocalResolver }
 
-func (o HermesScheduleOwner) Validate(_ context.Context, a pc.DeclarationAction, raw json.RawMessage) error {
+func (o HermesAgentOwner) Validate(_ context.Context, a pc.DeclarationAction, raw json.RawMessage) error {
 	var p hermesOwnerPayload
 	if strictOwnerPayload(raw, &p) != nil || o.Resolver == nil || o.Resolver.Hermes == nil || p.Source != o.Resolver.HermesSource || !hs.SupportedRevision(p.Source.Revision) || p.Source.Profile != "mina" || p.ProjectID+"/"+string(p.Resource) != a.TargetRef || p.Resource != a.Resource || a.Owner != pc.DeclarationOwnerHermes {
 		return fail(pc.DeclarationInvalid, "hermes_owner_input_invalid")
@@ -162,11 +142,8 @@ func (o HermesScheduleOwner) Validate(_ context.Context, a pc.DeclarationAction,
 		if a.Kind != pc.DeclarationRetireResource {
 			return fail(pc.DeclarationInvalid, "hermes_retire_invalid")
 		}
-	} else if a.Kind != pc.DeclarationReconcileHermesSchedule || p.Spec.Prompt == "" || p.Spec.Schedule == "" || (p.Spec.Status != "active" && p.Spec.Status != "paused") {
-		return fail(pc.DeclarationInvalid, "hermes_spec_invalid")
-	}
-	if p.Spec != nil && p.Spec.Codex != nil && (p.Source.Revision != hs.PlatformRevision || !hs.ValidCodexProjectSpec(*p.Spec.Codex) || len(p.Spec.Skills) != 0) {
-		return fail(pc.DeclarationInvalid, "hermes_codex_invalid")
+	} else {
+		return fail(pc.DeclarationInvalid, "hermes_schedule_retired")
 	}
 	return nil
 }
@@ -193,9 +170,12 @@ func hermesReceipt(call ActionCall, j hs.ProjectJob) (Observation, error) {
 	}
 	return Observation{State: Committed, Receipt: receipt}, nil
 }
-func (o HermesScheduleOwner) Observe(ctx context.Context, call ActionCall) (Observation, error) {
+func (o HermesAgentOwner) Observe(ctx context.Context, call ActionCall) (Observation, error) {
 	if err := o.Validate(ctx, call.Action, call.Payload); err != nil {
 		return Observation{}, err
+	}
+	if call.Action.Kind == pc.DeclarationRetireResource && call.Expected.Bindings[call.Action.Resource].Kind != pc.DeclarationAgent {
+		return Observation{}, fail(pc.DeclarationInvalid, "hermes_schedule_retired")
 	}
 	out, err := o.Resolver.Hermes.Call(ctx, hs.ProjectRequest{Operation: "list", Source: o.Resolver.HermesSource, ProjectID: call.Target.ProjectID, Resource: string(call.Action.Resource)})
 	if err != nil {
@@ -204,12 +184,12 @@ func (o HermesScheduleOwner) Observe(ctx context.Context, call ActionCall) (Obse
 	if len(out.Jobs) == 0 {
 		return Observation{State: Absent}, nil
 	}
-	if len(out.Jobs) != 1 {
+	if len(out.Jobs) != 1 || out.Jobs[0].Kind != "agent" {
 		return Observation{}, fail(pc.DeclarationIdentityConflict, "hermes_resource_duplicate")
 	}
 	return hermesReceipt(call, out.Jobs[0])
 }
-func (o HermesScheduleOwner) Apply(ctx context.Context, call ActionCall) (Observation, error) {
+func (o HermesAgentOwner) Apply(ctx context.Context, call ActionCall) (Observation, error) {
 	if err := o.Validate(ctx, call.Action, call.Payload); err != nil {
 		return Observation{}, err
 	}
@@ -219,9 +199,6 @@ func (o HermesScheduleOwner) Apply(ctx context.Context, call ActionCall) (Observ
 	var payload hermesOwnerPayload
 	if err := strictOwnerPayload(call.Payload, &payload); err != nil {
 		return Observation{}, err
-	}
-	if payload.Spec != nil && payload.Spec.Workdir != call.Target.ProjectRoot {
-		return Observation{}, fail(pc.DeclarationIdentityConflict, "hermes_workdir_mismatch")
 	}
 	if payload.Agent != nil {
 		// Context files were captured in the source fence; workdir remains inside
@@ -249,17 +226,11 @@ func (o HermesScheduleOwner) Apply(ctx context.Context, call ActionCall) (Observ
 	if err = (declarationSourceFence{Call: call, Resolver: o.Resolver}).Check(ctx); err != nil {
 		return Observation{}, err
 	}
-	operation := "reconcile"
-	if payload.Spec == nil {
-		operation = "retire"
-	}
-	if payload.Agent != nil {
-		operation = "reconcile_agent"
-	}
-	if operation == "retire" && call.Expected.Bindings[payload.Resource].Kind == pc.DeclarationAgent {
+	operation := "reconcile_agent"
+	if payload.Agent == nil {
 		operation = "retire_agent"
 	}
-	out, err := o.Resolver.Hermes.Call(ctx, hs.ProjectRequest{Operation: operation, Source: payload.Source, ProjectID: call.Target.ProjectID, Resource: string(payload.Resource), ExpectedRevision: call.Expected.Revisions["hermesschedules:"+string(payload.Resource)], ExpectedID: call.Expected.Bindings[payload.Resource].OwnerRef, Token: call.Token, InputHash: call.Action.InputHash, Spec: payload.Spec, Agent: payload.Agent})
+	out, err := o.Resolver.Hermes.Call(ctx, hs.ProjectRequest{Operation: operation, Source: payload.Source, ProjectID: call.Target.ProjectID, Resource: string(payload.Resource), ExpectedRevision: call.Expected.Revisions["hermesschedules:"+string(payload.Resource)], ExpectedID: call.Expected.Bindings[payload.Resource].OwnerRef, Token: call.Token, InputHash: call.Action.InputHash, Agent: payload.Agent})
 	if errors.Is(err, hs.ErrProjectConflict) {
 		return Observation{}, fail(pc.DeclarationPlanStale, "hermes_native_changed")
 	}

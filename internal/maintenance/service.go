@@ -14,6 +14,7 @@ import (
 
 	"loom.local/loom/internal/backupstrategy"
 	"loom.local/loom/internal/ids"
+	"loom.local/loom/internal/migrations"
 	"loom.local/loom/internal/requestctx"
 )
 
@@ -30,8 +31,12 @@ const (
 )
 
 type Service struct {
-	DB              *sql.DB
-	RecoveryDataDir string
+	DB               *sql.DB
+	RecoveryDataDir  string
+	MigrationStatus  func(context.Context) migrations.Result
+	NativeProtection bool
+	// ProtectionCompleted observes a committed receipt without controlling its outcome.
+	ProtectionCompleted func(kind string)
 }
 
 func NewService(db *sql.DB) Service {
@@ -46,6 +51,9 @@ func (s Service) Status(ctx context.Context) (Status, error) {
 	workers, err := listMaintenanceWorkers(ctx, s.DB)
 	if err != nil {
 		return Status{}, err
+	}
+	if s.NativeProtection {
+		workers = nil
 	}
 	summary, err := findingSummary(ctx, s.DB)
 	if err != nil {
@@ -77,6 +85,34 @@ func (s Service) CreateOperation(ctx context.Context, input CreateOperationInput
 	return createOperation(ctx, s.DB, input)
 }
 
+// ProtectionAttempt reads the receipt for an exact scheduled or manual
+// attempt. The caller serializes starts with the Main activation lock.
+func (s Service) ProtectionAttempt(ctx context.Context, key string) (Operation, error) {
+	op, err := getOperation(ctx, s.DB, key)
+	if err != nil {
+		return Operation{}, err
+	}
+	if key != op.OperationKey || op.WorkerInstanceID != "" ||
+		(op.OperationKind != OperationKindMainBackup && op.OperationKind != OperationKindCloudSnapshotUpload) {
+		return Operation{}, ErrNotFound
+	}
+	return op, nil
+}
+
+// LegacyProtectionOccurrence is used during handover. The worker's original
+// scheduled run establishes the day, including an unsuccessful occurrence.
+func (s Service) LegacyProtectionOccurrence(ctx context.Context, kind, day string) (Operation, error) {
+	op, err := scanOperation(s.DB.QueryRowContext(ctx, operationSelectSQL(`SELECT %s
+		FROM maintenance.operations mo JOIN workers.worker_runs wr USING (worker_run_id)
+		WHERE mo.operation_kind = $1 AND wr.trigger_kind = 'supervisor_tick'
+		AND (wr.started_at AT TIME ZONE 'Europe/Amsterdam')::date = $2::date
+		ORDER BY mo.started_at DESC LIMIT 1`), kind, day))
+	if err == sql.ErrNoRows {
+		return Operation{}, ErrNotFound
+	}
+	return op, err
+}
+
 func (s Service) CompleteOperation(ctx context.Context, input CompleteOperationInput) (Operation, error) {
 	if s.DB == nil {
 		return Operation{}, fmt.Errorf("%w: database is required", ErrInvalid)
@@ -85,7 +121,14 @@ func (s Service) CompleteOperation(ctx context.Context, input CompleteOperationI
 	if err != nil {
 		return Operation{}, err
 	}
-	return completeOperation(ctx, s.DB, input)
+	operation, err := completeOperation(ctx, s.DB, input)
+	if err == nil && s.ProtectionCompleted != nil &&
+		(operation.OperationKind == OperationKindMainBackup || operation.OperationKind == OperationKindCloudSnapshotUpload) &&
+		(operation.Status == OperationSucceeded || operation.Status == OperationFailed || operation.Status == OperationRequiresManualAction ||
+			scheduledProtectionSkipped(operation)) {
+		s.ProtectionCompleted(operation.OperationKind)
+	}
+	return operation, err
 }
 
 func (s Service) CreateArtifact(ctx context.Context, input CreateArtifactInput) (Artifact, error) {
@@ -99,18 +142,67 @@ func (s Service) CreateArtifact(ctx context.Context, input CreateArtifactInput) 
 	return insertArtifact(ctx, s.DB, input)
 }
 
+// RecordProtectionArtifact is called under the activation lock. A retry of
+// the same durable attempt keeps its original artifact evidence.
+func (s Service) RecordProtectionArtifact(ctx context.Context, input CreateArtifactInput) error {
+	input, err := normalizeCreateArtifactInput(input)
+	if err != nil {
+		return err
+	}
+	artifacts, err := listArtifacts(ctx, s.DB, input.MaintenanceOperationID)
+	if err != nil {
+		return err
+	}
+	for _, existing := range artifacts {
+		if existing.ArtifactKind != input.ArtifactKind || existing.URI != input.URI {
+			continue
+		}
+		if (existing.SHA256 == nil && input.SHA256 != "") || (existing.SHA256 != nil && *existing.SHA256 != input.SHA256) {
+			return fmt.Errorf("%w: recorded protection artifact digest changed", ErrConflict)
+		}
+		if input.SHA256 == "" && existing.SizeBytes != nil && input.SizeBytes != nil && *existing.SizeBytes != *input.SizeBytes {
+			return fmt.Errorf("%w: recorded protection artifact size changed", ErrConflict)
+		}
+		return nil
+	}
+	_, err = insertArtifact(ctx, s.DB, input)
+	return err
+}
+
 func (s Service) BackupStatus(ctx context.Context) (BackupStatus, error) {
 	if s.DB == nil {
 		return BackupStatus{}, fmt.Errorf("%w: database is required", ErrInvalid)
 	}
-	workers, err := listMaintenanceWorkers(ctx, s.DB)
-	if err != nil {
-		return BackupStatus{}, err
-	}
-	worker := workerStatusByKind(workers, WorkerKindMainBackup)
-	findings, err := findingSummaryForKinds(ctx, s.DB, WorkerKindMainBackup)
-	if err != nil {
-		return BackupStatus{}, err
+	var worker *WorkerStatus
+	var activity *bool
+	var findings FindingSummary
+	if s.NativeProtection {
+		var running bool
+		if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM maintenance.operations
+			WHERE operation_kind IN ('main_backup', 'cloud_snapshot_upload')
+			AND status IN ('pending', 'running')
+		) OR EXISTS (
+			SELECT 1 FROM workers.worker_instances wi
+			WHERE wi.worker_key IN ('main.main_backup', 'main.cloud_snapshot_upload')
+			AND (wi.current_run_id IS NOT NULL OR EXISTS (
+				SELECT 1 FROM workers.worker_leases wl WHERE wl.worker_instance_id = wi.worker_instance_id
+				AND wl.lease_status = 'active' AND wl.expires_at > now()
+			))
+		)`).Scan(&running); err != nil {
+			return BackupStatus{}, err
+		}
+		activity = &running
+	} else {
+		workers, err := listMaintenanceWorkers(ctx, s.DB)
+		if err != nil {
+			return BackupStatus{}, err
+		}
+		worker = workerStatusByKind(workers, WorkerKindMainBackup)
+		findings, err = findingSummaryForKinds(ctx, s.DB, WorkerKindMainBackup)
+		if err != nil {
+			return BackupStatus{}, err
+		}
 	}
 
 	latestSuccessful, err := latestOperationByKind(ctx, s.DB, OperationKindMainBackup, OperationSucceeded)
@@ -149,7 +241,7 @@ func (s Service) BackupStatus(ctx context.Context) (BackupStatus, error) {
 			}
 		}
 	}
-	return BackupStatus{
+	result := BackupStatus{
 		RecoveryInventory: inventory, RecoveryInventoryState: inventoryState,
 		Status:           deriveBackupStatus(worker, successful, failed, findings),
 		Worker:           worker,
@@ -157,8 +249,41 @@ func (s Service) BackupStatus(ctx context.Context) (BackupStatus, error) {
 		LatestFailed:     failed,
 		OpenFindings:     findings,
 		LatestRun:        latestBackupRunObservation(successful, failed),
+		ProtectionActive: activity,
 		EarlierFailure:   successful != nil && failed != nil && failed.Operation.StartedAt.Before(successful.Operation.StartedAt),
-	}, nil
+	}
+	if s.NativeProtection {
+		result.Status, result.Freshness = OverallUnknown, "unknown"
+		owner, err := s.LatestProtectionOutcome(ctx, OperationKindMainBackup)
+		if err != nil {
+			return BackupStatus{}, err
+		}
+		var currentID string
+		if owner != nil {
+			currentID = owner.MaintenanceOperationID
+			result.LatestRun = &BackupRunObservation{OperationID: currentID, Status: owner.Status,
+				StartedAt: owner.StartedAt, VerificationStatus: backupReceiptVerification(owner.ResultJSON)}
+			if report, ok := ProtectionHealthObservation(*owner); ok {
+				result.Freshness = protectionFreshness(report, time.Now())
+				switch report.State {
+				case "failed":
+					result.Status = OverallCritical
+				case "healthy":
+					result.Status = OverallOK
+					if result.Freshness == "overdue" {
+						result.Status = OverallWarning
+					}
+				}
+			}
+		}
+		groups, err := s.protectionFindingGroups(ctx, currentID, "", WorkerKindMainBackup)
+		if err != nil {
+			return BackupStatus{}, err
+		}
+		result.CurrentFindings, result.HistoricalFindings, result.RetiredFindings = &groups.Current, &groups.Historical, &groups.Retired
+		result.OpenFindings = groups.totalBackupFindings()
+	}
+	return result, nil
 }
 
 func latestBackupRunObservation(successful, failed *BackupOperation) *BackupRunObservation {
@@ -169,18 +294,8 @@ func latestBackupRunObservation(successful, failed *BackupOperation) *BackupRunO
 	if latest == nil {
 		return nil
 	}
-	result := &BackupRunObservation{OperationID: latest.Operation.MaintenanceOperationID, Status: latest.Operation.Status,
-		StartedAt: latest.Operation.StartedAt, VerificationStatus: "unknown"}
-	var receipt struct {
-		VerificationStatus string `json:"verification_status"`
-	}
-	if len(latest.Operation.ResultJSON) <= 64<<10 && json.Unmarshal(latest.Operation.ResultJSON, &receipt) == nil {
-		switch receipt.VerificationStatus {
-		case VerificationSucceeded, VerificationFailed:
-			result.VerificationStatus = receipt.VerificationStatus
-		}
-	}
-	return result
+	return &BackupRunObservation{OperationID: latest.Operation.MaintenanceOperationID, Status: latest.Operation.Status,
+		StartedAt: latest.Operation.StartedAt, VerificationStatus: backupReceiptVerification(latest.Operation.ResultJSON)}
 }
 
 // CloudProtectionStatus returns only display-safe cloud snapshot evidence.
@@ -189,14 +304,13 @@ func (s Service) CloudProtectionStatus(ctx context.Context) (CloudProtectionStat
 	if s.DB == nil {
 		return CloudProtectionStatus{}, fmt.Errorf("%w: database is required", ErrInvalid)
 	}
-	workers, err := listMaintenanceWorkers(ctx, s.DB)
-	if err != nil {
-		return CloudProtectionStatus{}, err
-	}
-	worker := workerStatusByKind(workers, WorkerKindCloudSnapshotUpload)
-	findings, err := findingSummaryForKinds(ctx, s.DB, WorkerKindCloudSnapshotUpload)
-	if err != nil {
-		return CloudProtectionStatus{}, err
+	var worker *WorkerStatus
+	if !s.NativeProtection {
+		workers, err := listMaintenanceWorkers(ctx, s.DB)
+		if err != nil {
+			return CloudProtectionStatus{}, err
+		}
+		worker = workerStatusByKind(workers, WorkerKindCloudSnapshotUpload)
 	}
 	success, err := latestOperationByKind(ctx, s.DB, OperationKindCloudSnapshotUpload, OperationSucceeded)
 	if err != nil {
@@ -206,7 +320,12 @@ func (s Service) CloudProtectionStatus(ctx context.Context) (CloudProtectionStat
 	if err != nil {
 		return CloudProtectionStatus{}, err
 	}
-	result := CloudProtectionStatus{ObservedAt: time.Now().UTC(), EvidenceBasis: "upload_operation_result", CurrentProtection: "unknown", Available: worker != nil || success != nil || failed != nil, Verification: "unknown", OpenFindingCount: findings.Open, WarningFindings: findings.Warning + findings.Error, CriticalFindings: findings.Critical}
+	outcome, err := s.LatestProtectionOutcome(ctx, OperationKindCloudSnapshotUpload)
+	if err != nil {
+		return CloudProtectionStatus{}, err
+	}
+	result := CloudProtectionStatus{ObservedAt: time.Now().UTC(), EvidenceBasis: "upload_operation_result", CurrentProtection: "unknown",
+		Available: worker != nil || outcome != nil, Verification: "unknown", Freshness: "unknown"}
 	if worker != nil {
 		result.WorkerState = worker.HealthStatus
 		result.LastSuccessAt = worker.LastSuccessAt
@@ -214,28 +333,57 @@ func (s Service) CloudProtectionStatus(ctx context.Context) (CloudProtectionStat
 	}
 	if success != nil {
 		result.LastSuccessAt = success.FinishedAt
-		result.UpdatedAt = success.UpdatedAt
-		result.Verification = OperationSucceeded
-		result.LatestUpload = cloudUploadEvidence(*success)
+		result.LastSuccess = cloudUploadEvidence(*success)
 	}
 	if failed != nil {
 		result.LastFailureAt = failed.FinishedAt
-		if failed.UpdatedAt.After(result.UpdatedAt) {
-			result.UpdatedAt = failed.UpdatedAt
-			result.Verification = OperationFailed
-			result.LatestUpload = cloudUploadEvidence(*failed)
+	}
+	var currentID string
+	if outcome != nil {
+		currentID = outcome.MaintenanceOperationID
+		result.UpdatedAt, result.Verification = outcome.UpdatedAt, outcome.Status
+		result.LatestUpload = cloudUploadEvidence(*outcome)
+		if report, ok := ProtectionHealthObservation(*outcome); ok {
+			result.Freshness = protectionFreshness(report, result.ObservedAt)
+			switch report.State {
+			case "failed":
+				result.Verification = OperationFailed
+			case "unknown":
+				result.Verification = "unknown"
+			}
+		}
+		if result.Freshness == "current" {
+			result.CurrentProtection = result.LatestUpload.Coverage
 		}
 	}
+	groups, err := s.protectionFindingGroups(ctx, "", currentID, WorkerKindCloudSnapshotUpload)
+	if err != nil {
+		return CloudProtectionStatus{}, err
+	}
+	result.CurrentFindings, result.HistoricalFindings, result.RetiredFindings = &groups.Current, &groups.Historical, &groups.Retired
+	findings := groups.totalBackupFindings()
+	result.OpenFindingCount, result.WarningFindings, result.CriticalFindings = findings.Open, findings.Warning+findings.Error, findings.Critical
 	return result, nil
 }
 
 func cloudUploadEvidence(operation Operation) *CloudUploadEvidence {
-	result := &CloudUploadEvidence{OperationID: operation.MaintenanceOperationID, Result: operation.Status, FinishedAt: operation.FinishedAt, ArchiveClass: "unknown"}
+	result := &CloudUploadEvidence{OperationID: operation.MaintenanceOperationID, Result: operation.Status, FinishedAt: operation.FinishedAt, ArchiveClass: "unknown", Coverage: "unknown"}
+	if operation.FinishedAt != nil && !operation.StartedAt.IsZero() && !operation.FinishedAt.Before(operation.StartedAt) {
+		duration := operation.FinishedAt.Sub(operation.StartedAt).Milliseconds()
+		result.DurationMS = &duration
+	}
 	var receipt struct {
-		ArchiveRef           string `json:"archive_ref"`
-		BackupOperationID    string `json:"backup_operation_id"`
-		OperationalPackageID string `json:"operational_package_id"`
-		ProvenancePackageID  string `json:"provenance_package_id"`
+		ArchiveRef           string            `json:"archive_ref"`
+		BackupOperationID    string            `json:"backup_operation_id"`
+		OperationalPackageID string            `json:"operational_package_id"`
+		ProvenancePackageID  string            `json:"provenance_package_id"`
+		Code                 string            `json:"code"`
+		PackedBytes          *int64            `json:"packed_bytes"`
+		DeduplicatedBytes    *int64            `json:"deduplicated_bytes"`
+		Committed            *bool             `json:"committed"`
+		ProtectionNight      string            `json:"protection_night"`
+		NotesCaptureID       string            `json:"notes_capture_id"`
+		Checks               map[string]string `json:"checks"`
 	}
 	if len(operation.ResultJSON) > 64<<10 || json.Unmarshal(operation.ResultJSON, &receipt) != nil {
 		return result
@@ -250,9 +398,62 @@ func cloudUploadEvidence(operation Operation) *CloudUploadEvidence {
 	result.BackupOperationID = safe(receipt.BackupOperationID)
 	result.OperationalPackageID = safe(receipt.OperationalPackageID)
 	result.ProvenancePackageID = safe(receipt.ProvenancePackageID)
+	result.Committed = receipt.Committed
+	if _, err := time.Parse(time.DateOnly, receipt.ProtectionNight); err == nil {
+		result.ProtectionNight = receipt.ProtectionNight
+	}
+	if backupstrategy.ValidNotesRecoveryID(receipt.NotesCaptureID) {
+		result.NotesCaptureID = receipt.NotesCaptureID
+	}
+	result.NotesCoverage = protectionComponent(receipt.Checks["nightly_notes_recovery"])
+	result.NotesMacCoverage = protectionComponent(receipt.Checks["notes_mac_client"])
+	if receipt.Checks["notes_mac_client"] == "unavailable" {
+		result.NotesMacCoverage = "unavailable"
+	}
+	result.OpenClawCoverage = protectionComponent(receipt.Checks["openclaw_recovery"])
+	if receipt.Code == "openclaw_recovery_incomplete" {
+		result.OpenClawCoverage = "incomplete"
+	}
+	if result.Committed != nil && *result.Committed && result.ArchiveRef != "" {
+		switch {
+		case result.NotesCoverage == "incomplete" || result.OpenClawCoverage == "incomplete",
+			receipt.ProtectionNight != "" && (result.NotesCaptureID == "" || result.NotesCoverage != "verified" || result.OpenClawCoverage != "verified"):
+			result.Coverage = "partial"
+		case operation.Status == OperationSucceeded && result.ProtectionNight != "":
+			result.Coverage = "complete"
+		case operation.Status == OperationSucceeded:
+			result.Coverage = "archive_verified"
+		}
+	}
+	if operation.Status == OperationFailed {
+		switch receipt.Code {
+		case "notes_recovery_incomplete", "scheduled_package_unavailable", "openclaw_recovery_incomplete", "filesystem_recovery_input_failed", "filesystem_selection_failed", "filesystem_native_export_failed",
+			"cloud.direct_archive.manifest_conflict", "cloud.direct_archive.source_unstable", "cloud.direct_archive.interrupted",
+			"cloud.direct_archive.remote_failure", "cloud.direct_archive.archive_invalid":
+			result.FailureCode = receipt.Code
+		}
+	} else if operation.Status == OperationSucceeded {
+		if receipt.PackedBytes != nil && *receipt.PackedBytes >= 0 {
+			result.PackedBytes = receipt.PackedBytes
+		}
+		if receipt.DeduplicatedBytes != nil && *receipt.DeduplicatedBytes >= 0 {
+			result.DeduplicatedBytes = receipt.DeduplicatedBytes
+		}
+	}
 	// The current producer receipt supplies neither authenticated archive class
 	// nor payload capture time. Upload completion and archive-ref spelling do not.
 	return result
+}
+
+func protectionComponent(state string) string {
+	switch state {
+	case "succeeded":
+		return "verified"
+	case "failed":
+		return "incomplete"
+	default:
+		return ""
+	}
 }
 
 func (s Service) ListBackups(ctx context.Context, filter OperationFilter) ([]BackupOperation, error) {
@@ -442,63 +643,39 @@ func (s Service) DBStatus(ctx context.Context) (DBStatus, error) {
 	if s.DB == nil {
 		return DBStatus{}, fmt.Errorf("%w: database is required", ErrInvalid)
 	}
-	workers, err := listMaintenanceWorkers(ctx, s.DB)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	status := DBStatus{Status: OverallUnknown, MigrationStatus: OverallUnknown}
+	overview, err := s.DatabaseOverview(ctx)
 	if err != nil {
-		return DBStatus{}, err
-	}
-	var dbWorker *WorkerStatus
-	for i := range workers {
-		if workers[i].WorkerKind == WorkerKindDBMaintenance {
-			dbWorker = &workers[i]
-			break
-		}
+		status.Warnings = append(status.Warnings, "Database catalog overview unavailable.")
+	} else {
+		status.Overview = &overview
+		status.Tables = legacyDatabaseTables(overview.Tables)
+		status.Warnings = append(status.Warnings, overview.Warnings...)
 	}
 
-	run, err := latestDBMaintenanceRun(ctx, s.DB)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return DBStatus{}, err
-	}
-
-	status := DBStatus{
-		Status:          "unknown",
-		Worker:          dbWorker,
-		MigrationStatus: "unknown",
-		LatestRun:       run,
-	}
-	if run != nil {
-		status.applyRunSummary(run.ResultSummaryJSON)
-	}
-	if dbWorker != nil {
-		switch dbWorker.HealthStatus {
-		case "failed", "degraded", "lagging":
-			if status.Status == "ok" || status.Status == "unknown" {
-				status.Status = OverallWarning
-			}
+	if status.Overview != nil && status.Overview.Migration != nil {
+		migration := status.Overview.Migration
+		status.MigrationStatus = migration.Status
+		status.Status = OverallWarning
+		if migration.CurrentVersion != nil {
+			status.CurrentVersion = *migration.CurrentVersion
+			status.LatestVersion = *migration.LatestVersion
+			status.Pending = *migration.Pending
 		}
-		if dbWorker.AttentionRequired && status.Status == "ok" {
-			status.Status = OverallWarning
+		if migration.Status == "ok" {
+			status.Status = OverallOK
+		} else {
+			status.Warnings = append(status.Warnings, "database migrations: "+migration.Status)
 		}
 	}
-	tables, err := databaseTableStatus(ctx, s.DB)
-	if err != nil {
-		status.Warnings = append(status.Warnings, "database table status unavailable: "+err.Error())
-	} else {
-		status.Tables = tables
-		status.Warnings = append(status.Warnings, databaseTableWarnings(tables)...)
-	}
-	cutoff := time.Now().UTC().AddDate(0, 0, -defaultDBRetentionRecentSuccessDays)
-	candidates, err := databaseRetentionCandidates(ctx, s.DB, cutoff)
-	if err != nil {
-		status.Warnings = append(status.Warnings, "database retention candidates unavailable: "+err.Error())
-	} else {
-		status.Retention = DatabaseRetention{
-			RecentSuccessDays:       defaultDBRetentionRecentSuccessDays,
-			CutoffAt:                cutoff,
-			Candidates:              candidates,
-			Policy:                  databaseRetentionPolicy(),
-			Plans:                   databaseRetentionPlans(tables, candidates),
-			AuditCriticalExclusions: databaseAuditCriticalExclusions(),
-		}
+	// Retention analysis is explicit; status never counts historical rows.
+	status.Retention = DatabaseRetention{
+		RecentSuccessDays:       defaultDBRetentionRecentSuccessDays,
+		CutoffAt:                time.Now().UTC().AddDate(0, 0, -defaultDBRetentionRecentSuccessDays),
+		Policy:                  databaseRetentionPolicy(),
+		AuditCriticalExclusions: databaseAuditCriticalExclusions(),
 	}
 	rollups, err := databaseRollupStatus(ctx, s.DB, 20)
 	if err != nil {
@@ -510,127 +687,6 @@ func (s Service) DBStatus(ctx context.Context) (DBStatus, error) {
 		status.Status = OverallWarning
 	}
 	return status, nil
-}
-
-func (s Service) CompactDatabase(ctx context.Context, input DatabaseCompactInput) (DatabaseCompactResult, error) {
-	if s.DB == nil {
-		return DatabaseCompactResult{}, fmt.Errorf("%w: database is required", ErrInvalid)
-	}
-	reviewedPlan, hasReviewedPlan, err := decodeDatabaseCompactPlan(input.Plan)
-	if err != nil {
-		return DatabaseCompactResult{}, err
-	}
-	if hasReviewedPlan && strings.TrimSpace(input.PlanHash) != "" && strings.TrimSpace(input.PlanHash) != reviewedPlan.PlanHash {
-		return DatabaseCompactResult{}, fmt.Errorf("%w: reviewed plan hash %s does not match requested plan hash %s", ErrInvalid, reviewedPlan.PlanHash, strings.TrimSpace(input.PlanHash))
-	}
-	days := input.RecentSuccessDays
-	if hasReviewedPlan && reviewedPlan.RecentSuccessDays > 0 {
-		days = reviewedPlan.RecentSuccessDays
-	}
-	if days <= 0 {
-		days = defaultDBRetentionRecentSuccessDays
-	}
-	if days < 1 {
-		days = 1
-	}
-	now := time.Now().UTC()
-	cutoff := now.AddDate(0, 0, -days)
-	if hasReviewedPlan && !reviewedPlan.CutoffAt.IsZero() {
-		cutoff = reviewedPlan.CutoffAt.UTC()
-	}
-	apply := input.Confirm && !input.DryRun
-	limitInput := input
-	if hasReviewedPlan {
-		if limitInput.MaxRowsPerBatch <= 0 {
-			limitInput.MaxRowsPerBatch = reviewedPlan.MaxRowsPerBatch
-		}
-		if limitInput.MaxTotalRows <= 0 {
-			limitInput.MaxTotalRows = reviewedPlan.MaxTotalRows
-		}
-	}
-	result := DatabaseCompactResult{
-		Status:                  "planned",
-		DryRun:                  !apply,
-		Confirmed:               input.Confirm,
-		MutatesDatabase:         apply,
-		RecentSuccessDays:       days,
-		CutoffAt:                cutoff,
-		PlannedAt:               now,
-		Candidates:              map[string]int64{},
-		Deleted:                 map[string]int64{},
-		Policy:                  databaseRetentionPolicy(),
-		AuditCriticalExclusions: databaseAuditCriticalExclusions(),
-		Reason:                  strings.TrimSpace(input.Reason),
-		PhysicalStorageNote:     "Logical row deletion may not immediately reduce PostgreSQL table or database file size; autovacuum can reuse freed space, while VACUUM FULL/table rewrites are intentionally out of scope.",
-	}
-
-	candidates, err := databaseRetentionCandidates(ctx, s.DB, cutoff)
-	if err != nil {
-		return DatabaseCompactResult{}, err
-	}
-	result.Candidates = candidates
-	if tables, tableErr := databaseTableStatus(ctx, s.DB); tableErr != nil {
-		result.Warnings = append(result.Warnings, "database table estimates unavailable: "+tableErr.Error())
-	} else {
-		result.Plans = databaseRetentionPlans(tables, candidates)
-	}
-	limits, limitWarnings := databaseCompactionLimits(limitInput, result.Plans)
-	result.AllowedTables = limits.AllowedTables
-	result.RowLimits = limits.RowLimits
-	result.MaxRowsPerBatch = limits.MaxRowsPerBatch
-	result.MaxTotalRows = limits.MaxTotalRows
-	result.Warnings = append(result.Warnings, limitWarnings...)
-	result.Warnings = append(result.Warnings, databaseRetentionApplyWarnings(result.Plans)...)
-	result.PlanHash = databaseCompactPlanHash(result)
-	result.PlanID = databaseCompactPlanID(result.PlanHash)
-	if apply {
-		expectedHash := strings.TrimSpace(input.PlanHash)
-		if hasReviewedPlan {
-			expectedHash = reviewedPlan.PlanHash
-		}
-		if expectedHash != "" && expectedHash != result.PlanHash {
-			result.CandidateDrift = databaseCandidateDrift(reviewedPlan.Candidates, result.Candidates)
-			return DatabaseCompactResult{}, fmt.Errorf("%w: reviewed database compaction plan is stale or does not match current candidates; expected %s got %s", ErrInvalid, expectedHash, result.PlanHash)
-		}
-		if expectedHash == "" {
-			result.Warnings = append(result.Warnings, "No reviewed plan hash was supplied; applying the current plan for backward compatibility.")
-		}
-		if err := validateDatabaseRetentionApply(result.Plans); err != nil {
-			return DatabaseCompactResult{}, err
-		}
-	}
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return DatabaseCompactResult{}, err
-	}
-	defer tx.Rollback()
-
-	rollups, err := databaseCompactionRollups(ctx, tx, cutoff, result.DryRun)
-	if err != nil {
-		return DatabaseCompactResult{}, err
-	}
-	result.Rollups = rollups
-	if result.DryRun {
-		result.Status = "dry_run"
-		result.Warnings = append(result.Warnings, "No rows were deleted. This report is diagnostic; run `loom maintenance retention apply --yes` only after reviewing the dry-run plan.")
-		return result, nil
-	}
-	deleted, err := deleteRoutineDatabaseRows(ctx, tx, cutoff, limits)
-	if err != nil {
-		return DatabaseCompactResult{}, err
-	}
-	result.Deleted = deleted
-	completed := time.Now().UTC()
-	result.CompletedAt = &completed
-	result.Status = "applied"
-	if err := tx.Commit(); err != nil {
-		return DatabaseCompactResult{}, err
-	}
-	if err := recordDatabaseCompactionEvidence(ctx, s.DB, &result); err != nil {
-		result.EvidenceStatus = "unavailable"
-		result.Warnings = append(result.Warnings, "Maintenance operation evidence unavailable: "+err.Error())
-	}
-	return result, nil
 }
 
 func (s Service) UpsertFinding(ctx context.Context, input UpsertFindingInput) (Finding, bool, error) {
@@ -661,7 +717,7 @@ func (s Service) UpsertFinding(ctx context.Context, input UpsertFindingInput) (F
 			details_json, metadata
 		)
 		VALUES (
-			$1, $2, $3, nullif($4, ''),
+			$1, $2, nullif($3, ''), nullif($4, ''),
 			$5, $6, 'open', $7, $8, $9,
 			$10, $11
 		)
@@ -747,8 +803,8 @@ func normalizeFindingInput(input UpsertFindingInput) (UpsertFindingInput, error)
 	input.Summary = strings.TrimSpace(input.Summary)
 	input.FindingKey = strings.TrimSpace(input.FindingKey)
 
-	if input.WorkerInstanceID == "" {
-		return UpsertFindingInput{}, fmt.Errorf("%w: worker_instance_id is required", ErrInvalid)
+	if input.WorkerInstanceID == "" && (input.WorkerRunID != "" || input.FindingKey == "" || input.SubjectKind == "" || input.SubjectID == "") {
+		return UpsertFindingInput{}, fmt.Errorf("%w: owner finding requires an exact subject and finding key", ErrInvalid)
 	}
 	if input.FindingKind == "" {
 		return UpsertFindingInput{}, fmt.Errorf("%w: finding_kind is required", ErrInvalid)
@@ -789,8 +845,8 @@ func normalizeCreateOperationInput(input CreateOperationInput) (CreateOperationI
 	input.Status = strings.TrimSpace(input.Status)
 	input.SubjectKind = strings.TrimSpace(input.SubjectKind)
 	input.SubjectID = strings.TrimSpace(input.SubjectID)
-	if input.WorkerInstanceID == "" {
-		return CreateOperationInput{}, fmt.Errorf("%w: worker_instance_id is required", ErrInvalid)
+	if input.WorkerInstanceID == "" && (input.WorkerRunID != "" || input.OperationKey == "" || input.SubjectKind == "" || input.SubjectID == "") {
+		return CreateOperationInput{}, fmt.Errorf("%w: owner operation requires an exact subject and operation key", ErrInvalid)
 	}
 	if input.OperationKind == "" {
 		return CreateOperationInput{}, fmt.Errorf("%w: operation_kind is required", ErrInvalid)
@@ -935,28 +991,6 @@ func deriveObjectStoreStatus(worker *WorkerStatus, counts ObjectStoreBlobCounts,
 		}
 	}
 	return status
-}
-
-func (s *DBStatus) applyRunSummary(raw json.RawMessage) {
-	var summary struct {
-		Status          string `json:"status"`
-		MigrationStatus string `json:"migration_status"`
-		CurrentVersion  int64  `json:"current_version"`
-		LatestVersion   int64  `json:"latest_version"`
-		Pending         int64  `json:"pending"`
-	}
-	if err := json.Unmarshal(raw, &summary); err != nil {
-		return
-	}
-	if strings.TrimSpace(summary.Status) != "" {
-		s.Status = strings.TrimSpace(summary.Status)
-	}
-	if strings.TrimSpace(summary.MigrationStatus) != "" {
-		s.MigrationStatus = strings.TrimSpace(summary.MigrationStatus)
-	}
-	s.CurrentVersion = summary.CurrentVersion
-	s.LatestVersion = summary.LatestVersion
-	s.Pending = summary.Pending
 }
 
 func validSeverity(value string) bool {

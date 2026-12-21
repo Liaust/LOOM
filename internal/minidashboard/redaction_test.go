@@ -11,12 +11,12 @@ func TestSanitizeLabelRejectsSensitiveOrUnboundedText(t *testing.T) {
 		value string
 	}{
 		{"unix path", "/var/lib/loom/private"},
-		{"embedded path", "failed at /home/leonardo/file.txt"},
+		{"embedded path", "failed at /home/operator/file.txt"},
 		{"colon path", "path:/srv/loom"},
 		{"bracketed path", "[/home/user]"},
 		{"parenthesized path", "(/var/lib/loom)"},
 		{"uri", "sftp://user@example/private"},
-		{"windows path", `C:\\Users\\the operator\\secret`},
+		{"windows path", `C:\\Users\\Operator\\secret`},
 		{"UNC path", `\\server\share`},
 		{"embedded UNC path", `source:(\\server\share)`},
 		{"control", "failed\nstack trace"},

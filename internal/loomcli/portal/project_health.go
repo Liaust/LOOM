@@ -9,13 +9,11 @@ import (
 	"time"
 
 	"loom.local/loom/internal/automation"
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/jobs"
 	"loom.local/loom/internal/projectcontracts"
 	"loom.local/loom/internal/projectdoctor"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/projectwatch"
-	"loom.local/loom/internal/routing"
 )
 
 const projectHealthDispatcherLagAfter = 30 * time.Second
@@ -27,9 +25,6 @@ type projectAutomationHealth struct {
 	BackendAnalysis     *projectdoctor.BackendAnalysisResult
 	Plan                *projectcontracts.ProjectPlan
 	Report              *projectcontracts.ValidationReport
-	Providers           []capabilities.ProviderListItem
-	Capabilities        []capabilities.CapabilityListItem
-	RuntimeBindings     []capabilities.RuntimeBindingInspection
 	Schedules           []automation.Schedule
 	DirectEndpoints     []automation.DirectEventEndpoint
 	DirectEvents        []automation.DirectEvent
@@ -37,7 +32,6 @@ type projectAutomationHealth struct {
 	InvocationFailures  []automation.Invocation
 	Jobs                []jobs.Job
 	FailedJobs          []jobs.Job
-	CapabilityCalls     []routing.CapabilityCall
 	SyncStatus          *projectwatch.ProjectSyncStatus
 	BackupStatus        *projectwatch.ProjectBackupStatus
 	PartialErrors       []string
@@ -111,17 +105,6 @@ func (e ActionExecutor) collectProjectAutomationHealth(ctx context.Context, ref 
 		analysis := envelope.Data
 		health.BackendAnalysis = &analysis
 	}
-	if envelope, err := e.Client.ListProviders(ctx, e.CorrelationID, capabilities.ProviderFilter{ProjectRef: projectRef, Limit: 100}); err != nil {
-		addPartial("providers", err)
-	} else {
-		health.Providers = envelope.Data
-	}
-	if envelope, err := e.Client.ListCapabilities(ctx, e.CorrelationID, capabilities.CapabilityFilter{ProjectRef: projectRef, Limit: 200}); err != nil {
-		addPartial("capabilities", err)
-	} else {
-		health.Capabilities = envelope.Data
-	}
-	health.RuntimeBindings = collectProjectRuntimeBindingsForHealth(ctx, e.Client, e.CorrelationID, health.Providers, addPartial)
 	if envelope, err := e.Client.ListSchedules(ctx, e.CorrelationID, automation.ScheduleFilter{ProjectRef: projectRef, Limit: 50}); err != nil {
 		addPartial("schedules", err)
 	} else {
@@ -157,14 +140,6 @@ func (e ActionExecutor) collectProjectAutomationHealth(ctx context.Context, ref 
 	} else {
 		health.FailedJobs = envelope.Data
 	}
-	scopeRef := firstNonEmpty(health.Project.ProjectScopeKey, health.Detail.Project.Project.ProjectScopeKey)
-	if scopeRef != "" {
-		if envelope, err := e.Client.ListCapabilityCalls(ctx, e.CorrelationID, routing.CapabilityCallFilter{ScopeRef: scopeRef, Limit: 50}); err != nil {
-			addPartial("capability_calls", err)
-		} else {
-			health.CapabilityCalls = envelope.Data
-		}
-	}
 	if envelope, err := e.Client.GetProjectSyncStatus(ctx, e.CorrelationID, projectRef); err != nil {
 		addPartial("sync_status", err)
 	} else {
@@ -180,41 +155,13 @@ func (e ActionExecutor) collectProjectAutomationHealth(ctx context.Context, ref 
 	return health
 }
 
-func collectProjectRuntimeBindingsForHealth(ctx context.Context, client Client, correlationID string, providers []capabilities.ProviderListItem, addPartial func(string, error)) []capabilities.RuntimeBindingInspection {
-	bindings := []capabilities.RuntimeBindingInspection{}
-	seen := map[string]bool{}
-	for _, provider := range providers {
-		ref := firstNonEmpty(provider.Provider.CompactAddress, provider.Provider.ProviderID, provider.Provider.ProviderKey)
-		if ref == "" {
-			continue
-		}
-		envelope, err := client.ListRuntimeBindings(ctx, correlationID, capabilities.RuntimeBindingFilter{ProviderRef: ref, Limit: 50})
-		if err != nil {
-			addPartial("runtime_bindings", err)
-			continue
-		}
-		for _, binding := range envelope.Data {
-			id := firstNonEmpty(binding.Binding.RuntimeBindingID, binding.Endpoint.CompactAddress+":"+binding.Binding.RuntimeKind)
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
-			bindings = append(bindings, binding)
-		}
-	}
-	return bindings
-}
-
 func projectAutomationHealthFields(health projectAutomationHealth) []ActionResultField {
 	contractStatus, contractDetail := projectContractHealth(health)
-	capStatus, capDetail := projectCapabilityHealth(health.Capabilities)
-	runtimeStatus, runtimeDetail := projectRuntimeHealth(health.Capabilities, health.RuntimeBindings)
 	credentialStatus, credentialDetail := projectCredentialHealth(health)
 	scheduleStatus, scheduleDetail := projectScheduleHealth(health.Schedules)
 	endpointStatus, endpointDetail := projectDirectEndpointHealth(health.DirectEndpoints)
 	invocationStatus, invocationDetail := projectInvocationHealth(health.Invocations, health.InvocationFailures)
 	jobStatus, jobDetail := projectJobHealth(health.Jobs, health.FailedJobs)
-	callStatus, callDetail := projectCapabilityCallHealth(health.CapabilityCalls)
 	dispatcherStatus, dispatcherDetail := projectDispatcherLagHealth(health.Invocations)
 	syncStatus, syncDetail := projectSyncHealth(health.SyncStatus)
 	backupStatus, backupDetail := projectBackupHealth(health.BackupStatus)
@@ -228,14 +175,11 @@ func projectAutomationHealthFields(health projectAutomationHealth) []ActionResul
 		{Label: "Overall", Value: healthValue(overall, projectAutomationHealthSummary(health))},
 		{Label: "Contract", Value: healthValue(contractStatus, contractDetail)},
 		{Label: "Activation", Value: healthValue(projectActivationHealthStatus(health.Detail), projectActivationHealthDetail(health.Detail))},
-		{Label: "Target Capabilities", Value: healthValue(capStatus, capDetail)},
-		{Label: "Runtime Bindings", Value: healthValue(runtimeStatus, runtimeDetail)},
 		{Label: "Credentials", Value: healthValue(credentialStatus, credentialDetail)},
 		{Label: "Schedules", Value: healthValue(scheduleStatus, scheduleDetail)},
 		{Label: "Direct Events", Value: healthValue(endpointStatus, endpointDetail)},
 		{Label: "Invocations", Value: healthValue(invocationStatus, invocationDetail)},
 		{Label: "Jobs", Value: healthValue(jobStatus, jobDetail)},
-		{Label: "Capability Calls", Value: healthValue(callStatus, callDetail)},
 		{Label: "Dispatcher", Value: healthValue(dispatcherStatus, dispatcherDetail)},
 		{Label: "Sync", Value: healthValue(syncStatus, syncDetail)},
 		{Label: "Backup", Value: healthValue(backupStatus, backupDetail)},
@@ -282,14 +226,11 @@ func projectAutomationHealthOverall(health projectAutomationHealth) string {
 		statuses = append(statuses, status)
 	}
 	add(projectContractHealth(health))
-	add(projectCapabilityHealth(health.Capabilities))
-	add(projectRuntimeHealth(health.Capabilities, health.RuntimeBindings))
 	add(projectCredentialHealth(health))
 	add(projectScheduleHealth(health.Schedules))
 	add(projectDirectEndpointHealth(health.DirectEndpoints))
 	add(projectInvocationHealth(health.Invocations, health.InvocationFailures))
 	add(projectJobHealth(health.Jobs, health.FailedJobs))
-	add(projectCapabilityCallHealth(health.CapabilityCalls))
 	add(projectDispatcherLagHealth(health.Invocations))
 	add(projectSyncHealth(health.SyncStatus))
 	add(projectBackupHealth(health.BackupStatus))
@@ -300,7 +241,7 @@ func projectAutomationHealthOverall(health projectAutomationHealth) string {
 }
 
 func projectAutomationHealthSummary(health projectAutomationHealth) string {
-	return fmt.Sprintf("%d capabilities, %d schedules, %d endpoints, %d jobs", len(health.Capabilities), len(health.Schedules), len(health.DirectEndpoints), len(health.Jobs))
+	return fmt.Sprintf("%d schedules, %d endpoints, %d jobs", len(health.Schedules), len(health.DirectEndpoints), len(health.Jobs))
 }
 
 func projectContractHealth(health projectAutomationHealth) (string, string) {
@@ -384,47 +325,6 @@ func projectActivationHealthDetail(detail projects.ProjectRegistrationDetail) st
 		return "not registered"
 	}
 	return firstNonEmpty(detail.Registration.ActivationStatus, detail.Registration.RegistrationStatus, "-")
-}
-
-func projectCapabilityHealth(items []capabilities.CapabilityListItem) (string, string) {
-	if len(items) == 0 {
-		return "blocked", "no project capabilities returned"
-	}
-	active, disabled, failed := countCapabilityStatuses(items)
-	switch {
-	case active == 0:
-		return "blocked", fmt.Sprintf("0 active of %d capabilities", len(items))
-	case disabled+failed > 0:
-		return "warning", fmt.Sprintf("%d active, %d disabled/failed", active, disabled+failed)
-	default:
-		return "ok", fmt.Sprintf("%d active", active)
-	}
-}
-
-func projectRuntimeHealth(capabilityItems []capabilities.CapabilityListItem, bindings []capabilities.RuntimeBindingInspection) (string, string) {
-	if len(capabilityItems) == 0 {
-		return "blocked", "no target capabilities"
-	}
-	if len(bindings) == 0 {
-		return "blocked", "no runtime bindings returned"
-	}
-	active := 0
-	disabled := 0
-	for _, binding := range bindings {
-		switch strings.ToLower(binding.Binding.Status) {
-		case capabilities.RuntimeBindingStatusActive:
-			active++
-		case capabilities.RuntimeBindingStatusDisabled, capabilities.RuntimeBindingStatusRevoked:
-			disabled++
-		}
-	}
-	if active == 0 {
-		return "blocked", fmt.Sprintf("0 active of %d runtime bindings", len(bindings))
-	}
-	if disabled > 0 {
-		return "warning", fmt.Sprintf("%d active, %d disabled", active, disabled)
-	}
-	return "ok", fmt.Sprintf("%d active", active)
 }
 
 func projectCredentialHealth(health projectAutomationHealth) (string, string) {
@@ -527,32 +427,6 @@ func projectJobHealth(recent []jobs.Job, failedJobs []jobs.Job) (string, string)
 	}
 	if running+queued > 0 {
 		return "warning", fmt.Sprintf("%d running, %d queued, %d completed", running, queued, completed)
-	}
-	return "ok", fmt.Sprintf("%d completed", completed)
-}
-
-func projectCapabilityCallHealth(calls []routing.CapabilityCall) (string, string) {
-	if len(calls) == 0 {
-		return "ok", "no recent capability calls"
-	}
-	failed := 0
-	active := 0
-	completed := 0
-	for _, call := range calls {
-		switch call.Status {
-		case routing.CapabilityCallStatusCompleted:
-			completed++
-		case routing.CapabilityCallStatusFailed, routing.CapabilityCallStatusCancelled:
-			failed++
-		case routing.CapabilityCallStatusPlanned, routing.CapabilityCallStatusAuthorized, routing.CapabilityCallStatusDispatched, routing.CapabilityCallStatusExecuting, routing.CapabilityCallStatusApprovalRequired:
-			active++
-		}
-	}
-	if failed > 0 {
-		return "blocked", fmt.Sprintf("%d failed, %d active, %d completed", failed, active, completed)
-	}
-	if active > 0 {
-		return "warning", fmt.Sprintf("%d active, %d completed", active, completed)
 	}
 	return "ok", fmt.Sprintf("%d completed", completed)
 }
@@ -686,20 +560,6 @@ func projectCredentialPolicyStatus(plan *projectcontracts.ProjectPlan, required 
 		}
 	}
 	return "missing"
-}
-
-func countCapabilityStatuses(items []capabilities.CapabilityListItem) (active int, disabled int, failed int) {
-	for _, item := range items {
-		switch strings.ToLower(item.Status) {
-		case capabilities.EndpointStatusActive:
-			active++
-		case capabilities.EndpointStatusDisabled, capabilities.EndpointStatusRevoked:
-			disabled++
-		case "failed", "error":
-			failed++
-		}
-	}
-	return active, disabled, failed
 }
 
 func countByStatus[T any](items []T, statusFn func(T) string, status string) int {

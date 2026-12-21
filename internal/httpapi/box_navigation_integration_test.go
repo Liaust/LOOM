@@ -19,10 +19,7 @@ import (
 	"time"
 
 	"loom.local/loom/internal/boxregistry"
-	"loom.local/loom/internal/idempotency"
 	"loom.local/loom/internal/projects"
-	"loom.local/loom/internal/projectstate"
-	"loom.local/loom/internal/requestctx"
 	"loom.local/loom/internal/serviceregistry"
 	"loom.local/loom/internal/workspacefiles"
 )
@@ -211,66 +208,5 @@ func TestBoxNavigationCatalogConsumesBoundSelectorsWithoutBroadening(t *testing.
 	server.handleFileLinks(out, request)
 	if out.Code != http.StatusForbidden {
 		t.Fatal("catalog selector was rejected or widened", out.Code, out.Body.String())
-	}
-}
-
-func TestBoxProvenanceSyncWiresRegisteredArchivedHome(t *testing.T) {
-	projectID := "project_01ARZ3NDEKTSV4RRFFQ69G5FAV"
-	for _, inSelection := range []bool{true, false} {
-		db, query := newHTTPStorageFakeDB(t)
-		source := &provenanceProjectSourceStub{source: projectstate.ProvenanceProjectSource{Projection: projectstate.ProjectProjection{Project: projectstate.ProjectIdentityProjection{ProjectID: projectID}}}}
-		transport := &provenanceTransportStub{}
-		resolve := func(_ context.Context, cid string) (requestctx.Context, error) {
-			return requestctx.Context{ActorID: "actor_authenticated", OriginNodeID: "node_authenticated", CorrelationID: cid}, nil
-		}
-		server := NewServer(Services{DB: db, Projects: projects.NewService(db), Provenance: transport, ProvenanceAuthorizer: &provenanceAuthorizerStub{}, Idempotency: &provenanceIdempotencyStub{}, ProvenanceRequestResolver: resolve,
-			ProjectRepos: ProjectRepositoryServices{Provenance: source, RepositoryState: &provenanceRepositoryProjectorStub{}, Authorizer: &provenanceProjectReadAuthorizerStub{projectID: projectID}, RequestResolver: resolve},
-		}, slog.Default())
-		if inSelection {
-			query.expect("p.metadata->>'home_box_id'", nil, registeredBoxProjectRow(projectID, "box_company", "archived"))
-		} else {
-			query.expect("p.metadata->>'home_box_id'", nil)
-		}
-		r := httptest.NewRequest(http.MethodPost, "/v1/provenance/projects/archived/sync", strings.NewReader(`{}`)).WithContext(navigationBoxContext("box_company"))
-		r.Header.Set(idempotency.Header, "scoped-sync")
-		out := httptest.NewRecorder()
-		server.handleProvenanceProjectProjection(out, r)
-		if inSelection {
-			if out.Code != 200 || transport.repoSyncInput.HomeBoxID != "box_company" {
-				t.Fatal(out.Code, out.Body.String(), transport.repoSyncInput)
-			}
-		} else if out.Code != 409 || transport.repoSyncInput.Project.Project.ProjectID != "" || !strings.Contains(out.Body.String(), "provenance.box_selection_mismatch") {
-			t.Fatal("unknown scoped sync continued", out.Code, out.Body.String())
-		}
-		query.requireDone()
-		_ = db.Close()
-	}
-}
-
-func TestBoxProvenanceExactContextAcceptsOnlyBoundSelectors(t *testing.T) {
-	transport := &projectContextTransport{provenanceTransportStub: &provenanceTransportStub{}}
-	server := NewServer(Services{Provenance: transport, ProvenanceAuthorizer: &provenanceAuthorizerStub{},
-		ProvenanceRequestResolver: func(_ context.Context, cid string) (requestctx.Context, error) {
-			return requestctx.Context{ActorID: "actor_authenticated", OriginNodeID: "node_authenticated", CorrelationID: cid}, nil
-		},
-	}, slog.Default())
-	path := "/v1/provenance/projects/project_01ARZ3NDEKTSV4RRFFQ69G5FAV?box_id=box_company"
-	for _, scoped := range []bool{false, true} {
-		r := httptest.NewRequest(http.MethodGet, path, nil)
-		if scoped {
-			r = r.WithContext(navigationBoxContext("box_company"))
-		}
-		out := httptest.NewRecorder()
-		server.handleProvenanceProjectContext(out, r)
-		want := 400
-		if scoped {
-			want = 200
-		}
-		if out.Code != want {
-			t.Fatal(scoped, out.Code, out.Body.String())
-		}
-	}
-	if transport.calls != 1 {
-		t.Fatal(transport.calls)
 	}
 }

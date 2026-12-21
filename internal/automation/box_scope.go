@@ -2,7 +2,6 @@ package automation
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 
@@ -88,39 +87,6 @@ func validateScheduleMetadata(ctx context.Context, db queryer, schedule Schedule
 		}
 	}
 	return nil
-}
-
-func guardScheduleEnsure(ctx context.Context, tx *sql.Tx, existing Schedule, normalized *normalizedCreateSchedule) error {
-	args := []any{existing.ScheduleID}
-	var allowed bool
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(`+scheduleBoxPredicate(ctx, &args)+`,false) FROM automation.schedules WHERE schedule_id=$1`, args...).Scan(&allowed); err != nil {
-		return err
-	}
-	if !allowed {
-		return fmt.Errorf("schedule key belongs to work outside selected Box")
-	}
-	if stringValue(existing.ProjectID) != normalized.ProjectID {
-		return fmt.Errorf("schedule key already has different project ownership")
-	}
-	if err := validateScheduleMetadata(ctx, tx, existing, normalized.Metadata); err != nil {
-		return err
-	}
-	var old, incoming map[string]json.RawMessage
-	if err := json.Unmarshal(existing.MetadataJSON, &old); err != nil {
-		return err
-	}
-	if old == nil {
-		old = map[string]json.RawMessage{}
-	}
-	if err := json.Unmarshal(normalized.Metadata, &incoming); err != nil {
-		return err
-	}
-	for key, value := range incoming {
-		old[key] = value
-	}
-	var err error
-	normalized.Metadata, err = json.Marshal(old)
-	return err
 }
 
 func stringValue(value *string) string {

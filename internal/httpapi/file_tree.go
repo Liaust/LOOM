@@ -13,6 +13,7 @@ import (
 
 	"loom.local/loom/internal/notesworkspace"
 	"loom.local/loom/internal/response"
+	"loom.local/loom/internal/workspaceactions"
 )
 
 type fileTreeMoveInput struct {
@@ -41,7 +42,7 @@ func fileTreeSummary(root string, move notesworkspace.TreeMove) map[string]any {
 
 func (s Server) handleFileTreeMove(w http.ResponseWriter, r *http.Request) {
 	cid, _ := requestMeta(r)
-	if trusted, _ := r.Context().Value(localFileTransportKey{}).(bool); !trusted {
+	if !originalFileTransport(r) {
 		s.writeError(w, cid, 403, "files.local_transport_required", "files", "moves", "File operations require the operator Unix socket.", nil)
 		return
 	}
@@ -103,6 +104,27 @@ func (s Server) handleFileTreeMove(w http.ResponseWriter, r *http.Request) {
 			response.WriteJSON(w, 200, response.Success(cid, fileTreeSummary(input.Root, old)))
 			return
 		}
+	}
+	absoluteFrom, err := s.services.Files.RetainedTarget(input.Root, input.From)
+	if err != nil {
+		s.writeFileError(w, cid, err)
+		return
+	}
+	absoluteTo, err := s.services.Files.RetainedTarget(input.Root, input.To)
+	if err != nil {
+		s.writeFileError(w, cid, err)
+		return
+	}
+	related, err := workspaceactions.RelatedProjects(ctx, s.services.DB, absoluteFrom, absoluteTo)
+	if err != nil {
+		s.writeError(w, cid, 409, "files.move_unavailable", "files", "moves", "The current project locations could not be verified.", nil)
+		return
+	}
+	if review := workspaceactions.Classify(workspaceactions.Input{
+		Action: "move", Root: input.Root, Path: input.From, ToRoot: input.Root, ToPath: input.To,
+	}, absoluteFrom, absoluteTo, related); !review.Ordinary {
+		s.writeError(w, cid, 409, "files.move_unavailable", "files", "moves", review.Message, nil)
+		return
 	}
 	owner, collection, from, e := s.desktopSource(ctx, input.Root, input.From)
 	if e != nil {

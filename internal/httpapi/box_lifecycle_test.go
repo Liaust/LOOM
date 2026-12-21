@@ -37,20 +37,10 @@ type boxLifecycleArchiveFake struct {
 	boxID, receiptBoxID string
 }
 
-func (f *boxLifecycleArchiveFake) ReviewArchivePlan(ctx context.Context, in storagearchive.WorkspaceArchivePlanInput) (storagearchive.WorkspaceMovePlanReview, error) {
-	review, err := f.workspaceArchiveHTTPServiceFake.ReviewArchivePlan(ctx, in)
-	review.BoxID = f.boxID
-	return review, err
-}
-func (f *boxLifecycleArchiveFake) ReviewRestorePlan(ctx context.Context, in storagearchive.WorkspaceRestorePlanInput) (storagearchive.WorkspaceMovePlanReview, error) {
-	review, err := f.workspaceArchiveHTTPServiceFake.ReviewRestorePlan(ctx, in)
-	review.BoxID = f.boxID
-	return review, err
-}
-func (f *boxLifecycleArchiveFake) ReplanReviewed(ctx context.Context, in storagearchive.WorkspaceMovePlanReview) (storagearchive.WorkspaceArchivePlan, error) {
-	plan, err := f.workspaceArchiveHTTPServiceFake.ReplanReviewed(ctx, in)
-	plan.BoxID = f.boxID
-	return plan, err
+func (f *boxLifecycleArchiveFake) InspectReviewedOperation(ctx context.Context, review storagearchive.WorkspaceMovePlanReview) (storagearchive.WorkspaceArchiveInspection, error) {
+	inspection, err := f.workspaceArchiveHTTPServiceFake.InspectReviewedOperation(ctx, review)
+	inspection.Operation.BoxID, inspection.Plan.BoxID = f.boxID, f.boxID
+	return inspection, err
 }
 func (f *boxLifecycleArchiveFake) InspectOperation(ctx context.Context, id string) (storagearchive.WorkspaceArchiveInspection, error) {
 	inspection, err := f.workspaceArchiveHTTPServiceFake.InspectOperation(ctx, id)
@@ -62,7 +52,7 @@ func (f *boxLifecycleArchiveFake) InspectOperation(ctx context.Context, id strin
 }
 
 func TestBoxLifecycleArchiveDispatchUsesSelectedOwnerForEveryRoute(t *testing.T) {
-	for _, action := range []string{"plan", "apply", "inspect", "recover", "restore-plan", "restore-apply"} {
+	for _, action := range []string{"apply", "inspect", "recover", "restore-apply"} {
 		t.Run(action, func(t *testing.T) {
 			primary, company := &workspaceArchiveHTTPServiceFake{}, &boxLifecycleArchiveFake{boxID: "box_company"}
 			s := workspaceArchiveTestServer(primary, &workspaceArchiveAuthorizerFake{})
@@ -70,10 +60,6 @@ func TestBoxLifecycleArchiveDispatchUsesSelectedOwnerForEveryRoute(t *testing.T)
 			s.services.BoxWorkspaceArchives = map[string]WorkspaceArchiveLifecycleService{"box_company": company}
 			method, query, body := http.MethodPost, "?box_id=box_company", any(nil)
 			switch action {
-			case "plan":
-				body = storagearchive.WorkspaceArchivePlanRequest{Kind: storagearchive.WorkspaceKindTopic, Slug: "topic-one", ObjectID: "topic_object", Reason: "archive"}
-			case "restore-plan":
-				body = storagearchive.WorkspaceRestorePlanRequest{ArchiveOperationID: workspaceHTTPArchive, Reason: "restore"}
 			case "inspect":
 				method, query = http.MethodGet, query+"&operation_id="+workspaceHTTPOperation
 			case "recover":
@@ -90,7 +76,7 @@ func TestBoxLifecycleArchiveDispatchUsesSelectedOwnerForEveryRoute(t *testing.T)
 			payload, _ := json.Marshal(body)
 			w := httptest.NewRecorder()
 			s.Handler().ServeHTTP(w, httptest.NewRequest(method, "/v1/storage/workspace-archive/"+action+query, bytes.NewReader(payload)))
-			if w.Code != http.StatusOK || primary.archivePlanActor != "" || primary.restorePlanActor != "" || primary.replanCalls+primary.applyCalls+primary.inspectCalls+primary.recoverCalls != 0 {
+			if w.Code != http.StatusOK || primary.reviewCalls+primary.inspectCalls+primary.recoverCalls != 0 || company.reviewCalls+company.inspectCalls == 0 {
 				t.Fatalf("dispatch status=%d primary=%+v company=%+v body=%s", w.Code, primary, company, w.Body.String())
 			}
 		})
@@ -104,8 +90,8 @@ func TestBoxLifecycleSelectionAndUnavailableOwnersNeverFallBack(t *testing.T) {
 			s := workspaceArchiveTestServer(primary, &workspaceArchiveAuthorizerFake{})
 			s.services.Boxes = lifecycleTestCatalog()
 			w := httptest.NewRecorder()
-			s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/storage/workspace-archive/plan?"+query, strings.NewReader(`{"kind":"topic","object_id":"topic_object","slug":"topic-one","reason":"archive"}`)))
-			if w.Code < 400 || primary.archivePlanActor != "" {
+			s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/storage/workspace-archive/inspect?operation_id="+workspaceHTTPOperation+"&"+query, nil))
+			if w.Code < 400 || primary.inspectCalls != 0 {
 				t.Fatalf("fallback: %d %s", w.Code, w.Body.String())
 			}
 		})
@@ -192,7 +178,7 @@ func TestBoxLifecycleWorkspacePathJSONRejectsForeignRootsAndStorageNamespace(t *
 	s.services.Boxes = lifecycleTestCatalog()
 	s.services.Files = &workspacefiles.Service{}
 	s.services.BoxWorkspacePaths = map[string]*storagearchive.WorkspacePathService{"box_company": {Roots: lifecycleTestRoots(s.services.Boxes.Boxes[1])}}
-	for _, body := range []string{
+	for index, body := range []string{
 		`{"action":"plan","kind":"retain_child","from_root":"box:box_company","to_root":"storage","from":"Projects/one/child","to":"Boxes/other/Projects/child"}`,
 		`{"action":"plan","kind":"relocate_project","from_root":"box:box_company","to_root":"box","from":"Projects/one","to":"Projects/two"}`,
 		`{"action":"plan","kind":"relocate_project","from_root":"box","to_root":"box:box_company","from":"Projects/one","to":"Projects/two"}`,
@@ -201,7 +187,11 @@ func TestBoxLifecycleWorkspacePathJSONRejectsForeignRootsAndStorageNamespace(t *
 		r = r.WithContext(context.WithValue(r.Context(), localFileTransportKey{}, true))
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
-		if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), "workspace_archive.invalid_request") {
+		want := http.StatusBadRequest
+		if index == 0 {
+			want = http.StatusGone
+		}
+		if w.Code != want || strings.Contains(w.Body.String(), "workspace_archive.invalid_request") {
 			t.Fatalf("additive root decoding or namespace check failed: %d %s", w.Code, w.Body.String())
 		}
 	}
@@ -237,7 +227,7 @@ func TestBoxLifecycleProjectPhysicalDispatchKeepsConcreteOptionalMethods(t *test
 	}); !ok {
 		t.Fatal("concrete reactivation method lost")
 	}
-	for _, action := range []string{"plan", "apply", "recover", "reactivate", "retire-plan", "retire-apply"} {
+	for _, action := range []string{"apply", "recover", "reactivate"} {
 		r := httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive/"+action+"?box_id="+company.ID, strings.NewReader(`{}`))
 		w := httptest.NewRecorder()
 		s.handleProjectPhysicalArchive(w, r, "test", storagearchive.WorkspaceOperationArchive, action)
@@ -245,7 +235,7 @@ func TestBoxLifecycleProjectPhysicalDispatchKeepsConcreteOptionalMethods(t *test
 			t.Fatalf("wrong project owner action=%s status=%d calls=%d", action, w.Code, primary.calls)
 		}
 	}
-	if companyProjects.calls != 6 {
+	if companyProjects.calls != 3 {
 		t.Fatal("bound owner was not used for every route", companyProjects.calls)
 	}
 }
@@ -255,9 +245,9 @@ func TestBoxLifecycleProjectPhysicalUnavailableAndBroadSelectionsRefuseBeforeDef
 		primary := &projectPhysicalHTTPFake{}
 		s := projectHTTPServer(primary, &projectHTTPPolicy{})
 		s.services.Boxes = lifecycleTestCatalog()
-		r := httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive/plan?"+query, strings.NewReader(`{"reason":"archive"}`))
+		r := httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive/recover?"+query, strings.NewReader(`{"reason":"archive"}`))
 		w := httptest.NewRecorder()
-		s.handleProjectPhysicalArchive(w, r, "test", storagearchive.WorkspaceOperationArchive, "plan")
+		s.handleProjectPhysicalArchive(w, r, "test", storagearchive.WorkspaceOperationArchive, "recover")
 		if w.Code < 400 || primary.calls != 0 {
 			t.Fatalf("default owner reached for %s: %d %s", query, w.Code, w.Body.String())
 		}
@@ -269,8 +259,8 @@ func TestBoxLifecycleRegisteredPrimaryKeepsLegacyDefaultArchiveOwner(t *testing.
 	s := workspaceArchiveTestServer(primary, &workspaceArchiveAuthorizerFake{})
 	s.services.Boxes = lifecycleTestCatalog()
 	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/storage/workspace-archive/plan?box_id=box_personal", strings.NewReader(`{"kind":"topic","object_id":"topic_object","slug":"topic-one","reason":"archive"}`)))
-	if w.Code != http.StatusOK || primary.archivePlanActor != workspaceHTTPActorID {
+	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/storage/workspace-archive/inspect?box_id=box_personal&operation_id="+workspaceHTTPOperation, nil))
+	if w.Code != http.StatusOK || primary.inspectCalls != 1 {
 		t.Fatalf("legacy primary owner refused: %d %s", w.Code, w.Body.String())
 	}
 }

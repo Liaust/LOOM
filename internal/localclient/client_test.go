@@ -6,9 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"loom.local/loom/internal/automation"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,7 +17,6 @@ import (
 	"loom.local/loom/internal/backupcontracts"
 	"loom.local/loom/internal/backupcoverage"
 	"loom.local/loom/internal/box"
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/cloudstorage"
 	"loom.local/loom/internal/correlation"
 	loomerrors "loom.local/loom/internal/errors"
@@ -38,7 +35,6 @@ import (
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/projectwatch"
 	"loom.local/loom/internal/response"
-	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/serviceregistry"
 	"loom.local/loom/internal/storagearchive"
 	"loom.local/loom/internal/storagecatalog"
@@ -383,6 +379,24 @@ func TestCompactMaintenanceDatabaseSendsReviewedPlanFields(t *testing.T) {
 	}
 	if envelope.Data.PlanHash != "sha256:test" || !envelope.Data.DryRun {
 		t.Fatalf("unexpected response: %#v", envelope.Data)
+	}
+}
+
+func TestCompactMaintenanceDatabaseCannotConfirmAgainstOlderDaemon(t *testing.T) {
+	client := Client{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var legacy struct {
+			DryRun  bool `json:"dry_run"`
+			Confirm bool `json:"confirm"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&legacy); err != nil || !legacy.DryRun || legacy.Confirm {
+			t.Fatalf("unsafe legacy request: %+v (%v)", legacy, err)
+		}
+		return okEnvelope(`{"status":"planned","dry_run":true}`), nil
+	})}}
+	if _, err := client.CompactMaintenanceDatabase(t.Context(), "", maintenance.DatabaseCompactInput{
+		Confirm: true, Plan: json.RawMessage(`{"status":"planned"}`),
+	}); err == nil {
+		t.Fatal("legacy preview was accepted as current plan verification")
 	}
 }
 
@@ -843,135 +857,31 @@ func TestProtectedFolderLifecycleMethodsUseDaemonEndpoints(t *testing.T) {
 	}
 }
 
-func TestListProvidersEncodesProjectFilter(t *testing.T) {
-	client := Client{
-		client: &http.Client{
-			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if req.Method != http.MethodGet {
-					t.Fatalf("method = %s, want GET", req.Method)
-				}
-				if req.URL.Path != "/v1/providers" {
-					t.Fatalf("path = %q, want /v1/providers", req.URL.Path)
-				}
-				query := req.URL.Query()
-				wants := map[string]string{
-					"limit":   "25",
-					"node":    "main",
-					"scope":   "project/connector-smoke",
-					"project": "connector-smoke",
-					"type":    "connector",
-					"status":  "active",
-				}
-				for key, want := range wants {
-					if got := query.Get(key); got != want {
-						t.Fatalf("query %s = %q, want %q", key, got, want)
-					}
-				}
-				return okEnvelope(`[]`), nil
-			}),
-		},
-	}
-
-	_, err := client.ListProviders(context.Background(), "corr_test", capabilities.ProviderFilter{
-		Limit:        25,
-		NodeRef:      "main",
-		ScopeRef:     "project/connector-smoke",
-		ProjectRef:   "connector-smoke",
-		ProviderType: "connector",
-		Status:       "active",
-	})
-	if err != nil {
-		t.Fatalf("ListProviders returned error: %v", err)
-	}
-}
-
-func TestServiceClientMethodsAreTypedAndBounded(t *testing.T) {
-	requests := 0
+func TestServiceClientReadsObservations(t *testing.T) {
 	client := Client{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		requests++
-		switch requests {
-		case 1:
-			if req.Method != http.MethodGet || req.URL.Path != "/v1/services" || req.URL.Query().Get("project") != "example" || req.URL.Query().Get("status") != "active" {
-				t.Fatalf("list request: %s %s?%s", req.Method, req.URL.Path, req.URL.RawQuery)
+		if req.Method != http.MethodGet {
+			t.Fatalf("unexpected method %s", req.Method)
+		}
+		switch req.URL.Path {
+		case "/v1/services":
+			if req.URL.Query().Get("project") != "example" || req.URL.Query().Get("status") != "active" {
+				t.Fatalf("unscoped list request %s", req.URL.RawQuery)
 			}
 			return okEnvelope(`[]`), nil
-		case 2:
-			if req.Method != http.MethodPost || req.URL.Path != "/v1/services/macbook@example/logs" {
-				t.Fatalf("operation request: %s %s", req.Method, req.URL.Path)
-			}
-			var input map[string]any
-			if err := json.NewDecoder(req.Body).Decode(&input); err != nil || input["lines"] != float64(20) {
-				t.Fatalf("operation input: %#v %v", input, err)
-			}
-			return okEnvelope(`{"capability_call":{"capability_call_id":"capability_call_test"},"status":"dispatched"}`), nil
+		case "/v1/services/macbook@example":
+			return okEnvelope(`{"display_name":"Example","process_state":"running"}`), nil
 		default:
-			t.Fatalf("unexpected request")
+			t.Fatalf("unexpected request %s", req.URL.Path)
 			return nil, nil
 		}
 	})}}
-	if _, err := client.ListServices(context.Background(), "corr", serviceregistry.ServiceFilter{ProjectRef: "example", RegistryState: serviceregistry.ProviderStateActive}); err != nil {
+	ctx := t.Context()
+	if _, err := client.ListServices(ctx, "corr", serviceregistry.ServiceFilter{ProjectRef: "example", RegistryState: serviceregistry.ProviderStateActive}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.OperateService(context.Background(), "corr", "macbook@example", serviceregistry.OperationLogs, map[string]any{"lines": 20}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestListCapabilitiesEncodesFilters(t *testing.T) {
-	client := Client{
-		client: &http.Client{
-			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if req.Method != http.MethodGet {
-					t.Fatalf("method = %s, want GET", req.Method)
-				}
-				if req.URL.Path != "/v1/capabilities" {
-					t.Fatalf("path = %q, want /v1/capabilities", req.URL.Path)
-				}
-				query := req.URL.Query()
-				wants := map[string]string{
-					"limit":               "17",
-					"provider":            "main@system",
-					"class":               "system.status.read",
-					"node":                "main",
-					"scope":               "system",
-					"project":             "connector-smoke",
-					"form":                "query",
-					"status":              "active",
-					"risk":                "low",
-					"authorization_level": "1",
-				}
-				for key, want := range wants {
-					if got := query.Get(key); got != want {
-						t.Fatalf("query %s = %q, want %q", key, got, want)
-					}
-				}
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body: io.NopCloser(bytes.NewBufferString(`{
-						"ok": true,
-						"data": [],
-						"meta": {"correlation_id": "corr_test", "generated_at": "2026-05-05T00:00:00Z"}
-					}`)),
-				}, nil
-			}),
-		},
-	}
-
-	_, err := client.ListCapabilities(context.Background(), "corr_test", capabilities.CapabilityFilter{
-		Limit:              17,
-		ProviderRef:        "main@system",
-		ClassRef:           "system.status.read",
-		NodeRef:            "main",
-		ScopeRef:           "system",
-		ProjectRef:         "connector-smoke",
-		Form:               "query",
-		Status:             "active",
-		Risk:               "low",
-		AuthorizationLevel: 1,
-	})
-	if err != nil {
-		t.Fatalf("ListCapabilities returned error: %v", err)
+	got, err := client.GetService(ctx, "corr", "macbook@example")
+	if err != nil || got.Data.ProcessState != serviceregistry.ProcessStateRunning {
+		t.Fatalf("retained observation=%+v err=%v", got.Data, err)
 	}
 }
 
@@ -1370,103 +1280,8 @@ func TestSyncListValuesEncodeProject(t *testing.T) {
 	}
 }
 
-func TestRuntimeBindingClientMethods(t *testing.T) {
-	var sawList, sawRegister, sawInspect, sawValidate, sawTest bool
-	client := Client{
-		client: &http.Client{
-			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				switch {
-				case req.Method == http.MethodGet && req.URL.Path == "/v1/capability-runtime-bindings":
-					sawList = true
-					query := req.URL.Query()
-					wants := map[string]string{
-						"limit":            "11",
-						"capability":       "main@system.status.read",
-						"endpoint_version": "endpv_test",
-						"provider":         "main@system",
-						"runtime_kind":     "script",
-						"status":           "active",
-					}
-					for key, want := range wants {
-						if got := query.Get(key); got != want {
-							t.Fatalf("query %s = %q, want %q", key, got, want)
-						}
-					}
-					return okEnvelope(`[]`), nil
-				case req.Method == http.MethodPost && req.URL.Path == "/v1/capability-runtime-bindings":
-					sawRegister = true
-					var input capabilities.RegisterRuntimeBindingInput
-					if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
-						t.Fatalf("decode register body: %v", err)
-					}
-					if input.EndpointVersionRef != "endpv_test" || input.RuntimeKind != capabilities.RuntimeKindScript {
-						t.Fatalf("unexpected register body: %#v", input)
-					}
-					return okEnvelope(`{}`), nil
-				case req.Method == http.MethodGet && req.URL.Path == "/v1/capability-runtime-bindings/runtime_binding_test":
-					sawInspect = true
-					return okEnvelope(`{}`), nil
-				case req.Method == http.MethodGet && req.URL.Path == "/v1/capability-runtime-bindings/runtime_binding_test/validate":
-					sawValidate = true
-					return okEnvelope(`{}`), nil
-				case req.Method == http.MethodPost && req.URL.Path == "/v1/capability-runtime-bindings/runtime_binding_test/test":
-					sawTest = true
-					var input routing.RuntimeBindingTestInput
-					if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
-						t.Fatalf("decode runtime binding test body: %v", err)
-					}
-					if !input.AllowInactive || string(input.Input) != `{"ok":true}` {
-						t.Fatalf("unexpected runtime binding test body: %#v", input)
-					}
-					return okEnvelope(`{}`), nil
-				default:
-					t.Fatalf("unexpected request %s %s", req.Method, req.URL.String())
-				}
-				return nil, nil
-			}),
-		},
-	}
-
-	_, err := client.ListRuntimeBindings(context.Background(), "corr_test", capabilities.RuntimeBindingFilter{
-		Limit:              11,
-		CapabilityRef:      "main@system.status.read",
-		EndpointVersionRef: "endpv_test",
-		ProviderRef:        "main@system",
-		RuntimeKind:        capabilities.RuntimeKindScript,
-		Status:             capabilities.RuntimeBindingStatusActive,
-	})
-	if err != nil {
-		t.Fatalf("ListRuntimeBindings returned error: %v", err)
-	}
-	_, err = client.RegisterRuntimeBinding(context.Background(), "corr_test", capabilities.RegisterRuntimeBindingInput{
-		EndpointVersionRef: "endpv_test",
-		RuntimeKind:        capabilities.RuntimeKindScript,
-	})
-	if err != nil {
-		t.Fatalf("RegisterRuntimeBinding returned error: %v", err)
-	}
-	_, err = client.GetRuntimeBinding(context.Background(), "corr_test", "runtime_binding_test")
-	if err != nil {
-		t.Fatalf("GetRuntimeBinding returned error: %v", err)
-	}
-	_, err = client.ValidateRuntimeBinding(context.Background(), "corr_test", "runtime_binding_test")
-	if err != nil {
-		t.Fatalf("ValidateRuntimeBinding returned error: %v", err)
-	}
-	_, err = client.TestRuntimeBinding(context.Background(), "corr_test", "runtime_binding_test", routing.RuntimeBindingTestInput{
-		Input:         json.RawMessage(`{"ok":true}`),
-		AllowInactive: true,
-	})
-	if err != nil {
-		t.Fatalf("TestRuntimeBinding returned error: %v", err)
-	}
-	if !sawList || !sawRegister || !sawInspect || !sawValidate || !sawTest {
-		t.Fatalf("expected all runtime binding paths, saw list=%v register=%v inspect=%v validate=%v test=%v", sawList, sawRegister, sawInspect, sawValidate, sawTest)
-	}
-}
-
 func TestProjectRegistrationClientMethods(t *testing.T) {
-	var sawScaffold, sawAddFacets, sawLayoutMigration, sawAnalyzeBackend, sawRegister, sawRegisterBackend, sawStatus, sawActivate, sawDeactivate, sawArchive, sawArchiveInspect, sawArchiveRestore, sawRuntimeMigration bool
+	var sawScaffold, sawAddFacets, sawLayoutMigration, sawAnalyzeBackend, sawRegister, sawRegisterBackend, sawStatus, sawActivate, sawDeactivate, sawArchiveInspect, sawRuntimeMigration bool
 	client := Client{
 		client: &http.Client{
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -1554,29 +1369,9 @@ func TestProjectRegistrationClientMethods(t *testing.T) {
 						t.Fatalf("unexpected deactivate body: %#v", input)
 					}
 					return okEnvelope(`{"facet":"scripts","dry_run":true}`), nil
-				case req.Method == http.MethodPost && req.URL.Path == "/v1/projects/gmail-automation/archive":
-					sawArchive = true
-					var input storagearchive.ProjectArchiveInput
-					if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
-						t.Fatalf("decode archive body: %v", err)
-					}
-					if input.SourceRef != "macbook/Backups/Projects/gmail-automation/current" || input.TargetPath != "main/Archive/Projects/gmail-automation" || input.Reason != "done" || input.DryRun {
-						t.Fatalf("unexpected archive body: %#v", input)
-					}
-					return okEnvelope(`{"dry_run":false}`), nil
 				case req.Method == http.MethodGet && req.URL.Path == "/v1/projects/gmail-automation/archive/inspect":
 					sawArchiveInspect = true
 					return okEnvelope(`{}`), nil
-				case req.Method == http.MethodPost && req.URL.Path == "/v1/projects/gmail-automation/archive/restore":
-					sawArchiveRestore = true
-					var input storagearchive.ProjectArchiveRestoreInput
-					if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
-						t.Fatalf("decode archive restore body: %v", err)
-					}
-					if input.ToNode != "macbook" || !input.DryRun {
-						t.Fatalf("unexpected archive restore body: %#v", input)
-					}
-					return okEnvelope(`{"dry_run":true}`), nil
 				case req.Method == http.MethodPost && req.URL.Path == "/v1/projects/gmail-automation/archive/migrate-runtime":
 					sawRuntimeMigration = true
 					var input storagearchive.ProjectRuntimeMigrationInput
@@ -1637,24 +1432,14 @@ func TestProjectRegistrationClientMethods(t *testing.T) {
 	if _, err := client.DeactivateProject(context.Background(), "corr_test", "gmail-automation", projects.DeactivateProjectInput{Facet: "scripts", ProjectRoot: "/tmp/gmail-automation", Reason: "test", DryRun: true}); err != nil {
 		t.Fatalf("DeactivateProject returned error: %v", err)
 	}
-	if _, err := client.ArchiveProject(context.Background(), "corr_test", "gmail-automation", storagearchive.ProjectArchiveInput{
-		SourceRef:  "macbook/Backups/Projects/gmail-automation/current",
-		TargetPath: "main/Archive/Projects/gmail-automation",
-		Reason:     "done",
-	}); err != nil {
-		t.Fatalf("ArchiveProject returned error: %v", err)
-	}
 	if _, err := client.InspectProjectArchive(context.Background(), "corr_test", "gmail-automation"); err != nil {
 		t.Fatalf("InspectProjectArchive returned error: %v", err)
-	}
-	if _, err := client.PlanProjectArchiveRestore(context.Background(), "corr_test", "gmail-automation", storagearchive.ProjectArchiveRestoreInput{ToNode: "macbook", DryRun: true}); err != nil {
-		t.Fatalf("PlanProjectArchiveRestore returned error: %v", err)
 	}
 	if _, err := client.PlanProjectRuntimeMigration(context.Background(), "corr_test", "gmail-automation", storagearchive.ProjectRuntimeMigrationInput{ToNode: "main", DryRun: true}); err != nil {
 		t.Fatalf("PlanProjectRuntimeMigration returned error: %v", err)
 	}
-	if !sawScaffold || !sawAddFacets || !sawLayoutMigration || !sawAnalyzeBackend || !sawRegister || !sawRegisterBackend || !sawStatus || !sawActivate || !sawDeactivate || !sawArchive || !sawArchiveInspect || !sawArchiveRestore || !sawRuntimeMigration {
-		t.Fatalf("expected all project registration paths, saw scaffold=%v add_facets=%v layout_migration=%v analyze_backend=%v register=%v register_backend=%v status=%v activate=%v deactivate=%v archive=%v inspect=%v restore=%v runtime_migrate=%v", sawScaffold, sawAddFacets, sawLayoutMigration, sawAnalyzeBackend, sawRegister, sawRegisterBackend, sawStatus, sawActivate, sawDeactivate, sawArchive, sawArchiveInspect, sawArchiveRestore, sawRuntimeMigration)
+	if !sawScaffold || !sawAddFacets || !sawLayoutMigration || !sawAnalyzeBackend || !sawRegister || !sawRegisterBackend || !sawStatus || !sawActivate || !sawDeactivate || !sawArchiveInspect || !sawRuntimeMigration {
+		t.Fatalf("expected all project registration paths, saw scaffold=%v add_facets=%v layout_migration=%v analyze_backend=%v register=%v register_backend=%v status=%v activate=%v deactivate=%v archive_inspect=%v runtime_migrate=%v", sawScaffold, sawAddFacets, sawLayoutMigration, sawAnalyzeBackend, sawRegister, sawRegisterBackend, sawStatus, sawActivate, sawDeactivate, sawArchiveInspect, sawRuntimeMigration)
 	}
 }
 
@@ -1711,182 +1496,6 @@ func TestListPolicyDecisionsEncodesFilters(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("ListPolicyDecisions returned error: %v", err)
-	}
-}
-
-func TestExplainPolicyEncodesRequestBody(t *testing.T) {
-	client := Client{
-		client: &http.Client{
-			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if req.Method != http.MethodPost {
-					t.Fatalf("method = %s, want POST", req.Method)
-				}
-				if req.URL.Path != "/v1/policy/explain" {
-					t.Fatalf("path = %q, want /v1/policy/explain", req.URL.Path)
-				}
-				var input policy.DecisionInput
-				if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
-					t.Fatalf("decode request body: %v", err)
-				}
-				if input.Operation != "capability:main@script-runner.script.run" {
-					t.Fatalf("operation = %q", input.Operation)
-				}
-				if input.ActorRef != "agent:dev-low" {
-					t.Fatalf("actor_ref = %q", input.ActorRef)
-				}
-				if !input.CreateApprovalRequest {
-					t.Fatal("create_approval_request should be true")
-				}
-				if input.ApprovalReason != "test approval" {
-					t.Fatalf("approval_reason = %q", input.ApprovalReason)
-				}
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body: io.NopCloser(bytes.NewBufferString(`{
-						"ok": true,
-						"data": {
-							"decision": {
-								"policy_decision_id": "policy_decision_test",
-								"resource_kind": "capability",
-								"operation": "capability:main@script-runner.script.run",
-								"decision": "approval_required",
-								"reason_code": "actor_level_below_capability_level",
-								"safe_explanation": "approval required",
-								"context_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-								"context_summary": {},
-								"created_at": "2026-05-05T00:00:00Z",
-								"metadata": {}
-							},
-							"target": {
-								"operation": "capability:main@script-runner.script.run",
-								"resource_kind": "capability"
-							},
-							"context": {
-								"resource_kind": "capability",
-								"operation": "capability:main@script-runner.script.run"
-							}
-						},
-						"meta": {"correlation_id": "corr_test", "generated_at": "2026-05-05T00:00:00Z"}
-					}`)),
-				}, nil
-			}),
-		},
-	}
-
-	_, err := client.ExplainPolicy(context.Background(), "corr_test", policy.DecisionInput{
-		Operation:             "capability:main@script-runner.script.run",
-		ActorRef:              "agent:dev-low",
-		CreateApprovalRequest: true,
-		ApprovalReason:        "test approval",
-	})
-	if err != nil {
-		t.Fatalf("ExplainPolicy returned error: %v", err)
-	}
-}
-
-func TestCallCapabilityEncodesRequestBody(t *testing.T) {
-	client := Client{
-		client: &http.Client{
-			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if req.Method != http.MethodPost {
-					t.Fatalf("method = %s, want POST", req.Method)
-				}
-				if req.URL.Path != "/v1/capability-calls" {
-					t.Fatalf("path = %q, want /v1/capability-calls", req.URL.Path)
-				}
-				if got := req.Header.Get(idempotency.Header); got != "idem_call" {
-					t.Fatalf("idempotency header = %q, want idem_call", got)
-				}
-				var input routing.CapabilityCallInput
-				if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
-					t.Fatalf("decode request body: %v", err)
-				}
-				if input.Target != "main@system.status.read" {
-					t.Fatalf("target = %q", input.Target)
-				}
-				if input.ActorRef != "owner" {
-					t.Fatalf("actor_ref = %q", input.ActorRef)
-				}
-				return &http.Response{
-					StatusCode: http.StatusCreated,
-					Header:     make(http.Header),
-					Body: io.NopCloser(bytes.NewBufferString(`{
-						"ok": true,
-						"data": {
-							"route": {"route_id":"route_test"},
-							"capability_call": {"capability_call_id":"capability_call_test"},
-							"status": "completed"
-						},
-						"meta": {
-							"correlation_id": "corr_test",
-							"generated_at": "2026-05-05T00:00:00Z",
-							"idempotency_key": "idem_call"
-						}
-					}`)),
-				}, nil
-			}),
-		},
-	}.WithIdempotencyKey("idem_call")
-
-	envelope, err := client.CallCapability(context.Background(), "corr_test", routing.CapabilityCallInput{
-		Target:   "main@system.status.read",
-		ActorRef: "owner",
-		Input:    json.RawMessage(`{}`),
-	})
-	if err != nil {
-		t.Fatalf("CallCapability returned error: %v", err)
-	}
-	if envelope.Data.Status != "completed" {
-		t.Fatalf("status = %q, want completed", envelope.Data.Status)
-	}
-}
-
-func TestListRoutesAndCapabilityCallsEncodeFilters(t *testing.T) {
-	requests := 0
-	client := Client{
-		client: &http.Client{
-			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				requests++
-				query := req.URL.Query()
-				if query.Get("limit") != "9" || query.Get("status") != "completed" || query.Get("capability") != "main@system.status.read" || query.Get("correlation") != "corr_filter" {
-					t.Fatalf("unexpected query for %s: %s", req.URL.Path, req.URL.RawQuery)
-				}
-				if req.URL.Path == "/v1/capability-calls" && query.Get("idempotency_key") != "idem_filter" {
-					t.Fatalf("idempotency query = %q, want idem_filter", query.Get("idempotency_key"))
-				}
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body: io.NopCloser(bytes.NewBufferString(`{
-						"ok": true,
-						"data": [],
-						"meta": {"correlation_id": "corr_test", "generated_at": "2026-05-05T00:00:00Z"}
-					}`)),
-				}, nil
-			}),
-		},
-	}
-
-	if _, err := client.ListRoutes(context.Background(), "corr_test", routing.RouteFilter{
-		Limit:                 9,
-		Status:                routing.RouteStatusCompleted,
-		CapabilityEndpointRef: "main@system.status.read",
-		CorrelationID:         "corr_filter",
-	}); err != nil {
-		t.Fatalf("ListRoutes returned error: %v", err)
-	}
-	if _, err := client.ListCapabilityCalls(context.Background(), "corr_test", routing.CapabilityCallFilter{
-		Limit:                 9,
-		Status:                routing.CapabilityCallStatusCompleted,
-		CapabilityEndpointRef: "main@system.status.read",
-		CorrelationID:         "corr_filter",
-		IdempotencyKey:        "idem_filter",
-	}); err != nil {
-		t.Fatalf("ListCapabilityCalls returned error: %v", err)
-	}
-	if requests != 2 {
-		t.Fatalf("requests = %d, want 2", requests)
 	}
 }
 
@@ -2225,36 +1834,6 @@ func TestCloudRestoreCleanupClientWireAndErrors(t *testing.T) {
 			} else if err != nil || result.Data.Status != "planned" {
 				t.Fatal(result, err)
 			}
-		}
-	}
-}
-
-func TestCalendarCreateScheduleClientContract(t *testing.T) {
-	for _, dry := range []bool{true, false} {
-		client := Client{BaseURL: "http://loom", client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if req.Method != "POST" || req.URL.Path != "/v1/schedules" {
-				t.Fatalf("schedule request %s %s", req.Method, req.URL.Path)
-			}
-			var fields map[string]json.RawMessage
-			if err := json.NewDecoder(req.Body).Decode(&fields); err != nil {
-				t.Fatal(err)
-			}
-			if string(fields["schedule_kind"]) != `"cron"` || string(fields["schedule_expr"]) != `"15 9 * * *"` || string(fields["timezone"]) != `"Europe/Amsterdam"` || string(fields["run_as_actor_ref"]) != `"owner"` || string(fields["project_ref"]) != `"project_calendar"` {
-				t.Fatalf("wire fields %+v", fields)
-			}
-			if dry && string(fields["dry_run"]) != "true" {
-				t.Fatal("preview flag lost")
-			}
-			if !dry {
-				if _, ok := fields["dry_run"]; ok {
-					t.Fatal("false dry_run must remain omitted for existing clients")
-				}
-			}
-			return okEnvelope(fmt.Sprintf(`{"dry_run":%t,"schedule":{"schedule_kind":"cron","schedule_expr":"15 9 * * *","timezone":"Europe/Amsterdam","status":"disabled","next_fire_at":"2026-09-10T07:15:00Z"}}`, dry)), nil
-		})}}
-		got, err := client.CreateSchedule(context.Background(), "corr_calendar_client", automation.CreateScheduleInput{ScheduleKey: "calendar", ScheduleKind: "cron", ScheduleExpr: "15 9 * * *", Timezone: "Europe/Amsterdam", RunAsActorRef: "owner", ProjectRef: "project_calendar", DryRun: dry})
-		if err != nil || got.Data.DryRun != dry || got.Data.Schedule.ScheduleKind != "cron" || got.Data.Schedule.Timezone != "Europe/Amsterdam" || got.Data.Schedule.NextFireAt == nil || got.Data.Schedule.NextFireAt.Format(time.RFC3339) != "2026-09-10T07:15:00Z" {
-			t.Fatalf("calendar response %+v %v", got, err)
 		}
 	}
 }

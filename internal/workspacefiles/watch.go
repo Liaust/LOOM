@@ -17,17 +17,17 @@ import (
 // are hints only: subsequent reads recheck the original source authority. No
 // listing, hashing, database query or polling occurs while a subscription is idle.
 func (s *Service) Watch(ctx context.Context, root string, paths []string, notify func([]string, bool) error) error {
-	if len(paths) < 1 || len(paths) > 4096 {
+	if IsApplicationRoot(root) {
 		return ErrInvalidPath
 	}
-	s.mu.Lock()
-	if s.watchCount >= 32 {
-		s.mu.Unlock()
-		return fmt.Errorf("file notification subscription limit reached")
+	if configured, err := s.root(root); err == nil && configured.SourceKind == "application_data" {
+		return ErrInvalidPath
 	}
-	s.watchCount++
-	s.mu.Unlock()
-	defer func() { s.mu.Lock(); s.watchCount--; s.mu.Unlock() }()
+	release, err := s.reserveWatch(len(paths))
+	if err != nil {
+		return err
+	}
+	defer release()
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
@@ -68,7 +68,29 @@ func (s *Service) Watch(ctx context.Context, root string, paths []string, notify
 		target := filepath.Join(append([]string{absolute}, suffix...)...)
 		directories[absolute][target] = requested
 	}
-	if err = notify(paths, true); err != nil {
+	return watchDirectoryEvents(ctx, watcher.Events, watcher.Errors, directories, paths, nil, notify)
+}
+
+func (s *Service) reserveWatch(pathCount int) (func(), error) {
+	if pathCount < 1 || pathCount > 4096 {
+		return nil, ErrInvalidPath
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.watchCount >= 32 {
+		return nil, fmt.Errorf("file notification subscription limit reached")
+	}
+	s.watchCount++
+	return func() { s.mu.Lock(); s.watchCount--; s.mu.Unlock() }, nil
+}
+
+func watchDirectoryEvents(ctx context.Context, events <-chan fsnotify.Event, failures <-chan error, directories map[string]map[string]string, paths []string, verify func([]string) error, notify func([]string, bool) error) error {
+	if verify != nil {
+		if err := verify(paths); err != nil {
+			return err
+		}
+	}
+	if err := notify(paths, true); err != nil {
 		return err
 	}
 	dirty := map[string]bool{}
@@ -84,12 +106,16 @@ func (s *Service) Watch(ctx context.Context, root string, paths []string, notify
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case event, ok := <-watcher.Events:
+		case event, ok := <-events:
 			if !ok {
 				return nil
 			}
-			if event.Op&fsnotify.Chmod == event.Op {
+			applicationDirectoryEvent := verify != nil && directories[event.Name] != nil
+			if event.Op&fsnotify.Chmod == event.Op && !applicationDirectoryEvent {
 				continue
+			}
+			if applicationDirectoryEvent && event.Op&(fsnotify.Rename|fsnotify.Remove) != 0 {
+				return nil // An application watch never emits a hint for lost custody.
 			}
 			for _, watched := range []string{filepath.Dir(event.Name), event.Name} {
 				for target, relative := range directories[watched] {
@@ -113,7 +139,12 @@ func (s *Service) Watch(ctx context.Context, root string, paths []string, notify
 			for relative := range dirty {
 				changed = append(changed, relative)
 			}
-			if err = notify(changed, false); err != nil {
+			if verify != nil {
+				if err := verify(changed); err != nil {
+					return ctx.Err() // A stale application stream ends without an event.
+				}
+			}
+			if err := notify(changed, false); err != nil {
 				return err
 			}
 			if rebind {
@@ -121,7 +152,7 @@ func (s *Service) Watch(ctx context.Context, root string, paths []string, notify
 			}
 			dirty = map[string]bool{}
 			debounce = nil
-		case err := <-watcher.Errors:
+		case err := <-failures:
 			if err != nil {
 				return err
 			}

@@ -2,25 +2,28 @@
 
 ## Inventory Only What Matters
 
-Read the known task and owning source first. Use `loom project list` for an
-unknown project, or inspect/status for the exact project when identity/runtime
-matters. Neither a whole-project inventory nor docs search is required before
-ordinary code or file work. Use command help and relevant docs for an actual gap.
+Read the known task and owning source first. Find a repository through its
+native coding project, Git remote or ordinary path. Use `loom files find`
+for an unknown filename in an accessible root. Follow the owning
+`AGENTS.md` and relevant `.project` context. Consult existing `.loom`
+files when interpreting a retained binding or operation.
 
-Follow the owning `AGENTS.md`; consult relevant `.project` context or
-`.loom/project.yaml` when the work depends on it. Use the canonical task
-interface only within the independently authenticated account/project.
+Use the existing board task for shared work and Basecamp for standing
+capture and updates to existing Basecamp items. Keep Personal and Company
+Basecamp accounts separate and independently authenticated.
 
 ## Routing Table
 
 | Work | Primary owner |
 | --- | --- |
+| Shared board task or handoff | `loom work`, using the exact task ID and the Shared Boards guide in `search-loom-docs` |
+| Standing task capture or an existing Basecamp item | The applicable Basecamp account and its existing write rules |
 | Ordinary project content, code or contracts | Current agent in the owning source; a project worker only when useful and authorised |
 | LOOM core code or cross-project platform defect | Current agent may implement in the real LOOM checkout when that development scope is authorized; coordinate actual shared owners |
 | Host update, rebuild, backup or restore | Actor authorized for that effect; an operator handoff is needed only when actual scope/access is missing |
 | Ambiguous failure | Current investigator, narrowed to the failing layer |
 | Credential value or Proton workflow | Approved credential owner/skill |
-| Priority or external commitment needing the operator | the operator |
+| Priority or external commitment needing Operator | Operator |
 | Codex chat/worktree | Native Codex lifecycle owner |
 | Desktop interaction | Native harness computer-use; existing loom-mac connector for Main-to-Mac. No ORCA fallback. |
 
@@ -29,6 +32,10 @@ interface only within the independently authenticated account/project.
 A small delegated edit needs a bounded outcome, source root, relevant
 instructions, appropriate checks and a concise result. No new planning files
 or exhaustive file inventory are required unless the repository/task says so.
+
+For a board handoff, append progress and next steps to the exact task and
+link the result. Use that single task across boards when work is related.
+Keep native sessions and goals with the harness that runs them.
 
 For planned or cross-owner work, add accepted scope, dependencies, actual
 authority, validation/stop conditions and completion evidence. Keep identity,

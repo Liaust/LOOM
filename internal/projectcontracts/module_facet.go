@@ -89,7 +89,6 @@ func validateModulePackage(loaded LoadedProject, folderName, moduleRoot string, 
 		OwnedByProject:        true,
 		ExposeInProjectPortal: true,
 		InstallPlan:           defaultModuleInstallPlan(),
-		ExposurePlan:          defaultModuleExposurePlan(),
 		Validation:            defaultModuleValidation(),
 		ActivationStatus:      ModuleActivationStatusDisabled,
 	}
@@ -116,7 +115,6 @@ func validateModulePackage(loaded LoadedProject, folderName, moduleRoot string, 
 		item.OwnedByProject = boolPtrDefault(normalized.Project.OwnedByProject, true)
 		item.ExposeInProjectPortal = boolPtrDefault(normalized.Project.ExposeInProjectPortal, true)
 		item.InstallPlan = normalized.Install
-		item.ExposurePlan = normalized.Exposure
 		item.Validation = normalized.Validation
 		item.Metadata = normalized.Metadata
 		item.ActivationStatus = ModuleActivationStatusPending
@@ -152,20 +150,22 @@ func validateModulePackage(loaded LoadedProject, folderName, moduleRoot string, 
 	item.ManifestHash = loadedPackage.ManifestHash
 	item.PackageHash = loadedPackage.ContentHash
 	item.PackageSizeBytes = loadedPackage.PackageSizeBytes
-	item.Manifest = loadedPackage.Manifest
 	item.ModuleID = loadedPackage.Manifest.Module.ID
 	item.ModuleName = loadedPackage.Manifest.Module.Name
 	item.Version = loadedPackage.Manifest.Module.Version
 	item.ModuleKind = loadedPackage.Manifest.Module.Kind
 	item.Description = loadedPackage.Manifest.Module.Description
 	item.SourceRef = loadedPackage.Manifest.Module.SourceRef
-	item.RequirementCount = len(loadedPackage.Manifest.Requires.RuntimeFeatures) + len(loadedPackage.Manifest.Requires.Modules) + len(loadedPackage.Manifest.Requires.Connectors) + len(loadedPackage.Manifest.Requires.Credentials)
+	requirements := loadedPackage.Manifest.Requires
+	item.RequirementCount = len(requirements.Modules) + len(requirements.Connectors) + len(requirements.Credentials)
+	for _, requirement := range requirements.RuntimeFeatures {
+		if requirement != modules.LegacyRegistryRequirement {
+			item.RequirementCount++
+		}
+	}
 	item.ObjectTypeCount = len(loadedPackage.Manifest.Provides.ObjectTypes)
-	item.ProviderCount = len(loadedPackage.Manifest.Provides.Providers)
-	item.CapabilityCount = len(loadedPackage.Manifest.Provides.Capabilities)
-	item.UsageDocumentCount = len(loadedPackage.Manifest.Provides.UsageDocuments)
 	item.BackupHookCount = len(loadedPackage.Manifest.Provides.BackupHooks)
-	validateModuleProjectPolicy(item, add)
+	validateModuleProjectBackupPolicy(item, loadedPackage.Manifest.Storage, add)
 	return item
 }
 
@@ -221,11 +221,6 @@ func NormalizeModuleProjectContract(contract ModuleProjectContract) ModuleProjec
 	if contract.Install.Scope == "" {
 		contract.Install.Scope = "system"
 	}
-	contract.Exposure.Plan = strings.TrimSpace(contract.Exposure.Plan)
-	if contract.Exposure.Plan == "" {
-		contract.Exposure.Plan = "explicit_only"
-	}
-	contract.Exposure.Capabilities = normalizeModuleStringList(contract.Exposure.Capabilities)
 	if contract.Metadata == nil {
 		contract.Metadata = map[string]any{}
 	}
@@ -268,29 +263,10 @@ func validateModuleProjectContractBasics(contract ModuleProjectContract, wrapper
 	if boolPtrDefault(contract.Registration.AutoInstall, false) {
 		add(Diagnostic{Severity: SeverityError, Code: "module.auto_install_unsupported", Message: "legacy registration.auto_install must stay false in v0.3", File: wrapperPath, Field: "registration.auto_install"})
 	}
-	if boolPtrDefault(contract.Registration.AutoExpose, false) {
-		add(Diagnostic{Severity: SeverityError, Code: "module.auto_expose_unsupported", Message: "legacy registration.auto_expose must stay false in v0.3", File: wrapperPath, Field: "registration.auto_expose"})
-	}
-	if contract.Exposure.Plan != "explicit_only" {
-		add(Diagnostic{Severity: SeverityError, Code: "module.exposure_plan_unsupported", Message: "module exposure plan must be explicit_only in v0.3", File: wrapperPath, Field: "exposure.plan"})
-	}
-	if contract.Exposure.ExposeAfterEnable {
-		add(Diagnostic{Severity: SeverityError, Code: "module.expose_after_enable_unsupported", Message: "module expose_after_enable must stay false in v0.3", File: wrapperPath, Field: "exposure.expose_after_enable"})
-	}
 }
 
-func validateModuleProjectPolicy(item ModuleFacetItem, add func(Diagnostic)) {
-	if item.Validation.RequireUsageDocsForCapabilities && item.CapabilityCount > 0 && item.UsageDocumentCount == 0 {
-		add(Diagnostic{
-			Severity:   SeverityError,
-			Code:       "module.usage_docs_required",
-			Message:    "module validation requires usage documents for declared capabilities",
-			File:       item.ManifestPath,
-			Field:      "provides.usage_documents",
-			Suggestion: "add module usage documents or set validation.require_usage_docs: false",
-		})
-	}
-	stateful := item.Manifest.Storage.Database.Required || item.Manifest.Storage.Filesystem.Required
+func validateModuleProjectBackupPolicy(item ModuleFacetItem, storage modules.ManifestStorage, add func(Diagnostic)) {
+	stateful := storage.Database.Required || storage.Filesystem.Required
 	if item.Validation.RequireBackupHooksForStatefulStorage && stateful && item.BackupHookCount == 0 {
 		add(Diagnostic{
 			Severity:   SeverityError,
@@ -322,7 +298,7 @@ func modulePackageSummaries(items []ModuleFacetItem) []string {
 		if item.ManifestPath == "" {
 			continue
 		}
-		out = append(out, fmt.Sprintf("%s %s %s providers=%d capabilities=%d", item.ModuleID, item.Version, item.ActivationStatus, item.ProviderCount, item.CapabilityCount))
+		out = append(out, fmt.Sprintf("%s %s %s", item.ModuleID, item.Version, item.ActivationStatus))
 	}
 	sort.Strings(out)
 	return out
@@ -334,10 +310,6 @@ func moduleRegistrationEnabled(contract ModuleProjectContract) bool {
 
 func defaultModuleInstallPlan() ModuleProjectInstallPlan {
 	return ModuleProjectInstallPlan{Plan: "explicit_only", TargetNode: "main", Scope: "system"}
-}
-
-func defaultModuleExposurePlan() ModuleProjectExposurePlan {
-	return ModuleProjectExposurePlan{Plan: "explicit_only", Capabilities: []string{}}
 }
 
 func defaultModuleValidation() ModuleProjectValidation {
@@ -358,21 +330,6 @@ func boolPtrDefault(value *bool, fallback bool) bool {
 		return fallback
 	}
 	return *value
-}
-
-func normalizeModuleStringList(values []string) []string {
-	out := []string{}
-	seen := map[string]bool{}
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" || seen[value] {
-			continue
-		}
-		seen[value] = true
-		out = append(out, value)
-	}
-	sort.Strings(out)
-	return out
 }
 
 func ignoredModuleDir(name string) bool {

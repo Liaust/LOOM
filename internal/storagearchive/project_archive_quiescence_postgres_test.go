@@ -6,70 +6,24 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
-
-	"loom.local/loom/internal/bootstrap"
 	"loom.local/loom/internal/capabilities"
-	database "loom.local/loom/internal/db"
 	"loom.local/loom/internal/ids"
-	"loom.local/loom/internal/migrations"
 	"loom.local/loom/internal/nodes"
 	"loom.local/loom/internal/projectquiescence"
 	"loom.local/loom/internal/requestctx"
 	"loom.local/loom/internal/routing"
+	"loom.local/loom/internal/testpg"
 )
 
 func TestProjectArchiveRoutedQuiescencePostgresResultRoundTrip(t *testing.T) {
-	databaseURL := strings.TrimSpace(os.Getenv("LOOM_TEST_DB_URL"))
-	if databaseURL == "" {
-		t.Skip("LOOM_TEST_DB_URL is not set; routed quiescence JSONB acceptance requires a dedicated disposable PostgreSQL database")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	db, req := testpg.New(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-
-	preflight, err := database.OpenSQL(ctx, databaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var databaseName string
-	if err := preflight.QueryRowContext(ctx, `SELECT current_database()`).Scan(&databaseName); err != nil {
-		_ = preflight.Close()
-		t.Fatal(err)
-	}
-	if err := preflight.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if databaseName == "postgres" || databaseName == "template0" || databaseName == "template1" || databaseName == "loom" || databaseName == "loom_main" {
-		t.Fatalf("LOOM_TEST_DB_URL points to non-disposable database %q", databaseName)
-	}
-
-	migrationsDir, err := filepath.Abs(filepath.Join("..", "..", "migrations"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := migrations.Up(ctx, databaseURL, migrationsDir); err != nil {
-		t.Fatalf("migrate disposable PostgreSQL database: %v", err)
-	}
-	db, err := database.OpenSQL(ctx, databaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	if _, err := bootstrap.NewService(db).EnsureDevBootstrap(ctx); err != nil {
-		t.Fatal(err)
-	}
-
 	suffix := fmt.Sprintf("%d", time.Now().UTC().UnixNano())
-	req, err := requestctx.ResolveBootstrap(ctx, db, "corr_project_archive_quiescence_pg_"+suffix)
-	if err != nil {
-		t.Fatal(err)
-	}
 	capabilityService := capabilities.NewService(db)
 	providerKey := "pg-quiescence-" + suffix
 	provider, _, err := capabilityService.EnsureProvider(ctx, req, capabilities.RegisterProviderInput{

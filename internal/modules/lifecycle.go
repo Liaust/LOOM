@@ -11,8 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/capabilities"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/requestctx"
 	coreversion "loom.local/loom/internal/version"
@@ -104,16 +102,20 @@ func (s Service) CheckCompatibility(ctx context.Context, input CompatibilityInpu
 		return CompatibilityReport{}, err
 	}
 	supportedRuntimeFeatures := map[string]struct{}{
-		"postgres":            {},
-		"object_store":        {},
-		"capability_registry": {},
-		"event_log":           {},
-		"realtime":            {},
-		"sync":                {},
+		"postgres":     {},
+		"object_store": {},
+		"event_log":    {},
+		"realtime":     {},
+		"sync":         {},
 	}
 	for _, requirement := range requirements {
 		switch requirement.RequirementKind {
 		case RequirementKindRuntimeFeature:
+			// Older manifests may name the withdrawn registry. It is no longer
+			// a dependency of native installation.
+			if requirement.RequirementKey == LegacyRegistryRequirement {
+				continue
+			}
 			if _, ok := supportedRuntimeFeatures[requirement.RequirementKey]; !ok {
 				block("missing runtime feature: " + requirement.RequirementKey)
 			}
@@ -172,11 +174,11 @@ func (s Service) InstallModule(ctx context.Context, req requestctx.Context, inpu
 		return ModuleInstallationDetail{}, err
 	}
 
-	versionDetail, err := inspectModuleVersion(ctx, s.DB, report.ModuleVersionID)
+	version, err := getModuleVersion(ctx, s.DB, report.ModuleVersionID)
 	if err != nil {
 		return ModuleInstallationDetail{}, err
 	}
-	manifest, err := manifestFromVersion(versionDetail.Version)
+	manifest, err := manifestFromVersion(version)
 	if err != nil {
 		return ModuleInstallationDetail{}, err
 	}
@@ -188,13 +190,13 @@ func (s Service) InstallModule(ctx context.Context, req requestctx.Context, inpu
 	defer tx.Rollback()
 
 	installationID := ids.NewModuleInstallationID()
-	namespaceRoot := namespaceRoot(versionDetail.Version.ModuleID, installationID)
-	paths := installationPaths(s.DataDir, versionDetail.Version.ModuleID, installationID, manifest.Storage.Database.Required)
+	namespaceRoot := namespaceRoot(version.ModuleID, installationID)
+	paths := installationPaths(s.DataDir, version.ModuleID, installationID, manifest.Storage.Database.Required)
 	reportJSON, err := json.Marshal(report)
 	if err != nil {
 		return ModuleInstallationDetail{}, err
 	}
-	installation, err := insertInstallationTx(ctx, tx, req, installationID, versionDetail.Version, report, namespaceRoot, paths, reportJSON, input.Metadata)
+	installation, err := insertInstallationTx(ctx, tx, req, installationID, version, report, namespaceRoot, paths, reportJSON, input.Metadata)
 	if err != nil {
 		return ModuleInstallationDetail{}, err
 	}
@@ -204,58 +206,11 @@ func (s Service) InstallModule(ctx context.Context, req requestctx.Context, inpu
 			SET status = $1, failure_reason = $2, updated_at = now()
 			WHERE module_installation_id = $3
 		`, InstallationStatusFailed, cause.Error(), installation.ModuleInstallationID)
-		_, _ = events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:       events.TypeModuleInstallFailed,
-			EventLevel:      "audit",
-			Request:         req,
-			ScopeID:         installation.InstallScopeID,
-			TargetKind:      "module_installation",
-			TargetID:        installation.ModuleInstallationID,
-			Status:          InstallationStatusFailed,
-			Result:          "failed",
-			VisibilityClass: "internal",
-			Payload: map[string]any{
-				"module_installation_id": installation.ModuleInstallationID,
-				"module_version_id":      installation.ModuleVersionID,
-				"error":                  cause.Error(),
-			},
-		})
 		_ = tx.Commit()
 		return ModuleInstallationDetail{}, cause
 	}
 
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeModuleInstallStarted,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         installation.InstallScopeID,
-		TargetKind:      "module_installation",
-		TargetID:        installation.ModuleInstallationID,
-		Status:          InstallationStatusInstalling,
-		Result:          "started",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"module_installation_id": installation.ModuleInstallationID,
-			"module_version_id":      installation.ModuleVersionID,
-			"target_node_id":         installation.TargetNodeID,
-			"install_scope_id":       installation.InstallScopeID,
-		},
-	}); err != nil {
-		return failInstall(err)
-	}
-
 	if err := reserveNamespacesTx(ctx, tx, installation, manifest, paths); err != nil {
-		return failInstall(err)
-	}
-	providerIDs, err := installDeclaredProvidersTx(ctx, tx, req, installation, versionDetail)
-	if err != nil {
-		return failInstall(err)
-	}
-	capabilityIDs, err := installDeclaredCapabilitiesTx(ctx, tx, req, installation, versionDetail, providerIDs)
-	if err != nil {
-		return failInstall(err)
-	}
-	if err := installUsageDocumentsTx(ctx, tx, req, installation, versionDetail, capabilityIDs); err != nil {
 		return failInstall(err)
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -265,29 +220,7 @@ func (s Service) InstallModule(ctx context.Context, req requestctx.Context, inpu
 	`, InstallationStatusInstalled, installation.ModuleInstallationID); err != nil {
 		return failInstall(err)
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeModuleInstalled,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         installation.InstallScopeID,
-		TargetKind:      "module_installation",
-		TargetID:        installation.ModuleInstallationID,
-		Status:          InstallationStatusInstalled,
-		Result:          "installed",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"module_installation_id": installation.ModuleInstallationID,
-			"module_version_id":      installation.ModuleVersionID,
-			"provider_count":         len(providerIDs),
-			"capability_count":       len(capabilityIDs),
-		},
-	}); err != nil {
-		return failInstall(err)
-	}
 	if err := tx.Commit(); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := s.InspectHealth(ctx, installation.ModuleInstallationID); err != nil {
 		return ModuleInstallationDetail{}, err
 	}
 	return s.InspectInstallation(ctx, installation.ModuleInstallationID)
@@ -316,86 +249,25 @@ func (s Service) EnableInstallation(ctx context.Context, req requestctx.Context,
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE modules.installations
-		SET status = $1, enabled_at = now(), updated_at = now()
+		SET status = $1, enabled_at = now(), updated_at = now(),
+		    control_history = control_history || jsonb_build_array(jsonb_build_object(
+		        'status', $1::text, 'previous_status', modules.installations.status,
+		        'actor_id', $3::text, 'origin_node_id', $4::text,
+		        'scope_id', $5::text, 'correlation_id', $6::text, 'recorded_at', now()))
 		WHERE module_installation_id = $2
-	`, InstallationStatusEnabled, installationID); err != nil {
+	`, InstallationStatusEnabled, installationID, req.ActorID, req.OriginNodeID, req.ScopeID, req.CorrelationID); err != nil {
 		return ModuleInstallationDetail{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE modules.namespaces
 		SET status = $1, updated_at = now()
 		WHERE module_installation_id = $2
+		  AND namespace_kind NOT IN ('provider', 'capability')
 		  AND status IN ('reserved', 'disabled')
 	`, NamespaceStatusActive, installationID); err != nil {
 		return ModuleInstallationDetail{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE capabilities.providers p
-		SET status = 'active', updated_at = now()
-		FROM modules.installation_providers ip
-		WHERE ip.provider_id = p.provider_id
-		  AND ip.module_installation_id = $1
-	`, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE modules.installation_providers
-		SET exposure_status = $1, updated_at = now()
-		WHERE module_installation_id = $2
-	`, ExposureStatusInstalledDisabled, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE capabilities.capability_endpoints e
-		SET status = 'disabled',
-		    active_endpoint_version_id = NULL,
-		    updated_at = now()
-		FROM modules.installation_capabilities ic
-		WHERE ic.capability_endpoint_id = e.capability_endpoint_id
-		  AND ic.module_installation_id = $1
-	`, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE modules.installation_capabilities
-		SET exposure_status = $1, updated_at = now()
-		WHERE module_installation_id = $2
-	`, ExposureStatusInstalledDisabled, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE capabilities.usage_documents ud
-		SET review_status = 'pending_review',
-		    approved_by_actor_id = NULL,
-		    approved_at = NULL,
-		    updated_at = now()
-		FROM modules.installation_capabilities ic
-		WHERE ud.target_kind = 'capability_endpoint'
-		  AND ud.target_id = ic.capability_endpoint_id
-		  AND ic.module_installation_id = $1
-	`, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeModuleEnabled,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         installation.InstallScopeID,
-		TargetKind:      "module_installation",
-		TargetID:        installationID,
-		Status:          InstallationStatusEnabled,
-		Result:          "enabled",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"module_installation_id": installationID,
-		},
-	}); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
 	if err := tx.Commit(); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := s.InspectHealth(ctx, installationID); err != nil {
 		return ModuleInstallationDetail{}, err
 	}
 	return s.InspectInstallation(ctx, installationID)
@@ -424,108 +296,25 @@ func (s Service) DisableInstallation(ctx context.Context, req requestctx.Context
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE modules.installations
-		SET status = $1, disabled_at = now(), updated_at = now()
+		SET status = $1, disabled_at = now(), updated_at = now(),
+		    control_history = control_history || jsonb_build_array(jsonb_build_object(
+		        'status', $1::text, 'previous_status', modules.installations.status,
+		        'actor_id', $3::text, 'origin_node_id', $4::text,
+		        'scope_id', $5::text, 'correlation_id', $6::text, 'recorded_at', now()))
 		WHERE module_installation_id = $2
-	`, InstallationStatusDisabled, installationID); err != nil {
+	`, InstallationStatusDisabled, installationID, req.ActorID, req.OriginNodeID, req.ScopeID, req.CorrelationID); err != nil {
 		return ModuleInstallationDetail{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE modules.namespaces
 		SET status = $1, updated_at = now()
 		WHERE module_installation_id = $2
+		  AND namespace_kind NOT IN ('provider', 'capability')
 		  AND status IN ('reserved', 'active')
 	`, NamespaceStatusDisabled, installationID); err != nil {
 		return ModuleInstallationDetail{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE capabilities.providers p
-		SET status = 'disabled', updated_at = now()
-		FROM modules.installation_providers ip
-		WHERE ip.provider_id = p.provider_id
-		  AND ip.module_installation_id = $1
-	`, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE capabilities.provider_health ph
-		SET health_status = $2,
-		    availability_status = $3,
-		    last_checked_at = now(),
-		    message = 'module installation disabled',
-		    details_json = '{}'::jsonb
-		FROM modules.installation_providers ip
-		WHERE ip.provider_id = ph.provider_id
-		  AND ip.module_installation_id = $1
-	`, installationID, capabilities.HealthStatusUnknown, capabilities.AvailabilityStatusUnavailable); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE capabilities.capability_endpoints e
-		SET status = 'disabled',
-		    active_endpoint_version_id = NULL,
-		    updated_at = now()
-		FROM modules.installation_capabilities ic
-		WHERE ic.capability_endpoint_id = e.capability_endpoint_id
-		  AND ic.module_installation_id = $1
-	`, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE capabilities.endpoint_versions ev
-		SET status = 'disabled'
-		FROM modules.installation_capabilities ic
-		WHERE ic.capability_endpoint_version_id = ev.capability_endpoint_version_id
-		  AND ic.module_installation_id = $1
-	`, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE modules.installation_providers
-		SET exposure_status = $1, updated_at = now()
-		WHERE module_installation_id = $2
-	`, ExposureStatusDisabled, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE modules.installation_capabilities
-		SET exposure_status = $1, updated_at = now()
-		WHERE module_installation_id = $2
-	`, ExposureStatusDisabled, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE capabilities.usage_documents ud
-		SET review_status = 'pending_review',
-		    approved_by_actor_id = NULL,
-		    approved_at = NULL,
-		    updated_at = now()
-		FROM modules.installation_capabilities ic
-		WHERE ud.target_kind = 'capability_endpoint'
-		  AND ud.target_id = ic.capability_endpoint_id
-		  AND ic.module_installation_id = $1
-	`, installationID); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeModuleDisabled,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         installation.InstallScopeID,
-		TargetKind:      "module_installation",
-		TargetID:        installationID,
-		Status:          InstallationStatusDisabled,
-		Result:          "disabled",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"module_installation_id": installationID,
-		},
-	}); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
 	if err := tx.Commit(); err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	if _, err := s.InspectHealth(ctx, installationID); err != nil {
 		return ModuleInstallationDetail{}, err
 	}
 	return s.InspectInstallation(ctx, installationID)
@@ -544,179 +333,70 @@ func (s Service) InspectInstallation(ctx context.Context, ref string) (ModuleIns
 	if err != nil {
 		return ModuleInstallationDetail{}, err
 	}
-	namespaces, err := listNamespaces(ctx, s.DB, installationID)
-	if err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	providers, err := listInstalledProviders(ctx, s.DB, installationID)
-	if err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	capabilityList, err := listInstalledCapabilities(ctx, s.DB, installationID)
-	if err != nil {
-		return ModuleInstallationDetail{}, err
-	}
-	health, found, err := getLatestHealth(ctx, s.DB, installationID)
+	namespaces, err := listNamespaces(ctx, s.DB, installationID, false)
 	if err != nil {
 		return ModuleInstallationDetail{}, err
 	}
 	compatibility := CompatibilityReport{}
 	_ = json.Unmarshal(installation.CompatibilityReport, &compatibility)
-	var healthPtr *ModuleHealthSnapshot
-	if found {
-		healthPtr = &health
+	health, err := s.checkInstallationHealth(ctx, installation, namespaces, compatibility)
+	if err != nil {
+		return ModuleInstallationDetail{}, err
 	}
 	return ModuleInstallationDetail{
 		Installation:  installation,
 		Version:       version,
 		Namespaces:    namespaces,
-		Providers:     providers,
-		Capabilities:  capabilityList,
-		Health:        healthPtr,
+		Health:        &health,
 		Compatibility: compatibility,
 	}, nil
 }
 
 func (s Service) InspectHealth(ctx context.Context, ref string) (ModuleHealthDetail, error) {
-	installationID, err := resolveInstallationID(ctx, s.DB, ref)
-	if err != nil {
-		return ModuleHealthDetail{}, err
-	}
-	detail, err := s.InspectInstallation(ctx, installationID)
-	if err != nil {
-		return ModuleHealthDetail{}, err
-	}
-	health, err := s.deriveHealth(ctx, detail)
+	detail, err := s.InspectInstallation(ctx, ref)
 	if err != nil {
 		return ModuleHealthDetail{}, err
 	}
 	return ModuleHealthDetail{
 		Installation:  detail.Installation,
-		Health:        health,
+		Health:        *detail.Health,
 		Namespaces:    detail.Namespaces,
-		Providers:     detail.Providers,
-		Capabilities:  detail.Capabilities,
 		Compatibility: detail.Compatibility,
 	}, nil
 }
 
-func (s Service) ListInstallationProviders(ctx context.Context, ref string) ([]InstalledProvider, error) {
-	installationID, err := resolveInstallationID(ctx, s.DB, ref)
-	if err != nil {
-		return nil, err
+func (s Service) checkInstallationHealth(ctx context.Context, installation ModuleInstallation, namespaces []ModuleNamespace, compatibility CompatibilityReport) (ModuleHealth, error) {
+	health := ModuleHealth{
+		ModuleInstallationID: installation.ModuleInstallationID,
+		InstallationStatus:   installation.Status,
+		HealthStatus:         ModuleHealthStatusOK,
+		NamespaceCount:       len(namespaces),
+		MissingRequirements:  []string{},
+		Warnings:             []string{},
 	}
-	return listInstalledProviders(ctx, s.DB, installationID)
-}
+	if err := s.DB.QueryRowContext(ctx, `SELECT status FROM nodes.nodes WHERE node_id = $1`, installation.TargetNodeID).Scan(&health.TargetNodeStatus); err != nil {
+		return ModuleHealth{}, err
+	}
 
-func (s Service) ListInstallationCapabilities(ctx context.Context, ref string) ([]InstalledCapability, error) {
-	installationID, err := resolveInstallationID(ctx, s.DB, ref)
-	if err != nil {
-		return nil, err
+	if health.TargetNodeStatus != "active" {
+		health.MissingRequirements = append(health.MissingRequirements, "target node is not active")
 	}
-	return listInstalledCapabilities(ctx, s.DB, installationID)
-}
-
-func (s Service) deriveHealth(ctx context.Context, detail ModuleInstallationDetail) (ModuleHealthSnapshot, error) {
-	warnings := []string{}
-	missing := []string{}
-	status := ModuleHealthStatusOK
-	nodeStatus := ""
-	if err := s.DB.QueryRowContext(ctx, `SELECT status FROM nodes.nodes WHERE node_id = $1`, detail.Installation.TargetNodeID).Scan(&nodeStatus); err != nil {
-		return ModuleHealthSnapshot{}, err
+	if installation.Status == InstallationStatusFailed || installation.Status == InstallationStatusRemoved {
+		health.MissingRequirements = append(health.MissingRequirements, "installation status is "+installation.Status)
 	}
-	if nodeStatus != "active" {
-		status = ModuleHealthStatusBlocked
-		missing = append(missing, "target node is not active")
+	if len(namespaces) == 0 {
+		health.Warnings = append(health.Warnings, "no namespaces reserved")
 	}
-	if detail.Installation.Status == InstallationStatusFailed || detail.Installation.Status == InstallationStatusRemoved {
-		status = ModuleHealthStatusBlocked
-		missing = append(missing, "installation status is "+detail.Installation.Status)
+	health.MissingRequirements = append(health.MissingRequirements, compatibility.MissingRequirements...)
+	health.Warnings = append(health.Warnings, compatibility.Warnings...)
+	switch {
+	case len(health.MissingRequirements) > 0:
+		health.HealthStatus = ModuleHealthStatusBlocked
+	case len(health.Warnings) > 0:
+		health.HealthStatus = ModuleHealthStatusDegraded
 	}
-	if len(detail.Providers) == 0 {
-		status = ModuleHealthStatusDegraded
-		warnings = append(warnings, "no provider rows linked")
-	}
-	if len(detail.Capabilities) == 0 {
-		status = ModuleHealthStatusDegraded
-		warnings = append(warnings, "no capability endpoint rows linked")
-	}
-	if len(detail.Namespaces) == 0 {
-		status = ModuleHealthStatusDegraded
-		warnings = append(warnings, "no namespaces reserved")
-	}
-	for _, provider := range detail.Providers {
-		if provider.HealthStatus == capabilities.HealthStatusUnknown {
-			warnings = append(warnings, "provider health is unknown: "+provider.CompactAddress)
-			if status == ModuleHealthStatusOK {
-				status = ModuleHealthStatusDegraded
-			}
-		}
-	}
-	if len(detail.Compatibility.MissingRequirements) > 0 {
-		status = ModuleHealthStatusBlocked
-		missing = append(missing, detail.Compatibility.MissingRequirements...)
-	}
-	if len(detail.Compatibility.Warnings) > 0 {
-		warnings = append(warnings, detail.Compatibility.Warnings...)
-		if status == ModuleHealthStatusOK {
-			status = ModuleHealthStatusDegraded
-		}
-	}
-	sort.Strings(missing)
-	sort.Strings(warnings)
-	missingJSON, _ := json.Marshal(missing)
-	warningsJSON, _ := json.Marshal(warnings)
-	detailsJSON, _ := json.Marshal(map[string]any{
-		"provider_addresses":   providerAddresses(detail.Providers),
-		"capability_addresses": capabilityAddresses(detail.Capabilities),
-		"namespace_values":     namespaceValues(detail.Namespaces),
-	})
-
-	var health ModuleHealthSnapshot
-	err := s.DB.QueryRowContext(ctx, `
-		INSERT INTO modules.health_snapshots (
-			module_health_id, module_installation_id, health_status, installation_status,
-			target_node_status, provider_count, capability_count, namespace_count,
-			missing_requirements, warnings, details_json, metadata
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, '{}'::jsonb)
-		RETURNING module_health_id, module_installation_id, health_status, installation_status,
-		          target_node_status, provider_count, capability_count, namespace_count,
-		          missing_requirements, warnings, details_json, checked_at, metadata
-	`,
-		ids.NewModuleHealthID(),
-		detail.Installation.ModuleInstallationID,
-		status,
-		detail.Installation.Status,
-		nodeStatus,
-		len(detail.Providers),
-		len(detail.Capabilities),
-		len(detail.Namespaces),
-		missingJSON,
-		warningsJSON,
-		detailsJSON,
-	).Scan(
-		&health.ModuleHealthID,
-		&health.ModuleInstallationID,
-		&health.HealthStatus,
-		&health.InstallationStatus,
-		&health.TargetNodeStatus,
-		&health.ProviderCount,
-		&health.CapabilityCount,
-		&health.NamespaceCount,
-		&health.MissingRequirements,
-		&health.Warnings,
-		&health.DetailsJSON,
-		&health.CheckedAt,
-		&health.Metadata,
-	)
-	if err != nil {
-		return ModuleHealthSnapshot{}, err
-	}
-	health.MissingRequirements = jsonRaw(health.MissingRequirements)
-	health.Warnings = jsonRaw(health.Warnings)
-	health.DetailsJSON = jsonRaw(health.DetailsJSON)
-	health.Metadata = jsonRaw(health.Metadata)
+	sort.Strings(health.MissingRequirements)
+	sort.Strings(health.Warnings)
 	return health, nil
 }
 
@@ -913,12 +593,13 @@ func resolveInstallationID(ctx context.Context, q queryer, ref string) (string, 
 	return installationID, err
 }
 
-func listNamespaces(ctx context.Context, q queryer, installationID string) ([]ModuleNamespace, error) {
+func listNamespaces(ctx context.Context, q queryer, installationID string, includeHistorical bool) ([]ModuleNamespace, error) {
 	rows, err := q.QueryContext(ctx, `SELECT `+namespaceColumns()+`
 		FROM modules.namespaces
 		WHERE module_installation_id = $1
+		  AND ($2 OR namespace_kind NOT IN ('provider', 'capability'))
 		ORDER BY namespace_kind, namespace_key
-	`, installationID)
+	`, installationID, includeHistorical)
 	if err != nil {
 		return nil, err
 	}
@@ -1060,20 +741,6 @@ func reserveNamespacesTx(ctx context.Context, tx *sql.Tx, installation ModuleIns
 			value string
 		}{NamespaceKindDatabase, "database", paths.DatabaseName})
 	}
-	for _, provider := range manifest.Provides.Providers {
-		items = append(items, struct {
-			kind  string
-			key   string
-			value string
-		}{NamespaceKindProvider, provider.ProviderKey, "main@" + provider.ProviderKey})
-	}
-	for _, capability := range manifest.Provides.Capabilities {
-		items = append(items, struct {
-			kind  string
-			key   string
-			value string
-		}{NamespaceKindCapability, capability.ProviderKey + "." + capability.EndpointName, "main@" + capability.ProviderKey + "." + capability.EndpointName})
-	}
 	for _, obj := range manifest.Provides.ObjectTypes {
 		items = append(items, struct {
 			kind  string
@@ -1100,242 +767,6 @@ func reserveNamespacesTx(ctx context.Context, tx *sql.Tx, installation ModuleIns
 			item.value,
 			NamespaceStatusReserved,
 		); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func installDeclaredProvidersTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, installation ModuleInstallation, detail ModuleVersionInspection) (map[string]string, error) {
-	providerIDs := map[string]string{}
-	for _, decl := range detail.Providers {
-		providerID := ids.NewProviderID()
-		compactAddress := "main@" + decl.ProviderKey
-		metadata, _ := json.Marshal(map[string]any{
-			"module_installation_id": installation.ModuleInstallationID,
-			"module_version_id":      installation.ModuleVersionID,
-			"module_declaration_id":  decl.ModuleDeclarationID,
-			"module_owned":           true,
-			"exposure":               "installed_disabled",
-		})
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO capabilities.providers (
-				provider_id, provider_key, compact_address, display_name, description,
-				provider_type, node_id, scope_id, version, status, runtime_profile_json,
-				documentation_refs_json, package_ref, created_by_actor_id, metadata
-			)
-			VALUES ($1, $2, $3, $4, $5, 'module', $6, $7, $8, 'disabled', $9, '[]'::jsonb, $10, $11, $12)
-		`,
-			providerID,
-			decl.ProviderKey,
-			compactAddress,
-			decl.DisplayName,
-			decl.Description,
-			installation.TargetNodeID,
-			installation.InstallScopeID,
-			detail.Version.Version,
-			decl.RuntimeRequirements,
-			installation.ModuleInstallationID,
-			req.ActorID,
-			metadata,
-		); err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO capabilities.provider_health (
-				provider_id, health_status, availability_status, last_checked_at, message, details_json
-			)
-			VALUES ($1, 'unknown', 'unavailable', now(), 'module installed but not enabled/exposed', $2)
-		`, providerID, decl.HealthCheckSpec); err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO modules.installation_providers (
-				module_installation_id, module_declaration_id, provider_id, exposure_status, metadata
-			)
-			VALUES ($1, $2, $3, $4, '{}'::jsonb)
-		`, installation.ModuleInstallationID, decl.ModuleDeclarationID, providerID, ExposureStatusInstalledDisabled); err != nil {
-			return nil, err
-		}
-		providerIDs[decl.ProviderKey] = providerID
-	}
-	return providerIDs, nil
-}
-
-func installDeclaredCapabilitiesTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, installation ModuleInstallation, detail ModuleVersionInspection, providerIDs map[string]string) (map[string]string, error) {
-	capabilityIDs := map[string]string{}
-	for _, decl := range detail.Capabilities {
-		providerID := providerIDs[decl.ProviderKey]
-		if providerID == "" {
-			return nil, fmt.Errorf("capability declaration provider is not installed: %s", decl.ProviderKey)
-		}
-		classID := ids.NewCapabilityClassID()
-		endpointID := ids.NewCapabilityEndpointID()
-		endpointVersionID := ids.NewCapabilityEndpointVersionID()
-		classMetadata, _ := json.Marshal(map[string]any{
-			"module_installation_id": installation.ModuleInstallationID,
-			"module_declaration_id":  decl.ModuleDeclarationID,
-			"module_owned":           true,
-		})
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO capabilities.capability_classes (
-				capability_class_id, namespace, name, version, display_name,
-				description, form, input_schema_json, output_schema_json,
-				default_risk_level, default_policy_requirements_json, status, metadata
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', $12)
-		`,
-			classID,
-			decl.CapabilityClassNamespace,
-			decl.CapabilityClassName,
-			detail.Version.Version,
-			decl.DisplayName,
-			decl.Description,
-			decl.Form,
-			decl.InputSchemaJSON,
-			decl.OutputSchemaJSON,
-			decl.RiskLevel,
-			decl.PolicyRequirementsJSON,
-			classMetadata,
-		); err != nil {
-			return nil, err
-		}
-		endpointMetadata, _ := json.Marshal(map[string]any{
-			"module_installation_id": installation.ModuleInstallationID,
-			"module_declaration_id":  decl.ModuleDeclarationID,
-			"module_owned":           true,
-			"exposure":               "installed_disabled",
-		})
-		compactAddress := "main@" + decl.ProviderKey + "." + decl.EndpointName
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO capabilities.capability_endpoints (
-				capability_endpoint_id, provider_id, capability_class_id, endpoint_name,
-				compact_address, form, input_schema_json, output_schema_json, risk_level,
-				execution_authorization_level, side_effects_json, policy_requirements_json,
-				credential_requirements_json, approval_requirements_json, job_behavior_json,
-				session_behavior_json, stream_behavior_json, lease_behavior_json, status, metadata
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 'disabled', $14)
-		`,
-			endpointID,
-			providerID,
-			classID,
-			decl.EndpointName,
-			compactAddress,
-			decl.Form,
-			decl.InputSchemaJSON,
-			decl.OutputSchemaJSON,
-			decl.RiskLevel,
-			decl.ExecutionAuthorizationLevel,
-			decl.SideEffectsJSON,
-			decl.PolicyRequirementsJSON,
-			decl.CredentialRequirementsJSON,
-			endpointMetadata,
-		); err != nil {
-			return nil, err
-		}
-		versionManifest, _ := json.Marshal(map[string]any{
-			"module_id":              detail.Version.ModuleID,
-			"module_version_id":      detail.Version.ModuleVersionID,
-			"module_installation_id": installation.ModuleInstallationID,
-			"module_declaration_id":  decl.ModuleDeclarationID,
-			"manifest_hash":          detail.Version.ManifestHash,
-		})
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO capabilities.endpoint_versions (
-				capability_endpoint_version_id, capability_endpoint_id, version_label,
-				implementation_hash, manifest_json, input_schema_json, output_schema_json,
-				risk_level, execution_authorization_level, policy_requirements_json,
-				credential_requirements_json, approval_requirements_json, status, metadata
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, '{}'::jsonb, 'disabled', $12)
-		`,
-			endpointVersionID,
-			endpointID,
-			detail.Version.Version,
-			detail.Version.ManifestHash,
-			versionManifest,
-			decl.InputSchemaJSON,
-			decl.OutputSchemaJSON,
-			decl.RiskLevel,
-			decl.ExecutionAuthorizationLevel,
-			decl.PolicyRequirementsJSON,
-			decl.CredentialRequirementsJSON,
-			endpointMetadata,
-		); err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO modules.installation_capabilities (
-				module_installation_id, module_declaration_id, capability_class_id,
-				capability_endpoint_id, capability_endpoint_version_id, exposure_status,
-				usage_document_ids, metadata
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb, '{}'::jsonb)
-		`, installation.ModuleInstallationID, decl.ModuleDeclarationID, classID, endpointID, endpointVersionID, ExposureStatusInstalledDisabled); err != nil {
-			return nil, err
-		}
-		capabilityIDs[decl.ProviderKey+"."+decl.EndpointName] = endpointID
-		capabilityIDs[decl.EndpointName] = endpointID
-		_ = req
-	}
-	return capabilityIDs, nil
-}
-
-func installUsageDocumentsTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, installation ModuleInstallation, detail ModuleVersionInspection, capabilityIDs map[string]string) error {
-	for _, doc := range detail.UsageDocuments {
-		if doc.TargetKind != DeclarationTargetCapability {
-			continue
-		}
-		endpointID := capabilityIDs[doc.TargetRef]
-		if endpointID == "" {
-			return fmt.Errorf("usage document target was not installed: %s", doc.TargetRef)
-		}
-		pkg, err := getModulePackage(ctx, tx, detail.Version.ModulePackageID)
-		if err != nil {
-			return err
-		}
-		body, err := readFileWithinRoot(pkg.SourceURI, doc.Path)
-		if err != nil {
-			return err
-		}
-		bodyFormat := doc.BodyFormat
-		if bodyFormat != capabilities.UsageDocumentFormatMarkdown {
-			bodyFormat = capabilities.UsageDocumentFormatMarkdown
-		}
-		usageDocID := ids.NewCapabilityUsageDocumentID()
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO capabilities.usage_documents (
-				capability_usage_document_id, target_kind, target_id, target_address,
-				title, version_label, body_format, body, section_map_json,
-				visibility_policy_json, review_status, content_hash, source_kind,
-				source_ref, created_by_actor_id, metadata
-			)
-			VALUES ($1, 'capability_endpoint', $2, null, $3, $4, $5, $6, $7, $8, $9, $10, 'manifest', $11, $12, $13)
-		`,
-			usageDocID,
-			endpointID,
-			doc.Title,
-			detail.Version.Version,
-			bodyFormat,
-			string(body),
-			doc.SectionMapJSON,
-			doc.VisibilityPolicyJSON,
-			capabilities.UsageReviewStatusPendingReview,
-			doc.ContentHash,
-			doc.ModuleDeclarationID,
-			req.ActorID,
-			doc.Metadata,
-		); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE modules.installation_capabilities
-			SET usage_document_ids = usage_document_ids || to_jsonb($1::text),
-			    updated_at = now()
-			WHERE module_installation_id = $2
-			  AND capability_endpoint_id = $3
-		`, usageDocID, installation.ModuleInstallationID, endpointID); err != nil {
 			return err
 		}
 	}
@@ -1439,31 +870,4 @@ func resolveScope(ctx context.Context, q queryer, ref string) (scopeRecord, erro
 		WHERE scope_id = $1 OR scope_key = $1 OR slug = $1
 	`, strings.TrimSpace(ref)).Scan(&scope.ID, &scope.Key, &scope.Slug)
 	return scope, err
-}
-
-func providerAddresses(providers []InstalledProvider) []string {
-	out := make([]string, 0, len(providers))
-	for _, provider := range providers {
-		out = append(out, provider.CompactAddress)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func capabilityAddresses(capabilityList []InstalledCapability) []string {
-	out := make([]string, 0, len(capabilityList))
-	for _, capability := range capabilityList {
-		out = append(out, capability.CompactAddress)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func namespaceValues(namespaces []ModuleNamespace) []string {
-	out := make([]string, 0, len(namespaces))
-	for _, namespace := range namespaces {
-		out = append(out, namespace.NamespaceValue)
-	}
-	sort.Strings(out)
-	return out
 }

@@ -96,7 +96,7 @@ func newNamedAccountFixture(t *testing.T, tool, identity string, retired bool) a
 		t.Fatal(err)
 	}
 	wrapper := filepath.Join(filepath.Dir(root), "loom-"+identity+"-"+tool)
-	script := strings.NewReplacer("@basecampAccountID@", "300001", "@identity@", identity, "@retired@", fmt.Sprint(retired), "@bash@", bash, "@coreutils@", core, "@cacert@", "/nix/store/fixture-ca", "@authRoot@", root, "@owner@", actor.Username, "@tool@", tool, "@native@", native, "@childPath@", core+"/bin").Replace(readRepoFile(t, "nix/files/morathustra-account-tool.sh"))
+	script := strings.NewReplacer("@identity@", identity, "@basecampAccountID@", "9000005", "@retired@", fmt.Sprint(retired), "@bash@", bash, "@coreutils@", core, "@cacert@", "/nix/store/fixture-ca", "@authRoot@", root, "@owner@", actor.Username, "@tool@", tool, "@native@", native, "@childPath@", core+"/bin").Replace(readRepoFile(t, "nix/files/morathustra-account-tool.sh"))
 	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func morathustraAccountWrapperDispatch(t *testing.T, identity string) {
 					}
 				}
 			} else {
-				for _, want := range []string{"arg=--profile\narg=" + identity + "\narg=me", "BASECAMP_NO_KEYRING=1", "BASECAMP_ACCOUNT_ID=300001", "BASECAMP_BASE_URL=https://3.basecampapi.com"} {
+				for _, want := range []string{"arg=--profile\narg=" + identity + "\narg=me", "BASECAMP_NO_KEYRING=1", "BASECAMP_ACCOUNT_ID=9000005", "BASECAMP_BASE_URL=https://3.basecampapi.com"} {
 					if !strings.Contains(out, want) {
 						t.Error("wrong Basecamp binding")
 					}

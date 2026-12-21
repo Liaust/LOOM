@@ -19,6 +19,7 @@ import (
 func newNotesPipelinesCommand(opts *options) *cobra.Command {
 	root := &cobra.Command{Use: "pipelines", Short: "Inspect and repair unified Notes file pipelines"}
 	root.AddCommand(newNotesPipelineStatusCommand(opts), newNotesPipelineListCommand(opts, false), newNotesPipelineInspectCommand(opts), newNotesPipelineListCommand(opts, true), newNotesPipelineRetryCommand(opts), newNotesPipelinePolicyCommand(opts), newNotesPipelineBackfillCommand(opts))
+	root.AddCommand(newNotesEligibilityCommand(opts))
 	return root
 }
 

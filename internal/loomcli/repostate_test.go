@@ -30,7 +30,7 @@ func TestRepositoryStateInitCLIIsDryRunFirstAndDigestBound(t *testing.T) {
 	repository := newCLIRepositoryStateGitRepo(t)
 	pack := newCLIRepositoryStatePack(t)
 	args := append([]string{"--json", "repo-state", "init"}, cliRepositoryStateFlags(repository, pack)...)
-	stdout, stderr, err := executeRootCommand(args...)
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newRepositoryStateCommand), args...)
 	if err != nil {
 		t.Fatalf("plan error=%v stderr=%s stdout=%s", err, stderr, stdout)
 	}
@@ -46,11 +46,11 @@ func TestRepositoryStateInitCLIIsDryRunFirstAndDigestBound(t *testing.T) {
 	}
 
 	missingConfirmation := append(append([]string{"repo-state", "init"}, cliRepositoryStateFlags(repository, pack)...), "--apply", "--plan-digest", plan.Digest)
-	if _, _, err := executeRootCommand(missingConfirmation...); err == nil || !strings.Contains(err.Error(), "confirmation") {
+	if _, _, err := executeOwnerCommand(ownerTestRoot(newRepositoryStateCommand), missingConfirmation...); err == nil || !strings.Contains(err.Error(), "confirmation") {
 		t.Fatalf("missing confirmation error=%v", err)
 	}
 	applyArgs := append(append([]string{"--json", "repo-state", "init"}, cliRepositoryStateFlags(repository, pack)...), "--apply", "--plan-digest", plan.Digest, "--yes")
-	stdout, stderr, err = executeRootCommand(applyArgs...)
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newRepositoryStateCommand), applyArgs...)
 	if err != nil {
 		t.Fatalf("apply error=%v stderr=%s stdout=%s", err, stderr, stdout)
 	}
@@ -70,7 +70,7 @@ func TestRepositoryStateInitCLIIsDryRunFirstAndDigestBound(t *testing.T) {
 func TestRepositoryStateValidateCLIUsesOptionalExplicitMembership(t *testing.T) {
 	repository := newCLIRepositoryStateGitRepo(t)
 	pack := newCLIRepositoryStatePack(t)
-	planOutput, _, err := executeRootCommand(append([]string{"--json", "repo-state", "init"}, cliRepositoryStateFlags(repository, pack)...)...)
+	planOutput, _, err := executeOwnerCommand(ownerTestRoot(newRepositoryStateCommand), append([]string{"--json", "repo-state", "init"}, cliRepositoryStateFlags(repository, pack)...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,13 +78,13 @@ func TestRepositoryStateValidateCLIUsesOptionalExplicitMembership(t *testing.T) 
 	if err := json.Unmarshal([]byte(planOutput), &plan); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := executeRootCommand(append(append([]string{"repo-state", "init"}, cliRepositoryStateFlags(repository, pack)...), "--apply", "--plan-digest", plan.Digest, "--yes")...); err != nil {
+	if _, _, err := executeOwnerCommand(ownerTestRoot(newRepositoryStateCommand), append(append([]string{"repo-state", "init"}, cliRepositoryStateFlags(repository, pack)...), "--apply", "--plan-digest", plan.Digest, "--yes")...); err != nil {
 		t.Fatal(err)
 	}
 	cliRepositoryStateGit(t, repository, "add", repostate.StateRoot)
 	cliRepositoryStateGit(t, repository, "-c", "user.name=LOOM Test", "-c", "user.email=loom-test@example.invalid", "commit", "-qm", "add repository state")
 
-	stdout, stderr, err := executeRootCommand(
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newRepositoryStateCommand),
 		"--json", "repo-state", "validate", "--path", repository,
 		"--repository-id", cliRepositoryID,
 		"--owner-project-id", cliProjectID,
@@ -119,7 +119,7 @@ func TestRepositoryStateMigrationPlanCLIReportsWithoutMutation(t *testing.T) {
 	cliRepositoryStateGit(t, repository, "add", ".project")
 	cliRepositoryStateGit(t, repository, "-c", "user.name=LOOM Test", "-c", "user.email=loom-test@example.invalid", "commit", "-qm", "add project state")
 	args := append([]string{"--json", "repo-state", "migration-plan"}, cliRepositoryStateFlags(repository, pack)...)
-	stdout, stderr, err := executeRootCommand(args...)
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newRepositoryStateCommand), args...)
 	if err != nil {
 		t.Fatalf("migration plan error=%v stderr=%s stdout=%s", err, stderr, stdout)
 	}
@@ -145,14 +145,14 @@ func TestRepositoryStateMigrationPlanCLIReportsWithoutMutation(t *testing.T) {
 }
 
 func TestRepositoryStateCommandsRequireExplicitPathAndCompleteApplyReview(t *testing.T) {
-	if _, _, err := executeRootCommand("repo-state", "validate"); err == nil || !strings.Contains(err.Error(), "--path is required") {
+	if _, _, err := executeOwnerCommand(ownerTestRoot(newRepositoryStateCommand), "repo-state", "validate"); err == nil || !strings.Contains(err.Error(), "--path is required") {
 		t.Fatalf("validate missing path error=%v", err)
 	}
 	repository := newCLIRepositoryStateGitRepo(t)
 	pack := newCLIRepositoryStatePack(t)
 	args := append([]string{"repo-state", "migration-plan"}, cliRepositoryStateFlags(repository, pack)...)
 	args = append(args, "--apply", "--yes")
-	if _, _, err := executeRootCommand(args...); err == nil || !strings.Contains(err.Error(), "reviewed plan digest") {
+	if _, _, err := executeOwnerCommand(ownerTestRoot(newRepositoryStateCommand), args...); err == nil || !strings.Contains(err.Error(), "reviewed plan digest") {
 		t.Fatalf("apply missing digest error=%v", err)
 	}
 }

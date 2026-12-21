@@ -6,7 +6,7 @@ import {markdown} from '@codemirror/lang-markdown';
 import {CompletionContext} from '@codemirror/autocomplete';
 import {fileTitle,titleFilename} from '../renderer/document-title.js';
 import {renameProperty,frontmatter} from '../renderer/frontmatter.js';
-import {completionRequest} from '../renderer/note-completions.js';
+import {completionRequest,noteCompletionSource,noteCompletionDetail,completionAppearance} from '../renderer/note-completions.js';
 import {languageSupport,syntaxThemes,syntaxTheme} from '../renderer/syntax-themes.js';
 import {noteMetadata} from '../src/note-metadata.mjs';
 import {NoteGraph} from '../src/note-graph.mjs';
@@ -29,6 +29,30 @@ test('completion begins at tag/wiki target and never inside code or metadata',()
   const request=text=>{const state=EditorState.create({doc:text,extensions:[markdown()]});return completionRequest(new CompletionContext(state,text.length,false));};
   assert.deepEqual(request('A [[Tar'),{kind:'link',from:4,query:'Tar'});assert.deepEqual(request('A #phys'),{kind:'tag',from:3,query:'phys'});
   for(const text of ['`[[literal`','```\n[[literal','---\ntags: [phy','[[Target|label','[[Target#heading'])assert.equal(request(text),null,text);
+});
+test('themed completion rows retain source location, alias identity and offline qualification',()=>{
+  assert.equal(completionAppearance.tooltipClass(),'loom-completions');
+  assert.equal(completionAppearance.optionClass({loomKind:'link'}),'loom-note-completion');
+  assert.equal(completionAppearance.optionClass({label:'print'}),'');
+  assert.equal(noteCompletionDetail({name:'Paper',path:'Notes/Physics/Paper.md'},'link','main'),'Notes/Physics/');
+  assert.equal(noteCompletionDetail({name:'Alias',path:'Notes/Physics/Paper.md'},'link','cached'),'Cached · Notes/Physics/Paper.md');
+  assert.equal(noteCompletionDetail({name:'README',path:'README.md'},'link','main'),'README.md');
+  assert.equal(noteCompletionDetail({name:'subject/physics',path:'Notes/Paper.md'},'tag','main'),undefined);
+  assert.equal(noteCompletionDetail({name:'subject/physics'},'tag','local'),'Local');
+});
+test('styled wikilink and tag completions preserve insertion and do not mutate during presentation',async()=>{
+  for(const [text,kind,item,expected] of [
+    ['[[Pa','link',{name:'Paper',path:'Notes/Physics/Paper.md'},'Notes/Physics/Paper]]'],
+    ['![[Pa','link',{name:'Paper.pdf',path:'Library/Paper.pdf'},'Library/Paper.pdf]]'],
+    ['#ph','tag',{name:'#physics',path:'Notes/Paper.md'},'physics'],
+  ]){
+    const state=EditorState.create({doc:text,extensions:[markdown()]}),calls=[];
+    const result=await noteCompletionSource({suggest:async()=>({items:[item],origin:'main'})})(new CompletionContext(state,text.length,false));
+    assert.equal(state.doc.toString(),text);assert.equal(result.options[0].loomKind,kind);
+    const view={state,dispatch:transaction=>calls.push(state.update(transaction))};
+    result.options[0].apply(view,result.options[0],result.from,text.length);
+    assert.equal(calls.length,1);assert.equal(calls[0].state.doc.sliceString(result.from),expected);
+  }
 });
 test('offline graph uses local aliases, excludes removed pending links, and retains Main cache separately',async()=>{
   const db=new DatabaseSync(':memory:'),a={root:'box',path:'Notes/A.md',text:'[[B]] #local',pending:false},b={root:'box',path:'Notes/B.md',text:'---\naliases: [Bee]\n---\nB'};

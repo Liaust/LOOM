@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"loom.local/loom/internal/backupstrategy"
 	"loom.local/loom/internal/cloudstorage"
 	"loom.local/loom/internal/config"
 	"loom.local/loom/internal/correlation"
@@ -208,6 +209,14 @@ func renderCloudStatus(cmd *cobra.Command, report cloudstorage.StatusReport) {
 	}
 	if report.SnapshotStore != nil {
 		fmt.Fprintf(out, "Snapshot store: %s initialized=%t\n", report.SnapshotStore.Status, report.SnapshotStore.Initialized)
+	}
+	if report.ProviderRemainingBytes != nil {
+		fmt.Fprintf(out, "Provider remaining %d bytes\n", *report.ProviderRemainingBytes)
+	} else if report.ProviderCapacityStatus != "" {
+		fmt.Fprintf(out, "Provider remaining %s\n", report.ProviderCapacityStatus)
+	}
+	if restored := report.VerifiedFilesystemRestore; restored != nil {
+		fmt.Fprintf(out, "Last verified two-disk database restore %s (%s)\n", restored.VerifiedAt.Format(time.RFC3339), restored.ArchiveRef)
 	}
 	renderCloudRemoteState(out, report.RemoteState)
 	if len(report.Roots) > 0 {
@@ -538,6 +547,10 @@ func newCloudSnapshotStatusCommand(opts *options) *cobra.Command {
 					return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
 				}
 				if opts.plainOutput {
+					if latest := envelope.Data.Producer.LatestUpload; latest != nil && latest.FailureCode == "openclaw_recovery_incomplete" {
+						fmt.Fprintln(cmd.OutOrStdout(), "incomplete")
+						return nil
+					}
 					fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.Cloud.Status)
 					return nil
 				}
@@ -954,16 +967,7 @@ func cloudSnapshotRestoreDrillCommand(opts *options, loadLocalConfig func(*optio
 				if err != nil {
 					return renderError(cmd, opts, commandCtx.CorrelationID, err)
 				}
-				if opts.jsonOutput {
-					return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-				}
-				if opts.plainOutput {
-					fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.Status)
-					return nil
-				}
-				renderCloudRestoreDrill(cmd, envelope.Data)
-				renderResponseMeta(cmd, opts, envelope.Meta)
-				return nil
+				return renderCloudRestoreDrillResponse(cmd, opts, envelope, args[0], dryRun, true)
 			}
 			runtimeConfig, cloudConfig, err := loadLocalConfig(opts, cloudConfigPath)
 			if err != nil {
@@ -985,15 +989,7 @@ func cloudSnapshotRestoreDrillCommand(opts *options, loadLocalConfig func(*optio
 			if err != nil {
 				return renderError(cmd, opts, correlationID, err)
 			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(response.Success(correlationID, result))
-			}
-			if opts.plainOutput {
-				fmt.Fprintln(cmd.OutOrStdout(), result.Status)
-				return nil
-			}
-			renderCloudRestoreDrill(cmd, result)
-			return nil
+			return renderCloudRestoreDrillResponse(cmd, opts, response.Success(correlationID, result), args[0], dryRun, false)
 		},
 	}
 	cmd.Flags().StringVar(&cloudConfigPath, "cloud-config", cloudstorage.DefaultConfigPath, "path to LOOM cloud config JSON")
@@ -1010,6 +1006,7 @@ func cloudSnapshotRestoreDrillCommand(opts *options, loadLocalConfig func(*optio
 func configureCloudRestoreAuthority(input *cloudstorage.CloudRestoreDrillInput, runtimeConfig config.Config, targetDatabase string) error {
 	input.ActiveDatabase = runtimeConfig.RestoreOperationalDatabase
 	input.Owner = runtimeConfig.RestoreOperationalOwner
+	input.MigrationsDir = runtimeConfig.MigrationsDir
 	input.ProvenanceDatabaseURL = runtimeConfig.ProvenanceDBURL
 	input.ProvenanceTargetDatabase = strings.TrimSpace(targetDatabase)
 	input.ProvenanceActiveDatabase = runtimeConfig.RestoreProvenanceDatabase
@@ -1464,8 +1461,24 @@ func renderCloudProducerEvidence(cmd *cobra.Command, producer maintenance.CloudP
 	if !producer.ObservedAt.IsZero() {
 		observed = producer.ObservedAt.UTC().Format(time.RFC3339Nano)
 	}
-	fmt.Fprintf(out, "Producer evidence: %s; current protection=%s; restore/per-project inclusion=unknown; observed=%s\n", firstNonEmptyCLI(producer.EvidenceBasis, "unknown"), firstNonEmptyCLI(producer.CurrentProtection, "unknown"), observed)
+	fmt.Fprintf(out, "Producer evidence %s, current protection=%s, freshness=%s, restore/per-project inclusion=unknown, observed=%s\n", firstNonEmptyCLI(producer.EvidenceBasis, "unknown"), firstNonEmptyCLI(producer.CurrentProtection, "unknown"), firstNonEmptyCLI(producer.Freshness, "unknown"), observed)
 	if upload := producer.LatestUpload; upload != nil {
+		switch upload.FailureCode {
+		case "openclaw_recovery_incomplete":
+			fmt.Fprintln(out, "Backup incomplete: Borg saved the archive, but the current OpenClaw export could not be verified.")
+		case "notes_recovery_incomplete":
+			fmt.Fprintln(out, "Backup incomplete. Borg retained the archive with unverified coverage for the scheduled Notes cohort.")
+		case "scheduled_package_unavailable":
+			fmt.Fprintln(out, "The scheduled archive has no committed recovery package for its night.")
+		}
+		if upload.Committed != nil {
+			fmt.Fprintf(out, "Archive committed=%t coverage=%s\n", *upload.Committed, upload.Coverage)
+		}
+		if upload.ProtectionNight != "" {
+			fmt.Fprintf(out, "Night %s, Notes cohort=%s (%s), Mac capture=%s, OpenClaw export=%s\n",
+				upload.ProtectionNight, declarationDisplay(upload.NotesCaptureID), firstNonEmptyCLI(upload.NotesCoverage, "unknown"),
+				firstNonEmptyCLI(upload.NotesMacCoverage, "unknown"), firstNonEmptyCLI(upload.OpenClawCoverage, "unknown"))
+		}
 		captured := "unknown"
 		if upload.CapturedAt != nil {
 			captured = upload.CapturedAt.UTC().Format(time.RFC3339Nano)
@@ -1474,6 +1487,10 @@ func renderCloudProducerEvidence(cmd *cobra.Command, producer maintenance.CloudP
 		fmt.Fprintf(out, "Packages: backup_operation=%s operational=%s provenance=%s\n", declarationDisplay(upload.BackupOperationID), declarationDisplay(upload.OperationalPackageID), declarationDisplay(upload.ProvenancePackageID))
 	}
 	fmt.Fprintf(out, "Producer findings: open=%d warnings=%d critical=%d; last_failure=%s\n", producer.OpenFindingCount, producer.WarningFindings, producer.CriticalFindings, timePtrOrDash(producer.LastFailureAt))
+	if producer.CurrentFindings != nil && producer.HistoricalFindings != nil && producer.RetiredFindings != nil {
+		fmt.Fprintf(out, "Open findings by outcome, current=%d earlier=%d retired=%d\n",
+			producer.CurrentFindings.Open, producer.HistoricalFindings.Open, producer.RetiredFindings.Open)
+	}
 }
 
 func renderCloudSnapshotSummary(cmd *cobra.Command, result cloudstorage.SnapshotListResult) {
@@ -1589,7 +1606,13 @@ func renderCloudSnapshotVerify(cmd *cobra.Command, result cloudstorage.SnapshotV
 	if result.ManifestPath != "" {
 		fmt.Fprintf(out, "Manifest: %s\n", result.ManifestPath)
 	}
-	if result.SourceManifestSHA256 != "" {
+	_, attemptedRootEvidence := result.Checks["authenticated_root_evidence"]
+	switch {
+	case result.RecoveryEvidence != nil,
+		result.Backend == cloudstorage.SnapshotBackendBorg && result.Profile == cloudstorage.SnapshotVerifyProfileArchiveData,
+		attemptedRootEvidence && result.Status == cloudstorage.SnapshotStatusFailed:
+		renderCloudSnapshotRecoverySet(cmd, cloudstorage.SummarizeSnapshotRecoverySet(result))
+	case result.SourceManifestSHA256 != "":
 		fmt.Fprintf(out, "Authenticated source manifest: %s\n", result.SourceManifestSHA256)
 		for _, root := range result.RootCoverage {
 			fmt.Fprintf(out, "Retained root: %s (path sha256:%s; snapshot %s)\n", root.Name, root.PathSHA256, root.SnapshotAt.Format(time.RFC3339))
@@ -1600,6 +1623,56 @@ func renderCloudSnapshotVerify(cmd *cobra.Command, result cloudstorage.SnapshotV
 	for _, err := range result.Errors {
 		fmt.Fprintf(out, "Error: %s\n", err)
 	}
+}
+
+func renderCloudSnapshotRecoverySet(cmd *cobra.Command, summary cloudstorage.SnapshotRecoverySet) {
+	out := cmd.OutOrStdout()
+	fmt.Fprintln(out, "Recovery evidence from this receipt")
+	if summary.ManifestGeneration > 0 {
+		fmt.Fprintf(out, "  Historical inclusion covers %d roots (%d Box), captured %s.\n",
+			summary.HistoricalRoots, summary.HistoricalBoxRoots, summary.CapturedAt.Format(time.RFC3339))
+		fmt.Fprintf(out, "  Authenticated source manifest v%d (SHA-256 prefix %s).\n",
+			summary.ManifestGeneration, summary.SourceManifestSHA256[:12])
+	} else {
+		fmt.Fprintln(out, "  Historical inclusion and source manifest authentication are unverified.")
+	}
+	for _, pkg := range []struct {
+		name      string
+		evidenced bool
+	}{
+		{"Operational package identity", summary.OperationalPackage},
+		{"Provenance package identity", summary.ProvenancePackage},
+	} {
+		if pkg.name == "Provenance package identity" && summary.RecoveryProfile == backupstrategy.RecoveryProfileCoreOnly {
+			fmt.Fprintln(out, "  Archive uses the Core-only recovery profile.")
+			continue
+		}
+		status := "unverified"
+		if pkg.evidenced {
+			status = "evidenced"
+		}
+		fmt.Fprintf(out, "  %s is %s.\n", pkg.name, status)
+	}
+	for _, group := range []struct {
+		name  string
+		count int
+	}{
+		{"Notes recovery cohorts", summary.NotesCohorts},
+		{"Hermes recovery packages", summary.HermesPackages},
+	} {
+		if group.count == 0 {
+			fmt.Fprintf(out, "  %s are unverified.\n", group.name)
+		} else {
+			fmt.Fprintf(out, "  %s evidenced (%d).\n", group.name, group.count)
+		}
+	}
+	if summary.ArchiveDataVerified {
+		fmt.Fprintln(out, "  Archive data verification completed for this exact archive.")
+	} else {
+		fmt.Fprintln(out, "  Archive data verification is unverified.")
+	}
+	fmt.Fprintln(out, "  A tested restore is unverified.")
+	fmt.Fprintln(out, "  Source revision, reader support, native exports, database and file consistency, client-only changes, and independent keys are unverified.")
 }
 
 func renderCloudSnapshotFetch(cmd *cobra.Command, result cloudstorage.SnapshotFetchResult) {
@@ -1614,37 +1687,6 @@ func renderCloudSnapshotFetch(cmd *cobra.Command, result cloudstorage.SnapshotFe
 	}
 	fmt.Fprintf(out, "Target: %s\n", result.TargetDir)
 	fmt.Fprintf(out, "Verification: %s\n", result.Verification.Status)
-}
-
-func renderCloudRestoreDrill(cmd *cobra.Command, result cloudstorage.CloudRestoreDrillResult) {
-	out := cmd.OutOrStdout()
-	fmt.Fprintf(out, "Cloud restore drill: %s\n", result.Status)
-	fmt.Fprintf(out, "Ref: %s\n", result.Ref)
-	if result.Backend != "" {
-		fmt.Fprintf(out, "Backend: %s\n", result.Backend)
-	}
-	if result.Archive != "" {
-		fmt.Fprintf(out, "Archive: %s\n", result.Archive)
-	}
-	if result.RemoteURI != "" {
-		fmt.Fprintf(out, "Remote: %s\n", result.RemoteURI)
-	}
-	fmt.Fprintf(out, "Staging: %s\n", result.StagingDir)
-	if result.Plan != nil {
-		fmt.Fprintf(out, "Target database: %s\n", result.Plan.TargetDatabase)
-	}
-	if result.Result != nil {
-		fmt.Fprintf(out, "Target database: %s\n", result.Result.TargetDatabase)
-	}
-	if result.DirectPlan != nil {
-		fmt.Fprintf(out, "Direct manifest: %s\n", result.DirectPlan.ManifestSHA256)
-		fmt.Fprintf(out, "Operational package: %s\n", result.DirectPlan.OperationalVerification.ManifestSHA256)
-		fmt.Fprintf(out, "Provenance package: %s\n", result.DirectPlan.ProvenanceVerification.ManifestSHA256)
-	}
-	if result.DirectResult != nil {
-		fmt.Fprintf(out, "Operational recovery: %s\n", result.DirectResult.OperationalRecovery.Status)
-		fmt.Fprintf(out, "Provenance recovery: %s\n", result.DirectResult.ProvenanceRecovery.Status)
-	}
 }
 
 func renderCloudSnapshotRetentionPlan(cmd *cobra.Command, plan cloudstorage.SnapshotRetentionPlan) {

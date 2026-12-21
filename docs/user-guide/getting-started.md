@@ -1,100 +1,34 @@
 ---
 title: "Getting Started"
-description: "Use a configured LOOM installation and choose the right interface and information source."
-audience: [user, operator, agent]
+description: "Check a configured workspace and prepare two fictional quotes for a first task."
+audience: [user, agent]
 tags: [loom, user-guide]
 status: draft
-verified_at: "2026-09-15"
-source_scope: ["internal/loomcli/root.go", "internal/loomcli/enter.go", "internal/loomcli/project_context.go"]
-related: ["[[External Agents And AI LOOM Pack]]", "[[Projects]]", "[[Canonical Paths]]", "[[Automation]]", "[[Notes And Search]]", "[[Diagnostics And Support]]", "[[Command Safety]]", "[[ORCA Main Operations]]"]
+verified_at: null
+source_scope: ["internal/loomcli/root.go", "internal/loomcli/files.go"]
+related: ["[[Build and First Run]]", "[[Files and Inbox]]", "[[Health and Recovery]]"]
 aliases: ["Start With LOOM"]
 ---
 
-# Getting Started
+# Getting started
 
-## First, Know Which System You Are Using
+This page assumes the daemon and your workspace access are already configured.
+For a source checkout, start with [Build and first run](../operations/installation.md).
 
-This page assumes a configured installation. For a new machine, read
-[Installation](../operations/installation.md). A source checkout or CLI binary
-does not imply that a daemon, database, identity, network or agent is ready.
+1. Open **Files** and select the intended Box. A Box is a configured work
+   context; selecting it does not grant access to restricted locations.
+2. Confirm you can see your synthetic files, not someone else's. From a CLI
+   configured for the same installation, `loom files roots --json` lists
+   the original-file roots visible to you. A connection error is not an
+   empty folder.
+3. In an ordinary `Workshops/` folder in that Box, make two small text
+   files. No database import or indexing is needed.
 
-Main owns global coordination, policy, discovery, knowledge and archive
-services. Workspace nodes own their live local files. Confirm the selected
-context before interpreting output:
-
-```sh
-loom version
-loom status
-loom health
-```
-
-`version` identifies the CLI. `status` gives an operational summary;
-`health` checks the selected backend. Use `loom --json status` for structured
-output. Open the terminal Portal with `loom enter`.
-
-## Work With A Project
-
-Projects are ordinary directories. New projects start with `notes/`, `repos/`,
-`.loom/` declarations and `.project/` development context. They do not
-automatically create Git repositories or enroll every file in a search engine.
-
-Edit code and documents normally. Declare only the resources that LOOM should
-manage, then use the project plan/apply/status workflow. An existing project
-can explain its development context without starting deployment:
-
-```sh
-loom project context <project-ref-or-path>
-loom project status <project-ref-or-path>
-```
-
-See [Projects](projects.md) for creation, declared membership, application
-prerequisites, archival and compatibility with legacy layouts. A Git worktree
-is an implementation checkout, not a new canonical project or deployment.
-
-## Optional Agent Interface
-
-If the operator configured Hermes with the MINA template, open that workspace
-through ORCA or a terminal on Main and run `hermes --tui` with its configured
-`HERMES_HOME`. The same profile may also serve a configured Discord or other
-gateway. TUI and gateway conversations remain distinct sessions, even when
-their shared profile makes earlier context retrievable.
-
-MINA is an optional persona, not a requirement for the CLI or a built-in model.
-Her source template grants neither credentials nor access to a desktop.
-Read [Agent integration](agents.md) for tools, accounts and native runtime ownership.
-
-## Ask The Right Source
-
-| Question | First route |
+| Fictional file | Quote |
 | --- | --- |
-| Where is the current file or version? | Objects and technical inspection |
-| What does a source document say? | Notes search, then the exact cited passage |
-| What was decided, constrained, superseded or left unresolved? | Provenance search, then exact record/candidate/case |
-| Which project/repository should I work in? | Project registry or qualified project/repository discovery |
-| What was said in an agent conversation? | The harness's session/history tools |
+| `north-hall.txt` | North Hall: room EUR 480, equipment included, seats 40. |
+| `river-room.txt` | River Room: room EUR 420, equipment EUR 100, seats 40. |
 
-Notes results remain source material. Provenance candidates remain pending
-until reconciled. Neither indexing nor backup automatically accepts a decision.
-Check enrollment and processing state when a search is empty.
-
-## Background Work And Recovery
-
-LOOM schedules target capabilities; workers have their own policy and run
-history. A scheduled next occurrence is not proof of successful execution.
-Inspect the actual run, coverage and failure before retrying. Model-driven
-Hermes automation is a different runtime until a LOOM adapter explicitly owns
-it. See [Automation](automation.md).
-
-Daily timing is operator configuration, not a universal timezone or installed
-default. Recovery coverage must match the data you care about; a cloud archive
-listing alone is not a completed restore proof.
-
-## When A Route Is Unavailable
-
-Preserve the command, selected context and bounded error. Do not change
-permissions or switch machines merely to bypass a refusal. Main Chromium,
-ORCA's shared browser, paired Mac computer use and SSH are separate routes.
-
-Restoring project files can deliberately leave runtime services inactive.
-A successful copy or restore is not permission to restart an application.
-See [[Command Safety]] and [[Diagnostics And Support]] for operations.
+Use these files in [Files and Inbox](workspace.md). The expected all-in totals
+are EUR 480 and EUR 520 respectively; North Hall is EUR 40 cheaper. Make the difference
+traceable to the quotes.

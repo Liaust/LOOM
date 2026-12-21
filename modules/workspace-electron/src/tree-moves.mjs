@@ -3,7 +3,7 @@ import { lstat, mkdir } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { normalize, digest } from './local-files.mjs';
+import { normalize, digest, assertMovePaths } from './local-files.mjs';
 import {savedRoot,sameBoxRoots} from './box-roots.mjs';
 
 const inside = (value, parent) => value === parent || value.startsWith(`${parent}/`);
@@ -33,6 +33,21 @@ export class TreeMoves {
     if (value?.kind !== 'tree_move') throw Error('The saved folder move is missing.');
     return value;
   }
+  cancelPreview(op,reason,supersededBy) {
+    if(op.state!=='preview'||op.receipt||op.localFiles||op.placement?.stage!=='waiting'||op.placement.identity||op.placement.mapped)throw Error('Only an unconfirmed folder preview can be dismissed. Submitted moves and files are preserved.');
+    op.state='cancelled';op.reason=reason;
+    op.cancellation={mode:'unconfirmed_preview',previousState:'preview',at:new Date().toISOString(),...(supersededBy?{supersededBy}:{})};
+    this.owner.saveOp(op);
+  }
+  async dismiss(id,{root,reason='Folder preview dismissed; no move was submitted.'}={}) {
+    return this.owner.change(async()=>{
+      if(this.owner.suspended)throw Error('Recovery capture is in progress. The preview is preserved.');
+      const op=this.get(id);this.owner.boxes.identity(savedRoot(op),op.box_id,op.box_key);
+      if(root&&savedRoot(op)!==root)throw Error('The folder preview belongs to another Box.');
+      if(op.state==='cancelled'&&op.cancellation?.mode==='unconfirmed_preview')return {operation_id:id,status:'cancelled'};
+      this.cancelPreview(op,reason);return {operation_id:id,status:'cancelled'};
+    });
+  }
   affected(op) { return [...this.owner.byID.values()].filter(r => r.root === savedRoot(op) && !r.deleted && inside(r.path, op.path)); }
   assertAvailable(relative,root='box') {
     for (const row of this.owner.db.prepare("SELECT record FROM native_operations WHERE state IN ('queued','pending','held','accepted') AND json_extract(record,'$.kind')='tree_move' AND json_extract(record,'$.placement.stage')<>'done'").all()) {
@@ -60,7 +75,7 @@ export class TreeMoves {
   async preview(from, to,{root='box',target_root=root,box_id}={}) {
     sameBoxRoots(root,target_root);
     from = normalize(from); to = normalize(to);
-    if (inside(from, to) || inside(to, from)) throw Error('Choose a separate destination folder.');
+    assertMovePaths(from,to,true);
     const owner = this.owner;
     const binding=owner.boxes.identity(root,box_id);this.assertAvailable(from,root);this.assertAvailable(to,root);
     const op = { id: `desktop_tree_${randomUUID().replaceAll('-', '')}`, ...binding, kind: 'tree_move', fileKey: 'tree', path: from, target: to,
@@ -69,17 +84,29 @@ export class TreeMoves {
       await this.checkLocal(op);
       owner.insertOp(op);
     });
-    const { data } = await owner.remote.json('tree-move', binding, { method: 'POST', body: { ...(root!=='box'?{root}:{}),operation_id: op.id, from, to } });
-    if (data.operation_id !== op.id || data.state !== 'preview' || !data.plan_hash) throw Error('Main did not return the exact folder preview.');
-    op.preview = data; op.request = { ...(root!=='box'?{root}:{}),operation_id: op.id, from, to, plan_hash: data.plan_hash, confirm: true }; owner.saveOp(op);
-    return { ...data, status: 'preview', local_files: this.affected(op).length };
+    try {
+      const { data } = await owner.remote.json('tree-move', binding, { method: 'POST', body: { ...(root!=='box'?{root}:{}),operation_id: op.id, from, to } });
+      if (data.operation_id !== op.id || data.state !== 'preview' || !data.plan_hash) throw Error('Main did not return the exact folder preview.');
+      return await owner.change(async()=>{
+        const saved=this.get(op.id);
+        if(saved.state!=='preview')throw Error('This folder preview was dismissed.');
+        saved.preview=data;saved.request={...(root!=='box'?{root}:{}),operation_id:op.id,from,to,plan_hash:data.plan_hash,confirm:true};owner.saveOp(saved);
+        return {...data,status:'preview',local_files:this.affected(saved).length};
+      });
+    }catch(error){
+      await owner.change(async()=>{const saved=this.get(op.id);if(saved.state==='preview')this.cancelPreview(saved,'Folder preview failed before confirmation: '+error.message);});
+      throw error;
+    }
   }
-  async confirm(id) {
+  async confirm(id,{root}={}) {
     const owner = this.owner;
     let op;
     await owner.change(async () => {
       op = this.get(id);
+      owner.boxes.identity(savedRoot(op),op.box_id,op.box_key);
+      if(root&&savedRoot(op)!==root)throw Error('The folder preview belongs to another Box.');
       if (op.state === 'accepted') { await this.finish(op); return; }
+      if (op.state === 'cancelled') throw Error('This folder preview was dismissed. Preview a new move to continue.');
       if (op.state !== 'preview') return;
       if (!op.request) throw Error('Preview this folder move again.');
       const inode = await this.checkLocal(op);
@@ -89,6 +116,10 @@ export class TreeMoves {
       op.state = 'queued';
       owner.transaction(() => {
         owner.saveOp(op);
+        for(const row of owner.db.prepare("SELECT record FROM native_operations WHERE state='preview'").all()){
+          const previous=JSON.parse(row.record);
+          if(previous.kind==='tree_move'&&savedRoot(previous)===savedRoot(op)&&previous.path===op.path)this.cancelPreview(previous,'Superseded by a separately confirmed folder move.',op.id);
+        }
         for (const item of op.localFiles) { const r = owner.byID.get(item.id); r.treeOperation = id; owner.persist(r); }
       });
     });

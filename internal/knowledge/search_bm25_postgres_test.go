@@ -134,4 +134,17 @@ func TestNotesBM25EnginePostgres(t *testing.T) {
 			t.Fatalf("engine excerpt lost the selected source evidence: %q", out.Results[0].Snippet)
 		}
 	}
+	for _, tc := range []struct{ query, content string }{
+		{"neighbour", "metadata_only"}, {"observer", "indexed_text"},
+	} {
+		files, err := f.s.SearchFiles(t.Context(), NotesSearchInput{Query: tc.query, Mode: NotesSearchModeLexical,
+			SourceLifecycle: SourceLifecycleFilterActive, Path: "neighbour/unruh.md", Limit: 1})
+		if err != nil || len(files.Results) != 1 || files.Results[0].Content != tc.content {
+			t.Fatalf("BM25 file match attribution for %q: %+v (%v)", tc.query, files, err)
+		}
+		if got := files.Results[0].Excerpt; (tc.content == "metadata_only" && got != "") ||
+			(tc.content == "indexed_text" && !strings.Contains(got, "observer")) {
+			t.Fatalf("BM25 file excerpt for %q did not reflect the matching field", tc.query)
+		}
+	}
 }

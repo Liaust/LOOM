@@ -8,9 +8,6 @@ let
   client = pkgs.writeShellScriptBin "loom-codex-exec" ''
     exec ${python}/bin/python3 ${source} exec "$@"
   '';
-  reviewGate = pkgs.writeShellScriptBin "loom-provenance-review-gate" ''
-    exec ${pkgs.python3}/bin/python3 ${../../scripts/loom-provenance-review-gate} "$@"
-  '';
 in {
   options.loom.codexJobs.enable = lib.mkEnableOption "MINA/project/custom Codex jobs using the existing agents login";
   options.loom.codexJobs.boxContexts = lib.mkOption {
@@ -27,7 +24,7 @@ in {
       assertion = config.loom.agents.enable;
       message = "Codex jobs require the existing agents account and its operator-managed Codex login.";
     }];
-    environment.systemPackages = [ client reviewGate pkgs.python3 ];
+    environment.systemPackages = [ client pkgs.python3 ];
     systemd.tmpfiles.rules = [
       "d /run/loom-codex-jobs 0755 root root -"
       "d /home/agents/tasks 0700 agents agents -"

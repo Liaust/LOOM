@@ -1,6 +1,7 @@
 package serviceregistry
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -464,3 +465,5 @@ func validateUnit(manager Manager, unit string) error {
 	}
 	return nil
 }
+
+func mustJSON(value any) json.RawMessage { payload, _ := json.Marshal(value); return payload }

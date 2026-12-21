@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"loom.local/loom/internal/bootstrap"
@@ -113,9 +114,12 @@ func TestKnowledgeCustodyUnattendedArchiveRestorePostgres(t *testing.T) {
 	}
 	owner := storagearchive.WorkspaceMoveService{Roots: roots, Catalog: catalog, Journal: catalog, ManifestKeyID: "notes.runtime.test",
 		ManifestKey: func(context.Context, string) ([]byte, error) { return []byte("0123456789abcdef0123456789abcdef"), nil }}
+	now := time.Now().UTC()
 	var injectedConsumer notesCustodyConsumer
 	open := func() workers.Service {
-		runtime := NewKnowledgeIndexerRuntime(knowledge.NewService(db)).WithArchiveService(&owner, nodeKey)
+		service := knowledge.NewService(db, knowledge.WithSourceStagingRoot(filepath.Join(base, "staging")))
+		runtime := NewKnowledgeIndexerRuntime(service).WithArchiveService(&owner, nodeKey)
+		runtime.Now = func() time.Time { return now }
 		if injectedConsumer != nil {
 			runtime.Custody = injectedConsumer
 		}
@@ -238,6 +242,9 @@ func TestKnowledgeCustodyUnattendedArchiveRestorePostgres(t *testing.T) {
 	if _, err := db.Exec(`UPDATE knowledge.knowledge_objects SET source_hash=$1 WHERE relative_path='first/source.md'`, originalHash); err != nil {
 		t.Fatal(err)
 	}
+	// Correcting the source hash produces no new archive event. Advance to
+	// the periodic retry, keeping the original failure and replay assertions.
+	now = now.Add(6 * time.Hour)
 	for range 4 {
 		tick()
 	}

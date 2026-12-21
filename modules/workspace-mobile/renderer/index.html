@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en" data-theme="coffee-cream">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'nonce-LOOM_STYLE_NONCE'; img-src 'self' data: blob: capacitor:; font-src 'self'; connect-src 'self' capacitor:; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Loom</title>
+  <link rel="stylesheet" href="themes.css">
+  <link rel="stylesheet" href="editor.css">
+  <link rel="stylesheet" href="pdf-viewer.css">
+  <link rel="stylesheet" href="katex.css">
+  <link rel="stylesheet" href="mobile.css">
+  <link rel="stylesheet" href="work.css">
+  <script type="module" src="app.js"></script>
+  <link rel="stylesheet" href="./inbox.css">
+</head>
+<body>
+  <div id="workspace">
+    <header class="topbar">
+      <button id="files" class="icon pill" aria-label="Open files"></button>
+      <button id="current-name" class="current-name" aria-label="Show current file location">New tab</button>
+      <div class="top-actions"><button id="read-mode" class="icon" aria-label="Reading view" hidden></button><button id="file-menu" class="icon pill" aria-label="File actions"></button></div>
+    </header>
+    <main id="document" aria-label="Document"><div id="empty" class="empty-screen"><button id="empty-new"></button><button id="empty-open"></button></div></main>
+    <div class="workspace-status">
+      <div id="save-state" class="save-state" role="status" aria-live="polite"></div>
+      <button id="workspace-status" class="icon" aria-label="Workspace status"></button>
+    </div>
+    <nav id="navigation" class="bottom-bar" aria-label="Navigation">
+      <button id="inbox" class="icon" aria-label="Open Inbox"></button>
+      <button id="back" class="icon" aria-label="Back"></button><button id="forward" class="icon" aria-label="Forward"></button>
+      <button id="search" class="icon" aria-label="Search files"></button><button id="tasks" class="icon" aria-label="Tasks"></button>
+      <button id="tabs" class="icon tab-count" aria-label="Open tabs"></button><button id="general-menu" class="icon" aria-label="General menu"></button>
+    </nav>
+    <nav id="editing-tools" class="bottom-bar editing-tools" aria-label="Editing tools" hidden>
+      <button class="icon" data-edit="undo" aria-label="Undo"></button><button class="icon" data-edit="redo" aria-label="Redo"></button>
+      <button class="icon" data-edit="link" aria-label="Insert wikilink"></button><button class="icon" data-edit="attachment" aria-label="Attach a file"></button>
+      <button class="icon" data-edit="list" aria-label="Insert list"></button><button class="icon" data-edit="task" aria-label="Insert task"></button>
+      <button class="icon" data-edit="dismiss" aria-label="Dismiss keyboard"></button>
+    </nav>
+  </div>
+  <dialog id="drawer" class="drawer" aria-label="Files">
+    <header><button id="root-menu" class="root-menu" aria-label="Switch workspace" aria-haspopup="dialog">On this iPhone</button><button id="drawer-close" class="icon" aria-label="Close files"></button></header>
+    <div class="drawer-tools"><button id="drawer-new" class="icon" aria-label="New note"></button><button id="drawer-folder" class="icon" aria-label="New folder"></button><span></span><button id="collapse" class="icon" aria-label="Collapse folders"></button><button id="drawer-filter" class="icon" aria-label="Files filter"></button></div>
+    <div id="drawer-create" hidden></div>
+    <div id="file-tree" class="file-tree" role="tree" aria-label="Local files" tabindex="-1"></div>
+    <footer><span id="selected-folder">Local drafts</span><button id="drawer-settings" class="icon" aria-label="Settings"></button></footer>
+  </dialog>
+  <dialog id="sheet" class="bottom-sheet" aria-labelledby="sheet-title"><div class="sheet-handle" aria-label="Drag to dismiss"></div><header><h2 id="sheet-title" tabindex="-1"></h2><button id="sheet-close" class="icon" aria-label="Close menu"></button></header><div id="sheet-content" class="sheet-content"></div></dialog>
+  <div id="notice" class="notice" role="status" hidden></div>
+</body>
+</html>

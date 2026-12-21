@@ -6,10 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -62,144 +59,49 @@ func projectCLIReview(restore bool) storagearchive.ProjectPhysicalPlanReview {
 	return storagearchive.ProjectPhysicalPlanReview{SchemaVersion: storagearchive.ProjectPhysicalPlanReviewSchemaVersion, ProjectID: "project_test", Request: requestctx.Context{ActorID: "actor_cli", OriginNodeID: "node_main", ScopeID: "scope_test", CorrelationID: "corr_plan"}, Workspace: w, RegistrationRevision: 1, PlanDigest: digest, ActivationState: storagearchive.WorkspaceActivationInactive}
 }
 
-func TestProjectPhysicalCLIReviewApplyRecoverParity(t *testing.T) {
+func TestProjectPhysicalCLIOnlyRecoversExactSavedOperations(t *testing.T) {
 	for _, restore := range []bool{false, true} {
 		review := projectCLIReview(restore)
-		var paths []string
+		requests := 0
+		path := "/v1/projects/test/archive/"
+		if restore {
+			path += "restore/"
+		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			paths = append(paths, r.URL.Path)
-			if strings.HasSuffix(r.URL.Path, "/plan") {
-				response.WriteJSON(w, 200, response.Success("corr", review))
-				return
-			}
-			if strings.HasSuffix(r.URL.Path, "/apply") {
-				var in storagearchive.ProjectPhysicalApplyRequest
-				_ = json.NewDecoder(r.Body).Decode(&in)
-				if !in.Confirm || in.PlanDigest != review.PlanDigest || in.Plan.Workspace.OperationKind != review.Workspace.OperationKind {
-					t.Error("lost exact review")
-				}
-			}
-			if strings.HasSuffix(r.URL.Path, "/recover") {
-				var in storagearchive.ProjectPhysicalRecoverRequest
-				_ = json.NewDecoder(r.Body).Decode(&in)
-				if !in.Confirm || in.OperationID != review.Workspace.OperationID || in.PlanDigest != review.PlanDigest {
-					t.Error("lost exact recovery")
-				}
+			requests++
+			var in storagearchive.ProjectPhysicalRecoverRequest
+			if r.URL.Path != path+"recover" || json.NewDecoder(r.Body).Decode(&in) != nil ||
+				!in.Confirm || in.OperationID != review.Workspace.OperationID || in.PlanDigest != review.PlanDigest {
+				t.Error("lost exact recovery")
 			}
 			response.WriteJSON(w, 409, struct {
 				response.ErrorEnvelope
 				Data storagearchive.ProjectPhysicalMutationSummary `json:"data"`
-			}{response.ErrorEnvelope{Error: response.ErrorBody{Code: "project_archive.operation_failed"}}, storagearchive.ProjectPhysicalMutationSummary{OperationID: review.Workspace.OperationID, Phase: "project_state_pending", MutationBlocked: true, Recoverable: true, ActivationState: storagearchive.WorkspaceActivationInactive}})
+			}{response.ErrorEnvelope{Error: response.ErrorBody{Code: "project_archive.operation_failed"}}, storagearchive.ProjectPhysicalMutationSummary{OperationID: review.Workspace.OperationID, Phase: "project_state_pending", MutationBlocked: true, Recoverable: true}})
 		}))
-		config := writeProjectBackendInstallManifest(t, server.URL)
-		prefix := []string{"--config", config, "--json", "project", "archive"}
-		wantPath := "/v1/projects/test/archive/"
+		t.Cleanup(server.Close)
+		prefix := []string{"--config", writeProjectBackendInstallManifest(t, server.URL), "--json", "project", "archive"}
 		if restore {
 			prefix = append(prefix, "restore")
-			wantPath += "restore/"
 		}
-		out, stderr, err := executeRootCommand(append(append([]string{}, prefix...), "plan", "test", "--reason", "reviewed")...)
-		if err != nil {
-			t.Fatalf("plan %v %s", err, stderr)
-		}
-		path := filepath.Join(t.TempDir(), "review.json")
-		if err := os.WriteFile(path, []byte(out), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := readProjectPhysicalReview(path); err != nil {
-			t.Fatalf("plan output cannot be applied: %v", err)
-		}
-		for _, action := range []string{"apply", "recover"} {
-			target := path
-			if action == "recover" {
-				target = review.Workspace.OperationID
-			}
-			out, _, err = executeRootCommand(append(append([]string{}, prefix...), action, "test", target, "--plan-digest", review.PlanDigest, "--yes")...)
-			var rendered *renderedCLIError
-			if !errors.As(err, &rendered) {
-				t.Fatalf("partial output permits a second CLI error envelope: %v", err)
-			}
-			var failed struct {
-				OK    bool
-				Data  storagearchive.ProjectPhysicalMutationSummary
-				Error response.ErrorBody
-			}
-			if json.Unmarshal([]byte(out), &failed) != nil || err == nil || failed.OK || failed.Data.Phase != "project_state_pending" || !failed.Data.Recoverable || failed.Error.Code != "project_archive.operation_failed" {
-				t.Fatalf("partial CLI result lost: %s %v", out, err)
+		for _, args := range [][]string{{"plan", "test"}, {"apply", "test", "review.json"}, {"recover", "test", review.Workspace.OperationID}} {
+			if _, _, err := executeRootCommand(append(append([]string{}, prefix...), args...)...); err == nil {
+				t.Fatalf("unexpected command success %v", args)
 			}
 		}
-		if strings.Join(paths, ",") != wantPath+"plan,"+wantPath+"apply,"+wantPath+"recover" {
-			t.Fatalf("routes %v", paths)
+		if requests != 0 {
+			t.Fatal("retired or unconfirmed options reached transport")
 		}
-		server.Close()
-	}
-}
-
-func TestProjectPhysicalCLIRequiresReviewAndConfirmation(t *testing.T) {
-	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
-	defer server.Close()
-	config := writeProjectBackendInstallManifest(t, server.URL)
-	review := projectCLIReview(false)
-	raw, _ := json.Marshal(review)
-	dir := t.TempDir()
-	good := filepath.Join(dir, "good.json")
-	_ = os.WriteFile(good, raw, 0600)
-	for _, restore := range []bool{false, true} {
-		for _, action := range []string{"apply", "recover"} {
-			prefix := []string{"--config", config, "project", "archive"}
-			if restore {
-				prefix = append(prefix, "restore")
-			}
-			if _, _, err := executeRootCommand(append(prefix, action, "test", good)...); err == nil {
-				t.Fatal("missing confirmation accepted")
-			}
+		out, _, err := executeRootCommand(append(prefix, "recover", "test", review.Workspace.OperationID, "--plan-digest", review.PlanDigest, "--yes")...)
+		var rendered *renderedCLIError
+		var failed struct {
+			OK    bool
+			Data  storagearchive.ProjectPhysicalMutationSummary
+			Error response.ErrorBody
 		}
-	}
-	withPath := review
-	withPath.Workspace.Source.AbsolutePath = "/private/source"
-	privateRaw, _ := json.Marshal(withPath)
-	for name, body := range map[string][]byte{"unknown": []byte(`{"unknown":true}`), "trailing": append(append([]byte{}, raw...), []byte(`{}`)...), "oversize": []byte(strings.Repeat(" ", storagearchive.MaximumWorkspaceSurfaceRequestBytes+1)), "raw_path": privateRaw} {
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, body, 0600); err != nil {
-			t.Fatal(err)
+		if requests != 1 || !errors.As(err, &rendered) || json.Unmarshal([]byte(out), &failed) != nil ||
+			failed.OK || failed.Data.Phase != "project_state_pending" || !failed.Data.Recoverable || failed.Error.Code != "project_archive.operation_failed" {
+			t.Fatalf("partial recovery receipt lost: %s %v", out, err)
 		}
-		if _, err := readProjectPhysicalReview(path); err == nil {
-			t.Fatalf("accepted %s", name)
-		}
-	}
-	link := filepath.Join(dir, "link")
-	if err := os.Symlink(good, link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readProjectPhysicalReview(link); err == nil {
-		t.Fatal("followed link")
-	}
-	fifo := filepath.Join(dir, "fifo")
-	if err := syscall.Mkfifo(fifo, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readProjectPhysicalReview(fifo); err == nil {
-		t.Fatal("opened fifo as review")
-	}
-	if _, _, err := executeRootCommand("--config", config, "project", "archive", "restore", "apply", "test", good, "--plan-digest", review.PlanDigest, "--yes"); err == nil {
-		t.Fatal("wrong-kind review accepted")
-	}
-	if requests != 0 {
-		t.Fatal("invalid CLI input reached transport")
-	}
-}
-
-func TestProjectPhysicalCLIHumanReviewShowsOnlyProjectDigest(t *testing.T) {
-	review := projectCLIReview(false)
-	review.Workspace.PlanDigest = "sha256:" + strings.Repeat("b", 64)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		response.WriteJSON(w, 200, response.Success("corr", review))
-	}))
-	defer server.Close()
-	config := writeProjectBackendInstallManifest(t, server.URL)
-	out, stderr, err := executeRootCommand("--config", config, "project", "archive", "plan", "test", "--reason", "reviewed")
-	if err != nil || !strings.Contains(out, "Project plan digest: "+review.PlanDigest) || strings.Contains(out, review.Workspace.PlanDigest) || !strings.Contains(out, "Resulting runtime: inactive") {
-		t.Fatalf("ambiguous review %s %s %v", out, stderr, err)
 	}
 }

@@ -26,7 +26,6 @@ import (
 	"loom.local/loom/internal/scopes"
 	"loom.local/loom/internal/scripts"
 	"loom.local/loom/internal/search"
-	"loom.local/loom/internal/workers"
 )
 
 func newActorCommand(opts *options) *cobra.Command {
@@ -569,11 +568,11 @@ func newEventsCommand(opts *options) *cobra.Command {
 	}{}
 	cmd := &cobra.Command{
 		Use:   "events",
-		Short: "List LOOM events",
+		Short: "List historical LOOM events",
 	}
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "List durable events",
+		Short: "List historical global events",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			correlationID := correlation.Normalize(opts.correlationID)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -628,62 +627,8 @@ func newProjectCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "project",
 		Aliases: []string{"projects"},
-		Short:   "Create and inspect LOOM projects",
-		Long: "Use create for a minimal project, context for orientation, and plan/apply/status " +
-			"when asking LOOM to manage declared resources. Ordinary source edits need no LOOM operation.",
+		Short:   "Read legacy projects and recover saved operations",
 	}
-
-	createOpts := struct {
-		slug           string
-		description    string
-		homeNodeRef    string
-		ifNotExists    bool
-		idempotencyKey string
-	}{}
-	createCmd := &cobra.Command{
-		Use:   "create <name>",
-		Short: "Create a project and its backing project scope",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, createOpts.idempotencyKey, "project.create")
-
-			envelope, err := client.CreateProject(ctx, correlationID, projects.CreateInput{
-				Name:        args[0],
-				Slug:        createOpts.slug,
-				Description: createOpts.description,
-				HomeNodeRef: createOpts.homeNodeRef,
-				IfNotExists: createOpts.ifNotExists,
-			})
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not create project.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			action := "existing"
-			if envelope.Data.Created {
-				action = "created"
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Project %s: %s\n", action, envelope.Data.Project.Project.Slug)
-			renderProjectDetail(cmd, envelope.Data.Project)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	createCmd.Flags().StringVar(&createOpts.slug, "slug", "", "project slug")
-	createCmd.Flags().StringVar(&createOpts.description, "description", "", "project description")
-	createCmd.Flags().StringVar(&createOpts.homeNodeRef, "home-node", "", "home node ID or key")
-	createCmd.Flags().BoolVar(&createOpts.ifNotExists, "if-not-exists", false, "return existing project instead of failing")
-	createCmd.Flags().StringVar(&createOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(createCmd)
 
 	listOpts := struct {
 		limit int
@@ -753,6 +698,7 @@ func newProjectCommand(opts *options) *cobra.Command {
 
 	addProjectContractCommands(cmd, opts)
 	addProjectRepositoryCommands(cmd, opts)
+	cmd.AddCommand(newProjectPlanningPreviewCommand(opts))
 	groupProjectCommands(cmd)
 
 	return cmd
@@ -766,9 +712,9 @@ func groupProjectCommands(cmd *cobra.Command) {
 	)
 	for _, child := range cmd.Commands() {
 		switch child.Name() {
-		case "create", "list", "context", "plan", "apply", "status", "archive", "restore":
+		case "list", "context", "status":
 			child.GroupID = "routine"
-		case "inspect", "validate", "diff", "doctor", "operation", "repo", "workflows", "sync-status", "backup-status", "export":
+		case "inspect", "validate", "diff", "doctor", "operation", "repo", "workflows", "sync-status", "backup-status", "export", "planning-preview", "archive":
 			child.GroupID = "details"
 		default:
 			child.GroupID = "compatibility"
@@ -926,27 +872,9 @@ func newSearchCommand(opts *options) *cobra.Command {
 		Short: "Search indexed LOOM text",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-
 			input := searchOpts
 			input.Query = args[0]
-			envelope, err := client.Search(ctx, correlationID, input)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not run search.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderSearchResultSet(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
+			return runLegacyNotesSearch(cmd, opts, input)
 		},
 	}
 	cmd.Flags().StringVar(&searchOpts.ProjectRef, "project", "", "filter by project ID, slug, or scope key")
@@ -954,6 +882,28 @@ func newSearchCommand(opts *options) *cobra.Command {
 	cmd.Flags().StringVar(&searchOpts.ObjectType, "type", "", "filter by object type")
 	cmd.Flags().IntVar(&searchOpts.Limit, "limit", 10, "maximum number of results to return")
 	return cmd
+}
+
+func runLegacyNotesSearch(cmd *cobra.Command, opts *options, input search.SearchInput) error {
+	correlationID := correlation.Normalize(opts.correlationID)
+	ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
+	defer cancel()
+
+	cfg, client, err := commandClient(opts)
+	if err != nil {
+		return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
+	}
+
+	envelope, err := client.Search(ctx, correlationID, input)
+	if err != nil {
+		return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not run search.", err))
+	}
+	if opts.jsonOutput {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
+	}
+	renderSearchResultSet(cmd, envelope.Data)
+	renderResponseMeta(cmd, opts, envelope.Meta)
+	return nil
 }
 
 func newIndexCommand(opts *options) *cobra.Command {
@@ -1039,7 +989,7 @@ func newIndexCommand(opts *options) *cobra.Command {
 func newEventCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "event",
-		Short: "Inspect LOOM events",
+		Short: "Inspect historical LOOM events",
 	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "inspect <event-id>",
@@ -1073,52 +1023,8 @@ func newEventCommand(opts *options) *cobra.Command {
 func newScriptCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "script",
-		Short: "Register, inspect, and run LOOM scripts",
+		Short: "Inspect historical LOOM script packages",
 	}
-
-	registerOpts := struct {
-		projectRef     string
-		scopeRef       string
-		activate       bool
-		idempotencyKey string
-	}{}
-	registerCmd := &cobra.Command{
-		Use:   "register <manifest-path>",
-		Short: "Register a script package manifest",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, registerOpts.idempotencyKey, "script.register")
-
-			envelope, err := client.RegisterScript(ctx, correlationID, scripts.RegisterInput{
-				ManifestPath: args[0],
-				ProjectRef:   registerOpts.projectRef,
-				ScopeRef:     registerOpts.scopeRef,
-				Activate:     registerOpts.activate,
-			})
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not register script.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderScriptRegister(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	registerCmd.Flags().StringVar(&registerOpts.projectRef, "project", "", "project ID, slug, or scope key that owns the script")
-	registerCmd.Flags().StringVar(&registerOpts.scopeRef, "scope", "", "scope ID, key, or slug that owns the script")
-	registerCmd.Flags().BoolVar(&registerOpts.activate, "activate", false, "activate the registered version immediately")
-	registerCmd.Flags().StringVar(&registerOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(registerCmd)
 
 	cmd.AddCommand(&cobra.Command{
 		Use:   "inspect <script-ref>",
@@ -1147,120 +1053,18 @@ func newScriptCommand(opts *options) *cobra.Command {
 		},
 	})
 
-	runOpts := struct {
-		objectRef        string
-		projectRef       string
-		scopeRef         string
-		idempotencyKey   string
-		wait             bool
-		noWait           bool
-		waitUntilStarted bool
-		timeout          string
-	}{}
-	runCmd := &cobra.Command{
-		Use:   "run <script-ref>",
-		Short: "Run a registered script capability",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			mode, waitTimeoutSeconds, err := scriptRunModeAndTimeout(runOpts.wait, runOpts.noWait, runOpts.waitUntilStarted, runOpts.timeout)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("request.invalid", "scripts", "execution_mode", "Script run mode is invalid.", err))
-			}
-			ctxTimeout := 30 * time.Second
-			if mode != jobs.ScriptRunEnqueueOnly {
-				ctxTimeout = time.Duration(waitTimeoutSeconds+10) * time.Second
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, runOpts.idempotencyKey, "script.run")
-
-			envelope, err := client.RunScript(ctx, correlationID, args[0], jobs.CreateScriptRunInput{
-				ObjectRef:       runOpts.objectRef,
-				ProjectRef:      runOpts.projectRef,
-				ScopeRef:        runOpts.scopeRef,
-				ExecutionMode:   mode,
-				WaitTimeoutSecs: waitTimeoutSeconds,
-			})
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not run script.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderScriptRun(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	runCmd.Flags().StringVar(&runOpts.objectRef, "object", "", "object ID to pass as script input")
-	runCmd.Flags().StringVar(&runOpts.projectRef, "project", "", "project ID, slug, or scope key for run scope")
-	runCmd.Flags().StringVar(&runOpts.scopeRef, "scope", "", "scope ID, key, or slug for run scope")
-	runCmd.Flags().BoolVar(&runOpts.wait, "wait", false, "wait for job completion")
-	runCmd.Flags().BoolVar(&runOpts.noWait, "no-wait", false, "return after the job is durably queued")
-	runCmd.Flags().BoolVar(&runOpts.waitUntilStarted, "wait-until-started", false, "wait until a runner starts the job")
-	runCmd.Flags().StringVar(&runOpts.timeout, "timeout", "120s", "maximum time to wait for --wait or --wait-until-started")
-	runCmd.Flags().StringVar(&runOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(runCmd)
-
 	return cmd
-}
-
-func scriptRunModeAndTimeout(wait, noWait, waitUntilStarted bool, timeoutValue string) (string, int, error) {
-	selected := 0
-	for _, value := range []bool{wait, noWait, waitUntilStarted} {
-		if value {
-			selected++
-		}
-	}
-	if selected > 1 {
-		return "", 0, fmt.Errorf("provide only one of --wait, --no-wait, or --wait-until-started")
-	}
-	mode := jobs.ScriptRunWaitForCompletion
-	if noWait {
-		mode = jobs.ScriptRunEnqueueOnly
-	}
-	if waitUntilStarted {
-		mode = jobs.ScriptRunWaitUntilStarted
-	}
-	if wait {
-		mode = jobs.ScriptRunWaitForCompletion
-	}
-	if mode == jobs.ScriptRunEnqueueOnly {
-		return mode, 0, nil
-	}
-	timeoutValue = strings.TrimSpace(timeoutValue)
-	if timeoutValue == "" {
-		timeoutValue = "120s"
-	}
-	duration, err := time.ParseDuration(timeoutValue)
-	if err != nil {
-		return "", 0, fmt.Errorf("timeout must be a Go duration like 120s or 2m: %w", err)
-	}
-	if duration <= 0 {
-		return "", 0, fmt.Errorf("timeout must be positive")
-	}
-	seconds := int(duration.Round(time.Second) / time.Second)
-	if seconds <= 0 {
-		seconds = 1
-	}
-	return mode, seconds, nil
 }
 
 func newScriptsCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "scripts",
-		Short: "List LOOM scripts",
+		Short: "List historical script registrations",
 	}
 	listOpts := scripts.ListFilter{}
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "List registered scripts",
+		Short: "List historical script registrations",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			correlationID := correlation.Normalize(opts.correlationID)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1309,7 +1113,7 @@ func addJobFailureAttentionFlags(cmd *cobra.Command, filter *jobs.ListFilter) {
 func newJobCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "job",
-		Short: "Inspect LOOM jobs",
+		Short: "Inspect recorded jobs and manage failure notices",
 	}
 	var summary bool
 	inspectCmd := &cobra.Command{
@@ -1429,72 +1233,6 @@ func newJobCommand(opts *options) *cobra.Command {
 		},
 	})
 
-	cancelOpts := struct {
-		idempotencyKey string
-	}{}
-	cancelCmd := &cobra.Command{
-		Use:   "cancel <job-id>",
-		Short: "Cancel a queued job",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, cancelOpts.idempotencyKey, "job.cancel."+args[0])
-			envelope, err := client.CancelJob(ctx, correlationID, jobs.CancelJobInput{JobRef: args[0]})
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not cancel job.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderJobAction(cmd, "Cancelled", envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	cancelCmd.Flags().StringVar(&cancelOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(cancelCmd)
-
-	retryOpts := struct {
-		force          bool
-		idempotencyKey string
-	}{}
-	retryCmd := &cobra.Command{
-		Use:   "retry <job-id>",
-		Short: "Requeue a failed or timed-out job",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, retryOpts.idempotencyKey, "job.retry."+args[0])
-			envelope, err := client.RetryJob(ctx, correlationID, jobs.RetryJobInput{JobRef: args[0], Force: retryOpts.force})
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not retry job.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderJobAction(cmd, "Requeued", envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	retryCmd.Flags().BoolVar(&retryOpts.force, "force", false, "requeue even when the job has exhausted attempts")
-	retryCmd.Flags().StringVar(&retryOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(retryCmd)
-
 	ackOpts := struct {
 		note           string
 		idempotencyKey string
@@ -1566,7 +1304,7 @@ func newJobCommand(opts *options) *cobra.Command {
 	eventOpts := events.ListFilter{Limit: 50}
 	eventCmd := &cobra.Command{
 		Use:   "events <job-id>",
-		Short: "List durable events associated with a job",
+		Short: "List historical global events associated with a job",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			correlationID := correlation.Normalize(opts.correlationID)
@@ -1601,7 +1339,7 @@ func newJobCommand(opts *options) *cobra.Command {
 func newJobsCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "jobs",
-		Short: "List LOOM jobs",
+		Short: "List recorded jobs and failures",
 	}
 	listOpts := jobs.ListFilter{}
 	listCmd := &cobra.Command{
@@ -1697,61 +1435,6 @@ func newJobsCommand(opts *options) *cobra.Command {
 	addJobFailureAttentionFlags(failuresCmd, &failureOpts)
 	cmd.AddCommand(failuresCmd)
 
-	runOpts := struct {
-		once           bool
-		reason         string
-		idempotencyKey string
-		timeoutSeconds int
-	}{timeoutSeconds: 3600}
-	runCmd := &cobra.Command{
-		Use:   "run next",
-		Short: "Run the job runner once to claim and execute the next queued job",
-		Args: func(cmd *cobra.Command, args []string) error {
-			if len(args) != 1 || args[0] != "next" {
-				return fmt.Errorf("expected exactly: loom jobs run next --once")
-			}
-			return nil
-		},
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if !runOpts.once {
-				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), loomerrors.New("jobs.run_mode_required", "jobs", "main.job_runner", "Pass --once to run the job runner once."))
-			}
-			commandCtx, err := resolveCommandContext(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
-			}
-			client, _ := withEffectIdempotency(commandCtx.Client, runOpts.idempotencyKey, "jobs.run.next")
-			timeout := runOpts.timeoutSeconds
-			if timeout <= 0 {
-				timeout = 3600
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
-			defer cancel()
-
-			envelope, err := client.RunNextJob(ctx, commandCtx.CorrelationID, workers.RunOnceInput{
-				Reason: runOpts.reason,
-			})
-			if err != nil {
-				return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("transport.unavailable", "runtime", commandCtx.Config.SocketPath, "Could not run next queued job.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			if opts.plainOutput {
-				fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.Run.WorkerRunID)
-				return nil
-			}
-			renderWorkerRunOnce(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	runCmd.Flags().BoolVar(&runOpts.once, "once", false, "run the job runner once")
-	runCmd.Flags().StringVar(&runOpts.reason, "reason", "", "reason recorded on the worker run")
-	runCmd.Flags().StringVar(&runOpts.idempotencyKey, "idempotency-key", "", "explicit idempotency key for the run request")
-	runCmd.Flags().IntVar(&runOpts.timeoutSeconds, "timeout", 3600, "maximum seconds to wait for this worker run")
-	cmd.AddCommand(runCmd)
-
 	cmd.AddCommand(&cobra.Command{
 		Use:   "status",
 		Short: "Summarize job queue and runner state",
@@ -1783,7 +1466,7 @@ func newJobsCommand(opts *options) *cobra.Command {
 func newRunnerCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "runner",
-		Short: "Inspect LOOM job runners",
+		Short: "Inspect a recorded job runner",
 	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "inspect <runner-ref>",
@@ -1817,7 +1500,7 @@ func newRunnerCommand(opts *options) *cobra.Command {
 func newRunnersCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "runners",
-		Short: "List LOOM job runners",
+		Short: "List recorded job runners",
 	}
 	listOpts := jobs.RunnerFilter{}
 	listCmd := &cobra.Command{
@@ -2390,25 +2073,6 @@ func renderScriptList(cmd *cobra.Command, scriptList []scripts.Script) {
 	_ = writer.Flush()
 }
 
-func renderScriptRegister(cmd *cobra.Command, result scripts.RegisterResult) {
-	action := "registered"
-	if !result.ScriptCreated && !result.VersionCreated {
-		action = "unchanged"
-	} else if result.ScriptCreated {
-		action = "created"
-	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Script %s: %s\n", action, result.Script.Slug)
-	fmt.Fprintf(cmd.OutOrStdout(), "Script ID: %s\n", result.Script.ScriptID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Version: %s (%s)\n", result.Version.ScriptVersionID, result.Version.VersionLabel)
-	fmt.Fprintf(cmd.OutOrStdout(), "Version status: %s\n", result.Version.Status)
-	fmt.Fprintf(cmd.OutOrStdout(), "Activated: %t\n", result.Activated)
-	fmt.Fprintf(cmd.OutOrStdout(), "Content hash: %s\n", result.Version.ContentHash)
-	fmt.Fprintf(cmd.OutOrStdout(), "Package root: %s\n", result.Version.PackageRoot)
-	if len(result.EventIDs) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Events: %s\n", strings.Join(result.EventIDs, ", "))
-	}
-}
-
 func renderScriptDetail(cmd *cobra.Command, detail scripts.ScriptDetail) {
 	script := detail.Script
 	fmt.Fprintf(cmd.OutOrStdout(), "Script: %s\n", script.Slug)
@@ -2441,38 +2105,6 @@ func renderScriptDetail(cmd *cobra.Command, detail scripts.ScriptDetail) {
 			)
 		}
 		_ = writer.Flush()
-	}
-}
-
-func renderScriptRun(cmd *cobra.Command, result jobs.RunResult) {
-	job := result.Job.Job
-	fmt.Fprintf(cmd.OutOrStdout(), "Job: %s\n", job.JobID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Type: %s\n", job.JobType)
-	fmt.Fprintf(cmd.OutOrStdout(), "Status: %s\n", job.Status)
-	if result.ExecutionMode != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Execution mode: %s\n", result.ExecutionMode)
-	}
-	if result.WaitResult != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Wait result: %s\n", result.WaitResult)
-	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Script: %s\n", ptrOrDash(job.ScriptID))
-	fmt.Fprintf(cmd.OutOrStdout(), "Script version: %s\n", ptrOrDash(job.ScriptVersionID))
-	fmt.Fprintf(cmd.OutOrStdout(), "Source object: %s\n", ptrOrDash(job.SourceObjectID))
-	fmt.Fprintf(cmd.OutOrStdout(), "Workdir: %s\n", ptrOrDash(job.WorkdirPath))
-	if job.ExitCode != nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "Exit code: %d\n", *job.ExitCode)
-	}
-	if job.FailureMessage != nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "Failure: %s\n", *job.FailureMessage)
-	}
-	if len(result.Job.Outputs) > 0 {
-		renderJobOutputs(cmd, result.Job.Outputs)
-	}
-	if len(result.Artifacts) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Artifacts: %d\n", len(result.Artifacts))
-		for _, artifact := range result.Artifacts {
-			fmt.Fprintf(cmd.OutOrStdout(), "- %s %s (%s)\n", artifact.Artifact.ArtifactID, artifact.Artifact.Title, artifact.Artifact.ObjectID)
-		}
 	}
 }
 

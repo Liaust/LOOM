@@ -16,7 +16,7 @@ func TestClassifyRemoteError(t *testing.T) {
 		err  error
 		want string
 	}{
-		{name: "connection refused", err: errors.New("dial tcp 91.98.240.163:23: connect: connection refused"), want: RemoteErrorConnectionRefused},
+		{name: "connection refused", err: errors.New("dial tcp 192.0.2.3:23: connect: connection refused"), want: RemoteErrorConnectionRefused},
 		{name: "network unreachable", err: errors.New("ssh: connect to host example port 23: Network is unreachable"), want: RemoteErrorNetworkUnreachable},
 		{name: "timeout", err: errors.New("dial tcp: i/o timeout"), want: RemoteErrorTimeout},
 		{name: "local key permission", err: errors.New("failed to read private key file: open /var/lib/loom/cloud/keys/key: permission denied"), want: RemoteErrorPermissionLocal},
@@ -40,7 +40,7 @@ func TestRecordRemoteFailureCreatesCooldownForTransportErrors(t *testing.T) {
 
 	cfg := testRemoteStateConfig(t)
 	now := time.Date(2026, 6, 19, 23, 0, 0, 0, time.UTC)
-	err := errors.New("dial tcp 91.98.240.163:23: connect: connection refused")
+	err := errors.New("dial tcp 192.0.2.3:23: connect: connection refused")
 
 	if recErr := RecordRemoteFailureAt(cfg, err, now, "test"); recErr != nil {
 		t.Fatalf("RecordRemoteFailureAt returned error: %v", recErr)

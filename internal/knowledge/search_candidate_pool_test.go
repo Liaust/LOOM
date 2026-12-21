@@ -35,8 +35,12 @@ func TestSearchCandidateBoundsServingChecksAndLiteralFallback(t *testing.T) {
 		if !strings.Contains(query.SQL, "FROM literal_terms qt CROSS JOIN LATERAL") || !strings.Contains(query.SQL, "qt.term ~ '[[:alnum:]]{3}'") || !strings.Contains(query.SQL, "(SELECT count(*) FROM all_query_terms)=1") || strings.Contains(query.SQL, "lt.term LIKE") {
 			t.Fatal("literal fallback lost the selective indexed document route")
 		}
-		if strings.Count(query.SQL, "lower(sd.body) LIKE") != 1 || !strings.Contains(query.SQL, "LIMIT 128\n ) hit") {
+		fallback := query.SQL[strings.Index(query.SQL, "literal_fallback AS MATERIALIZED"):strings.Index(query.SQL, "primary_scores AS MATERIALIZED")]
+		if strings.Count(fallback, "lower(sd.body) LIKE") != 1 || !strings.Contains(fallback, "LIMIT 128\n ) hit") {
 			t.Fatal("document trigram fallback must have its own relevance-ordered bound")
+		}
+		if len(input.Phrases) > 0 && !strings.Contains(before, "sd.notes_fields || ' ' || sd.body") {
+			t.Fatal("phrase eligibility moved after the candidate limit")
 		}
 		if query.Args[0] != input.Query {
 			t.Fatal("candidate preparation rewrote the original query")

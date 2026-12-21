@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"loom.local/loom/internal/boxregistry"
+	"loom.local/loom/internal/filesystemmeta"
 )
 
 const maxTreeEntries = 50000
@@ -67,6 +68,10 @@ func inspectTree(ctx context.Context, root, relative string) (inodeIdentity, str
 	if err != nil || inode == nil {
 		return inodeIdentity{}, "", 0, 0, fmt.Errorf("move source must be an existing directory: %w", err)
 	}
+	sourceMount, err := filesystemmeta.MountIDAt(parent.fd(), name)
+	if err != nil {
+		return *inode, "", 0, 0, err
+	}
 	var records []string
 	var bytes int64
 	err = filepath.WalkDir(filepath.Join(root, filepath.FromSlash(relative)), func(absolute string, entry fs.DirEntry, walkErr error) error {
@@ -87,7 +92,11 @@ func inspectTree(ctx context.Context, root, relative string) (inodeIdentity, str
 		if e = unix.Lstat(absolute, &physical); e != nil {
 			return e
 		}
-		if uint64(physical.Dev) != inode.Device || entry.Type()&os.ModeSymlink != 0 || !info.IsDir() && !info.Mode().IsRegular() {
+		mount, e := filesystemmeta.MountIDAt(unix.AT_FDCWD, absolute)
+		if e != nil {
+			return e
+		}
+		if mount != sourceMount || uint64(physical.Dev) != inode.Device || entry.Type()&os.ModeSymlink != 0 || !info.IsDir() && !info.Mode().IsRegular() {
 			return fmt.Errorf("move contains an unsupported mount, link or special file at %s", absolute)
 		}
 		local, e := filepath.Rel(filepath.Join(root, filepath.FromSlash(relative)), absolute)
@@ -97,11 +106,6 @@ func inspectTree(ctx context.Context, root, relative string) (inodeIdentity, str
 		if local != "." && entry.IsDir() && strings.HasPrefix(entry.Name(), ".loom-notes-") {
 			records = append(records, fmt.Sprintf("journal:%s:%d:%d", local, physical.Dev, physical.Ino))
 			return filepath.SkipDir
-		}
-		if entry.Name() == ".loom" && entry.IsDir() {
-			if _, e := os.Lstat(filepath.Join(absolute, "project.yaml")); e == nil {
-				return fmt.Errorf("moving a registered project root requires its relocation owner")
-			}
 		}
 		records = append(records, fmt.Sprintf("%s:%d:%d:%d:%d:%d", local, physical.Dev, physical.Ino, info.Mode(), info.Size(), info.ModTime().UnixNano()))
 		if info.Mode().IsRegular() {

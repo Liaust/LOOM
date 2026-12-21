@@ -4,9 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"net"
-	"os"
-	"path/filepath"
+	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -18,6 +17,63 @@ import (
 	"loom.local/loom/internal/response"
 )
 
+func TestRetiredCommandsFailAgainstInstalledTree(t *testing.T) {
+	for _, path := range []string{
+		"enter", "activity latency", "project create", "projects list", "repo-state init",
+		"version", "script register", "script inspect", "scripts list",
+		"schedule create", "schedule pause", "schedules list", "schedules hermes", "schedules create",
+		"job create", "jobs run", "jobs queue", "runner run", "worker run", "worker policy set",
+		"approval decide", "scope create", "realtime topic create", "realtime lease request",
+		"integrations create", "integration auth create", "direct-event endpoints create",
+		"direct-event endpoint resume", "direct-event ingest", "direct-event raw",
+		"agent work-context create", "agent access-session create", "agent worklog write",
+		"agent pack scaffold-workspace", "box init", "box watch-apply",
+		"secrets add", "lane send", "lane staging", "lane accept-bundle",
+		"files create", "files mkdir", "files ls", "files list", "files move", "files rename",
+		"files edit", "files read", "files archive-members", "files metadata start", "notes run indexer", "notes enrich", "notes projection rebuild",
+		"backup contract migrate-ignore-policy", "backup contracts create", "backup contracts delete",
+		"cloud snapshot push", "cloud snapshot backend init", "storage archive",
+		"storage workspace restore-apply", "setup cleanup apply", "setup uninstall apply",
+	} {
+		t.Run(path, func(t *testing.T) {
+			root := NewRootCommand()
+			words := strings.Fields(path)
+			if cmd, remaining, err := root.Find(words); err == nil && cmd != root && len(remaining) == 0 {
+				t.Fatalf("retired command remains registered as %s", cmd.CommandPath())
+			}
+			args := append(words, "--json")
+			out, stderr, status := cliEntryProcess(t, args...)
+			if status != 2 || stderr != "" || cliEntryEnvelope(t, out).Error.Code != "cli.usage" {
+				t.Fatalf("retired command resolved: exit %d %s %s", status, out, stderr)
+			}
+		})
+	}
+}
+
+func TestInstalledRetainedPathsRemainResolvable(t *testing.T) {
+	for _, path := range []string{
+		"status", "maintenance status", "setup doctor", "node inspect", "node health", "node enrollment-token create",
+		"worker inspect", "jobs list", "agent pack validate", "box context", "auth whoami",
+		"backup status", "backup notes-inventory", "backup retention protect-capture",
+		"backup retention record-capture", "backup retention check-capture-cloud",
+		"job logs", "job outputs", "job acknowledge", "lane repair", "lane acknowledge-pending",
+		"files relocate apply", "files relocate status", "sync deletion-request inspect",
+		"direct-event endpoint pause", "direct-event endpoint disable", "integration auth revoke",
+		"grant revoke", "secrets read", "storage safe-delete check", "storage workspace recover",
+		"storage restore apply", "cloud snapshot restore-cleanup apply", "notes conflicts resolve",
+	} {
+		t.Run(path, func(t *testing.T) {
+			args := append(strings.Fields(path), "--help", "--json")
+			out, stderr, status := cliEntryProcess(t, args...)
+			var reply response.Envelope[cliHelp]
+			if status != 0 || stderr != "" || json.Unmarshal([]byte(out), &reply) != nil ||
+				!reply.OK || reply.Data.Path != "loom "+path {
+				t.Fatalf("required reader or recovery no longer resolves: exit %d %s %s", status, out, stderr)
+			}
+		})
+	}
+}
+
 func TestRootCommandSilencesCobraErrors(t *testing.T) {
 	cmd := NewRootCommand()
 	if !cmd.SilenceErrors {
@@ -25,20 +81,52 @@ func TestRootCommandSilencesCobraErrors(t *testing.T) {
 	}
 }
 
+func TestRootHelpShowsOnlyCurrentCommands(t *testing.T) {
+	out, stderr, status := cliEntryProcess(t, "--help", "--json")
+	if status != 0 || stderr != "" {
+		t.Fatalf("root JSON help: %d %s", status, stderr)
+	}
+	var reply response.Envelope[cliHelp]
+	if err := json.Unmarshal([]byte(out), &reply); err != nil || !reply.OK || reply.Data.Interface != cliInterfaceVersion {
+		t.Fatalf("invalid help: %v %s", err, out)
+	}
+	want := []string{"files", "inbox", "notes", "work", "auth", "connections", "docs", "health", "activity", "admin", "backup", "update", "completion"}
+	var visible []string
+	for _, child := range reply.Data.Commands {
+		visible = append(visible, strings.TrimPrefix(child.Path, "loom "))
+	}
+	if strings.Join(visible, ",") != strings.Join(want, ",") {
+		t.Fatalf("public command groups: got %v, want %v", visible, want)
+	}
+	human, stderr, status := cliEntryProcess(t, "--help")
+	if status != 0 || stderr != "" || !strings.Contains(human, "Everyday\n") || strings.Contains(human, "Additional Commands:") {
+		t.Fatalf("human help advertised extra commands: %d %s %s", status, human, stderr)
+	}
+	for _, name := range []string{"project", "projects", "enter"} {
+		if _, _, status := cliEntryProcess(t, name, "--help"); status != 2 {
+			t.Errorf("retired %s returned exit %d", name, status)
+		}
+	}
+}
+
 func TestProjectHelpGroupsRoutineAndCompatibilityCommands(t *testing.T) {
-	root := NewRootCommand()
+	root := newProjectTestRoot()
 	project, _, err := root.Find([]string{"project"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for name, group := range map[string]string{
-		"create": "routine", "context": "routine", "apply": "routine",
-		"status": "routine", "create-scope": "compatibility", "facet": "compatibility",
-		"operation": "details", "inspect": "details",
+		"context": "routine", "status": "routine", "apply": "compatibility",
+		"operation": "details", "inspect": "details", "archive": "details",
 	} {
-		command, _, err := root.Find([]string{"project", name})
-		if err != nil || command.GroupID != group {
-			t.Errorf("%s: group=%q want=%q error=%v", name, command.GroupID, group, err)
+		command, rest, err := root.Find([]string{"project", name})
+		if err != nil || len(rest) != 0 || command.GroupID != group {
+			t.Errorf("%s: command=%v remainder=%v error=%v", name, command, rest, err)
+		}
+	}
+	for _, name := range []string{"create", "create-scope", "scaffold", "register", "facet", "migrate-layout", "activate", "deactivate", "apply-watch-policy"} {
+		if _, rest, err := root.Find([]string{"project", name}); err == nil && len(rest) == 0 {
+			t.Errorf("retired project command %q remains available", name)
 		}
 	}
 	for _, command := range project.Commands() {
@@ -52,15 +140,26 @@ func TestProjectHelpGroupsRoutineAndCompatibilityCommands(t *testing.T) {
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	for _, section := range []string{"Routine Project Work:", "Details And Recovery:", "Administration And Compatibility:", "Ordinary source edits need no LOOM operation."} {
+	for _, section := range []string{"Routine Project Work:", "Details And Recovery:", "Administration And Compatibility:", "Read legacy projects and recover saved operations"} {
 		if !strings.Contains(output.String(), section) {
 			t.Errorf("help lacks %q", section)
 		}
 	}
 }
 
-func TestRootCommandIncludesCapabilityCommands(t *testing.T) {
+func TestRootCommandPreservesDocumentedCompatibilityAndCompletion(t *testing.T) {
 	cmd := NewRootCommand()
+	for _, path := range [][]string{
+		{"service", "register"},
+		{"module", "providers"},
+		{"module", "capabilities"},
+		{"module", "capability", "expose"},
+		{"module", "capability", "disable"},
+	} {
+		if _, rest, err := cmd.Find(path); err == nil && len(rest) == 0 {
+			t.Errorf("retired publication command still available: %q", path)
+		}
+	}
 	for _, args := range [][]string{
 		{"docs", "status"},
 		{"docs", "search", "project activation"},
@@ -69,25 +168,9 @@ func TestRootCommandIncludesCapabilityCommands(t *testing.T) {
 		{"agent", "pack", "status"},
 		{"agent", "pack", "validate"},
 		{"agent", "pack", "scaffold-workspace"},
-		{"providers", "list"},
 		{"services", "list"},
 		{"service", "inspect", "main@example"},
 		{"service", "status", "main@example"},
-		{"service", "start", "main@example", "--yes"},
-		{"service", "stop", "main@example", "--yes"},
-		{"service", "restart", "main@example", "--yes"},
-		{"service", "logs", "main@example", "--lines", "20"},
-		{"service", "register", "plan", "--contract", "example"},
-		{"provider", "inspect", "main@system"},
-		{"provider-advertisements", "list"},
-		{"provider-advertisement", "inspect", "provider_advertisement_test"},
-		{"provider-advertisement", "approve", "provider_advertisement_test"},
-		{"capabilities", "list"},
-		{"capability", "inspect", "main@system.status.read"},
-		{"capability", "call", "main@system.status.read"},
-		{"capability", "runtime-bindings", "list"},
-		{"capability", "runtime-binding", "inspect", "runtime_binding_test"},
-		{"capability", "runtime-binding", "register", "endpv_test", "--kind", "script"},
 		{"modules", "list"},
 		{"module", "register", "."},
 		{"module", "install", "loom.project-cockpit"},
@@ -96,10 +179,6 @@ func TestRootCommandIncludesCapabilityCommands(t *testing.T) {
 		{"module", "enable", "module_installation_test"},
 		{"module", "disable", "module_installation_test"},
 		{"module", "health", "module_installation_test"},
-		{"module", "providers", "module_installation_test"},
-		{"module", "capabilities", "module_installation_test"},
-		{"module", "capability", "expose", "module_installation_test", "main@loom-project-cockpit.status.read"},
-		{"module", "capability", "disable", "module_installation_test", "main@loom-project-cockpit.status.read"},
 		{"module", "backup-export", "module_installation_test"},
 		{"module", "backups", "module_installation_test"},
 		{"module", "backup", "inspect", "module_backup_export_test"},
@@ -119,10 +198,6 @@ func TestRootCommandIncludesCapabilityCommands(t *testing.T) {
 		{"project", "activate", "example"},
 		{"projects", "list"},
 		{"projects", "inspect", "example"},
-		{"routes", "list"},
-		{"route", "inspect", "route_test"},
-		{"capability-calls", "list"},
-		{"capability-call", "inspect", "capability_call_test"},
 		{"maintenance", "backup", "status"},
 		{"maintenance", "backup", "run", "--once"},
 		{"maintenance", "backup", "list"},
@@ -169,10 +244,7 @@ func TestRootCommandIncludesCapabilityCommands(t *testing.T) {
 		{"jobs", "queue"},
 		{"jobs", "failures"},
 		{"jobs", "status"},
-		{"jobs", "run", "next", "--once"},
 		{"job", "outputs", "job_test"},
-		{"job", "cancel", "job_test"},
-		{"job", "retry", "job_test"},
 		{"runners", "list"},
 		{"runners", "status"},
 		{"runner", "inspect", "main-local-runner"},
@@ -199,14 +271,9 @@ func TestRootCommandIncludesCapabilityCommands(t *testing.T) {
 		{"direct-events", "list"},
 		{"direct-events", "failures"},
 		{"direct-events", "status"},
-		{"schedules", "create"},
 		{"schedules", "list"},
 		{"schedules", "status"},
 		{"schedule", "inspect", "schedule_test"},
-		{"schedule", "fire", "schedule_test"},
-		{"schedule", "pause", "schedule_test"},
-		{"schedule", "resume", "schedule_test"},
-		{"schedule", "disable", "schedule_test"},
 		{"schedule", "fires", "schedule_test"},
 		{"invocations", "list"},
 		{"invocations", "failures"},
@@ -214,7 +281,6 @@ func TestRootCommandIncludesCapabilityCommands(t *testing.T) {
 		{"worker", "inspect", "main.automation_scheduler"},
 		{"worker", "inspect", "main.automation_dispatcher"},
 		{"worker", "inspect", "main.direct_event_ingest"},
-		{"worker", "run", "main.automation_scheduler", "--once"},
 		{"worker", "run", "main.automation_dispatcher", "--once"},
 		{"worker", "run", "main.direct_event_ingest", "--once"},
 		{"worker", "inspect", "main.job_sweeper"},
@@ -283,80 +349,6 @@ func TestRootCommandIncludesCapabilityCommands(t *testing.T) {
 		if found, _, err := cmd.Find(args); err != nil || found == nil {
 			t.Fatalf("Find(%v) returned command=%v err=%v", args, found, err)
 		}
-	}
-}
-
-func TestCapabilityCallWaitTimeoutDefaultCoversJobRunnerCadence(t *testing.T) {
-	cmd := NewRootCommand()
-	callCmd, _, err := cmd.Find([]string{"capability", "call", "main@system.status.read"})
-	if err != nil {
-		t.Fatalf("find capability call command: %v", err)
-	}
-	flag := callCmd.Flags().Lookup("timeout-seconds")
-	if flag == nil {
-		t.Fatal("timeout-seconds flag is missing")
-	}
-	if flag.DefValue != "120" {
-		t.Fatalf("timeout-seconds default = %q, want 120", flag.DefValue)
-	}
-}
-
-func TestEnterRejectsJSONMachineMode(t *testing.T) {
-	cmd := NewRootCommand()
-	stdout := &bytes.Buffer{}
-	stderr := &bytes.Buffer{}
-	cmd.SetOut(stdout)
-	cmd.SetErr(stderr)
-	cmd.SetArgs([]string{"--json", "enter"})
-
-	if err := cmd.Execute(); err == nil {
-		t.Fatal("expected enter to reject JSON mode")
-	}
-	if stderr.Len() != 0 {
-		t.Fatalf("json portal error should not write stderr, got: %s", stderr.String())
-	}
-	var envelope response.ErrorEnvelope
-	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil {
-		t.Fatalf("portal error was not JSON: %v output=%q", err, stdout.String())
-	}
-	if envelope.Error.Code != "portal.machine_mode_unsupported" {
-		t.Fatalf("code = %q, want portal.machine_mode_unsupported", envelope.Error.Code)
-	}
-}
-
-func TestEnterHelpListsAllPortalStartScreens(t *testing.T) {
-	stdout, stderr, err := executeRootCommand("enter", "--help")
-	if err != nil {
-		t.Fatalf("enter --help returned error: %v stderr=%s", err, stderr)
-	}
-	for _, want := range []string{"home", "timeline", "box", "storage", "projects", "database", "background", "automations", "jobs", "nodes", "capabilities"} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("enter --help missing start screen %q:\n%s", want, stdout)
-		}
-	}
-}
-
-func TestEnterRejectsNoninteractiveWithoutANSI(t *testing.T) {
-	t.Setenv("LOOM_NONINTERACTIVE", "1")
-	cmd := NewRootCommand()
-	stdout := &bytes.Buffer{}
-	stderr := &bytes.Buffer{}
-	cmd.SetOut(stdout)
-	cmd.SetErr(stderr)
-	cmd.SetArgs([]string{"--socket", "/tmp/loom-test.sock", "enter"})
-
-	if err := cmd.Execute(); err == nil {
-		t.Fatal("expected enter to reject noninteractive mode")
-	}
-	if stdout.Len() != 0 {
-		t.Fatalf("noninteractive portal error should not write stdout, got: %s", stdout.String())
-	}
-	output := stderr.String()
-	if !strings.Contains(output, "portal.unavailable") {
-		t.Fatalf("expected portal unavailable error, got:\n%s", output)
-	}
-	if strings.Contains(output, "\x1b[") {
-		t.Fatalf("noninteractive portal error should not contain ANSI: %q", output)
 	}
 }
 
@@ -449,16 +441,35 @@ func TestCompletionCommandGeneratesOutput(t *testing.T) {
 	}
 }
 
-func TestRootCommandIncludesPolicyCommands(t *testing.T) {
-	cmd := NewRootCommand()
-	for _, args := range [][]string{
-		{"policy", "explain", "capability:main@system.status.read"},
-		{"policy", "decisions", "list"},
-		{"policy", "decision", "inspect", "policy_decision_test"},
+func TestJobHistoryShellCompletion(t *testing.T) {
+	for _, test := range []struct {
+		group     string
+		want, old []string
+	}{
+		{"job", []string{"inspect", "logs", "outputs", "events"}, []string{"cancel", "retry"}},
+		{"jobs", []string{"list"}, []string{"run", "queue", "failures", "status"}},
 	} {
-		if found, _, err := cmd.Find(args); err != nil || found == nil {
-			t.Fatalf("Find(%v) returned command=%v err=%v", args, found, err)
-		}
+		t.Run(test.group, func(t *testing.T) {
+			stdout, stderr, err := executeRootCommand("__complete", test.group, "")
+			if err != nil {
+				t.Fatalf("completion returned %v: %s", err, stderr)
+			}
+			commands := map[string]bool{}
+			for _, line := range strings.Split(stdout, "\n") {
+				name, _, _ := strings.Cut(line, "\t")
+				commands[name] = true
+			}
+			for _, name := range test.want {
+				if !commands[name] {
+					t.Errorf("missing history command %q: %s", name, stdout)
+				}
+			}
+			for _, name := range test.old {
+				if commands[name] {
+					t.Errorf("completion offers retired command %q: %s", name, stdout)
+				}
+			}
+		})
 	}
 }
 
@@ -511,7 +522,8 @@ func TestRenderErrorJSONOutput(t *testing.T) {
 
 func TestRenderErrorVerboseCauseIsBoundedAndSanitized(t *testing.T) {
 	cmd, _, stderr := bufferedCommand()
-	cause := errors.New(`Get "http://operator:password@127.0.0.1:1/health?token=hidden#fragment": ` + strings.Repeat("connection refused ", 40))
+	fixtureURL := url.URL{Scheme: "http", Host: "127.0.0.1:1", User: url.UserPassword("operator", "password"), Path: "/health", RawQuery: "token=hidden", Fragment: "fragment"}
+	cause := errors.New(fmt.Sprintf("Get %q: ", fixtureURL.String()) + strings.Repeat("connection refused ", 40))
 	err := loomerrors.Wrap("portal.operation_failed", "portal", "http://127.0.0.1:1", "The portal operation could not complete.", cause)
 	if got := renderError(cmd, &options{verboseOutput: true}, "corr_test", err); got == nil {
 		t.Fatal("expected returned error")
@@ -535,63 +547,6 @@ func TestRenderErrorVerboseCauseIsBoundedAndSanitized(t *testing.T) {
 	_ = renderError(cmd, &options{}, "corr_test", err)
 	if strings.Contains(stderr.String(), "Cause: ") {
 		t.Fatalf("normal error output should stay concise:\n%s", stderr.String())
-	}
-}
-
-func TestEnterOfflineOneShotNamesSelectedHTTPAndUnixTargets(t *testing.T) {
-	t.Setenv("LOOM_CONFIG_FILE", "")
-	t.Setenv("LOOM_MAIN_URL", "")
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen for refused-port fixture: %v", err)
-	}
-	httpTarget := "http://" + listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatalf("close refused-port fixture: %v", err)
-	}
-	configPath := filepath.Join(t.TempDir(), "loom.env")
-	boxPath := filepath.Join(t.TempDir(), "loom-box")
-	if err := os.WriteFile(configPath, []byte(strings.Join([]string{
-		"LOOM_NODE_ID=workspace-test",
-		"LOOM_NODE_KIND=workspace",
-		"LOOM_NODE_ROLE=workspace",
-		"LOOM_RUNTIME_CLASS=workspace",
-		"LOOM_MAIN_URL=" + httpTarget,
-		"LOOM_BOX_PATH=" + boxPath,
-		"LOOM_BOX_PROFILE=workspace",
-		"",
-	}, "\n")), 0o600); err != nil {
-		t.Fatalf("write HTTP fixture config: %v", err)
-	}
-	stdout, stderr, err := executeRootCommand(
-		"--config", configPath,
-		"--no-animation", "--no-color",
-		"enter", "--exit-after-render", "--no-boot-animation", "--start", "home",
-	)
-	if err != nil {
-		t.Fatalf("HTTP offline render returned error: %v stderr=%s", err, stderr)
-	}
-	if !strings.Contains(stdout, "offline") || !strings.Contains(stdout, httpTarget) {
-		t.Fatalf("HTTP offline render did not name selected target %q:\n%s", httpTarget, stdout)
-	}
-
-	socketPath := filepath.Join(t.TempDir(), "missing", "loomd.sock")
-	stdout, stderr, err = executeRootCommand(
-		"--config", configPath,
-		"--socket", socketPath,
-		"--no-animation", "--no-color",
-		"enter", "--exit-after-render", "--no-boot-animation", "--start", "doctor",
-	)
-	if err != nil {
-		t.Fatalf("Unix offline render returned error: %v stderr=%s", err, stderr)
-	}
-	pathPrefix := socketPath
-	if len(pathPrefix) > 64 {
-		pathPrefix = pathPrefix[:64]
-	}
-	if !strings.Contains(stdout, "Main node is unreachable") || !strings.Contains(stdout, pathPrefix) || !strings.Contains(stdout, "loomd.sock") {
-		t.Fatalf("Unix offline render did not name selected socket %q:\n%s", socketPath, stdout)
 	}
 }
 
@@ -666,4 +621,50 @@ func TestBackupStatusDiagnosticHintCloudPriorityAndJSON(t *testing.T) {
 			t.Fatalf("JSON hint was modified: %q", stdout.String())
 		}
 	}
+}
+
+func TestRetiredCapabilityCommandsAreAbsentFromRootHelp(t *testing.T) {
+	rootHelp, rootErr, err := executeRootCommand("--help")
+	if err != nil {
+		t.Fatalf("root help: %v: %s", err, rootErr)
+	}
+	for _, command := range []string{"capabilities", "capability", "providers", "provider", "provider-advertisements", "provider-advertisement", "routes", "route", "capability-calls", "capability-call", "tunnel", "tunnels"} {
+		if found, _, err := NewRootCommand().Find([]string{command}); err == nil && found.Name() != "loom" {
+			t.Errorf("retired command %q resolves to %q", command, found.CommandPath())
+		}
+		for _, line := range strings.Split(rootHelp, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && fields[0] == command {
+				t.Errorf("root help advertises %q", command)
+			}
+		}
+	}
+}
+
+func TestCLIHelpExposesOneOperationAndShellCompletions(t *testing.T) {
+	out, stderr, status := cliEntryProcess(t, "files", "find", "--help", "--json")
+	if status != 0 || stderr != "" {
+		t.Fatalf("operation help: %d %s", status, stderr)
+	}
+	var reply response.Envelope[cliHelp]
+	if err := json.Unmarshal([]byte(out), &reply); err != nil || reply.Data.Operation == nil ||
+		reply.Data.Operation.Mutation || len(reply.Data.Arguments) != 1 || len(reply.Data.Operation.Result) == 0 ||
+		len(reply.Data.Commands) != 0 || !strings.Contains(out, `"exclusive_flag_groups"`) {
+		t.Fatalf("invalid operation help: %v %s", err, out)
+	}
+	out, _, status = cliEntryProcess(t, "__complete", "")
+	if status != 0 || !strings.Contains(out, "admin") || strings.Contains(out, "storage") || strings.Contains(out, "project") || strings.Contains(out, "enter") {
+		t.Fatalf("completion advertised a retired or compatibility path: %d %q", status, out)
+	}
+	out, stderr, status = cliEntryProcess(t, "completion", "bash", "--json")
+	if status != 2 || stderr != "" || cliEntryEnvelope(t, out).Error.Code != "cli.usage" {
+		t.Fatalf("raw completion accepted JSON mode: %d %s %s", status, out, stderr)
+	}
+}
+
+func newProjectTestRoot() *cobra.Command {
+	opts := &options{}
+	root := newRootCommand(opts)
+	addCLICompatibility(root, newProjectCommand(opts))
+	return root
 }

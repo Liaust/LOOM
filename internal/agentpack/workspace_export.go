@@ -32,7 +32,7 @@ var workspaceExportSources = []string{
 	"SOUL.md", "AGENTS.md", "WORKFLOW.md", "OPERATING-POLICY.md", "WORKSPACE-MAP.md", "TOOLING.md",
 	"protocols/README.md", "protocols/BASECAMP.md", "protocols/GITHUB.md", "protocols/CREDENTIALS.md",
 	"protocols/EXTERNAL-MESSAGING.md", "protocols/LOOM-ROUTING.md", "protocols/PROJECT-DELEGATION.md",
-	"protocols/PROVENANCE-AND-MEMORY.md", "protocols/PROVENANCE-RECONCILIATION.md", "protocols/SESSION-RETRIEVAL.md", "protocols/SKILL-CREATION-AND-PROMOTION.md",
+	"protocols/SESSION-RETRIEVAL.md", "protocols/SKILL-CREATION-AND-PROMOTION.md",
 	"protocols/HERMES-RUNTIME.md",
 	"protocols/DEVICE-AND-TOOL-ROUTING.md", "protocols/MAC-COMPUTER-USE.md",
 	"handoffs/HANDOFF-TEMPLATE.md",

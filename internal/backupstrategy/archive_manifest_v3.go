@@ -173,9 +173,17 @@ func validateDirectArchiveManifestV3(v3 DirectArchiveManifestV3) error {
 		return err
 	}
 	var captureRoot string
-	roots := []string{v3.Archive.OperationalPackage.SourcePath, v3.Archive.ProvenancePackage.SourcePath}
+	var disks []DirectArchiveRoot
+	roots := []string{v3.Archive.OperationalPackage.SourcePath}
+	if v3.Archive.RecoveryProfile != RecoveryProfileCoreOnly {
+		roots = append(roots, v3.Archive.ProvenancePackage.SourcePath)
+	}
 	for _, root := range v3.Archive.Roots {
-		roots = append(roots, root.SourcePath)
+		if v3.Archive.HasFilesystems() {
+			disks = append(disks, DirectArchiveRoot{Name: root.Name, Path: root.SourcePath})
+		} else {
+			roots = append(roots, root.SourcePath)
+		}
 		if root.Name == "application_data" {
 			captureRoot = filepath.Join(root.SourcePath, "notes-recovery")
 		}
@@ -197,6 +205,9 @@ func validateDirectArchiveManifestV3(v3 DirectArchiveManifestV3) error {
 			if filepath.Dir(pkg.SourcePath) != filepath.Dir(v3.Archive.OperationalPackage.SourcePath) {
 				return fmt.Errorf("dependency escapes the operational owner")
 			}
+			if len(disks) != 0 && !FilesystemPackageExcluded(disks, v3.Archive.Exclusions, pkg.SourcePath) {
+				return fmt.Errorf("Notes dependency is outside the excluded operational store")
+			}
 			if _, err := validateDirectArchiveOperationalPackageManifestV2(pkg, roots, prior); err != nil {
 				return err
 			}
@@ -206,7 +217,21 @@ func validateDirectArchiveManifestV3(v3 DirectArchiveManifestV3) error {
 	}
 	ids := map[string]bool{}
 	used := map[string]bool{}
+	payloadOmitted := v3.Archive.FilesystemPayloadExcluder()
 	for _, pub := range v3.NotesRecovery {
+		if len(disks) != 0 {
+			cohort := filepath.Join(pub.Root, pub.ID)
+			included := false
+			for _, disk := range disks {
+				included = included || pathWithin(cohort, disk.Path)
+			}
+			if !included || filepath.Base(pub.Root) != "notes-recovery" || payloadOmitted(filesystemArchivePath(cohort)) {
+				return fmt.Errorf("Notes capture is outside the filesystem archive")
+			}
+			if captureRoot == "" {
+				captureRoot = pub.Root
+			}
+		}
 		if validateNotesRecoveryPublication(pub, pub.ID) != nil || pub.Root != captureRoot || captureRoot == "" || ids[pub.ID] || pub.Reference == nil {
 			return fmt.Errorf("invalid reference capture boundary")
 		}

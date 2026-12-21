@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("notes_recovery", ROOT / "scripts/loom-notes-recovery.py")
@@ -12,6 +12,26 @@ spec.loader.exec_module(recovery)
 
 
 class EnrollmentRecoveryTest(unittest.TestCase):
+    def test_inventory_migrates_without_retrying_a_refresh(self):
+        args = ("/fixture/loom", "--config", "/etc/loom/loom.env")
+        inventory = {"schema_version": "notes_workspace.recovery_enrollment.v1"}
+        envelope = json.dumps({"ok": True, "data": inventory})
+        choices = [
+            ("Flags:\n  --source string choose source\n", ("backup", "coverage", "--source", "notes")),
+            ("Flags:\n  --local-only\n", ("backup", "notes-inventory")),
+        ]
+        for help_text, command in choices:
+            with self.subTest(command=command), patch.object(recovery, "run", side_effect=[help_text, envelope]) as run:
+                self.assertEqual(recovery.prepared_recovery_inventory({"loom": args[0]}, refresh=True), inventory)
+                self.assertEqual(run.call_args_list, [
+                    call(*args, "backup", "coverage", "--help", output=True),
+                    call(*args, *command, "--json", "--refresh", output=True),
+                ])
+        with patch.object(recovery, "run", side_effect=[choices[0][0], ValueError("fixture refresh failure")]) as run:
+            with self.assertRaisesRegex(ValueError, "fixture refresh failure"):
+                recovery.prepared_recovery_inventory({"loom": args[0]}, refresh=True)
+            self.assertEqual(run.call_count, 2)
+
     def test_fresh_recovery_membership_is_independent_of_stale_delivery(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory).resolve()

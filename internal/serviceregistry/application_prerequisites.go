@@ -189,7 +189,8 @@ func (r ApplicationRuntime) collectPrerequisites(ctx context.Context, peer uint3
 	if peer != policy.InstallerUID {
 		return empty, "", applicationError("peer.denied")
 	}
-	grant, e := r.resolveGrant(policy, q.Owner)
+	binding, e := r.resolveGrantBinding(policy, q.Owner, true)
+	grant := binding.bound
 	if e != nil {
 		// Absence is a readable fact, not execution authority. A matching but
 		// invalid grant must still fail; never disguise a broken policy as absence.

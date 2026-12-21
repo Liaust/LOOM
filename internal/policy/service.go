@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/requestctx"
 )
@@ -36,6 +35,10 @@ func NewService(db *sql.DB) Service {
 }
 
 func (s Service) Explain(ctx context.Context, req requestctx.Context, input DecisionInput) (PolicyExplanation, error) {
+	return s.explain(ctx, req, input, false)
+}
+
+func (s Service) explain(ctx context.Context, req requestctx.Context, input DecisionInput, workspaceArchive bool) (PolicyExplanation, error) {
 	input.Operation = strings.TrimSpace(input.Operation)
 	if err := validateObjectJSON(input.Metadata, "metadata"); err != nil {
 		return PolicyExplanation{}, err
@@ -47,7 +50,7 @@ func (s Service) Explain(ctx context.Context, req requestctx.Context, input Deci
 	}
 	defer tx.Rollback()
 
-	evaluation, err := evaluatePolicy(ctx, tx, req, input)
+	evaluation, err := evaluatePolicyTarget(ctx, tx, req, input, workspaceArchive)
 	if err != nil {
 		return PolicyExplanation{}, err
 	}
@@ -68,15 +71,15 @@ func (s Service) Explain(ctx context.Context, req requestctx.Context, input Deci
 		ContextSummary:          contextSummary,
 		ContextHash:             contextHash,
 		Metadata:                objectOrDefault(input.Metadata),
+		CorrelationID:           req.CorrelationID,
 	})
 	if err != nil {
 		return PolicyExplanation{}, err
 	}
 
 	var approval *Approval
-	var approvalCreated bool
 	if decision.Decision == DecisionApprovalRequired && input.CreateApprovalRequest {
-		approval, approvalCreated, err = createOrReuseApproval(ctx, tx, req, input, decision, actor, originNode, scope, target)
+		approval, err = createOrReuseApproval(ctx, tx, req, input, decision, actor, originNode, scope, target)
 		if err != nil {
 			return PolicyExplanation{}, err
 		}
@@ -85,16 +88,6 @@ func (s Service) Explain(ctx context.Context, req requestctx.Context, input Deci
 			if err != nil {
 				return PolicyExplanation{}, err
 			}
-		}
-	}
-
-	eventReq := effectiveEventRequest(req, actor, originNode, scope)
-	if err := appendDecisionEvent(ctx, tx, eventReq, decision, approval, coveringGrant, target); err != nil {
-		return PolicyExplanation{}, err
-	}
-	if approvalCreated && approval != nil {
-		if err := appendApprovalRequestedEvent(ctx, tx, eventReq, *approval, decision); err != nil {
-			return PolicyExplanation{}, err
 		}
 	}
 
@@ -353,7 +346,7 @@ func (s Service) DecideApproval(ctx context.Context, req requestctx.Context, inp
 		if err != nil {
 			return ApprovalDecisionResult{}, err
 		}
-		if err := appendApprovalLifecycleEvent(ctx, tx, eventReq, events.TypeApprovalExpired, expired, "approval_expired"); err != nil {
+		if err := recordApprovalHistory(ctx, tx, eventReq, expired, "approval_expired"); err != nil {
 			return ApprovalDecisionResult{}, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -377,7 +370,7 @@ func (s Service) DecideApproval(ctx context.Context, req requestctx.Context, inp
 		if err != nil {
 			return ApprovalDecisionResult{}, err
 		}
-		if err := appendApprovalLifecycleEvent(ctx, tx, eventReq, events.TypeApprovalDenied, denied, "approval_denied"); err != nil {
+		if err := recordApprovalHistory(ctx, tx, eventReq, denied, "approval_denied"); err != nil {
 			return ApprovalDecisionResult{}, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -401,10 +394,10 @@ func (s Service) DecideApproval(ctx context.Context, req requestctx.Context, inp
 	if err != nil {
 		return ApprovalDecisionResult{}, err
 	}
-	if err := appendApprovalLifecycleEvent(ctx, tx, eventReq, events.TypeApprovalApproved, approved, "approval_approved"); err != nil {
+	if err := recordApprovalHistory(ctx, tx, eventReq, approved, "approval_approved"); err != nil {
 		return ApprovalDecisionResult{}, err
 	}
-	if err := appendGrantLifecycleEvent(ctx, tx, eventReq, events.TypeGrantIssued, grant, "grant_issued"); err != nil {
+	if err := recordGrantHistory(ctx, tx, eventReq, grant, "grant_issued"); err != nil {
 		return ApprovalDecisionResult{}, err
 	}
 
@@ -622,7 +615,7 @@ func (s Service) RevokeGrant(ctx context.Context, req requestctx.Context, input 
 		return Grant{}, err
 	}
 	eventReq := effectiveEventRequest(req, revoker, nil, nil)
-	if err := appendGrantLifecycleEvent(ctx, tx, eventReq, events.TypeGrantRevoked, revoked, "grant_revoked"); err != nil {
+	if err := recordGrantHistory(ctx, tx, eventReq, revoked, "grant_revoked"); err != nil {
 		return Grant{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -663,7 +656,7 @@ func (s Service) ConsumeGrant(ctx context.Context, req requestctx.Context, input
 		if err != nil {
 			return Grant{}, err
 		}
-		if err := appendGrantLifecycleEvent(ctx, tx, req, events.TypeGrantExpired, expired, "grant_expired"); err != nil {
+		if err := recordGrantHistory(ctx, tx, req, expired, "grant_expired"); err != nil {
 			return Grant{}, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -676,7 +669,7 @@ func (s Service) ConsumeGrant(ctx context.Context, req requestctx.Context, input
 		if err != nil {
 			return Grant{}, err
 		}
-		if err := appendGrantUsedEvent(ctx, tx, req, consumed, GrantConsumeInput{
+		if err := recordGrantUse(ctx, tx, req, consumed, GrantConsumeInput{
 			GrantRef:         input.GrantRef,
 			Reason:           "grant_already_consumed",
 			RouteID:          input.RouteID,
@@ -694,7 +687,7 @@ func (s Service) ConsumeGrant(ctx context.Context, req requestctx.Context, input
 	if err != nil {
 		return Grant{}, err
 	}
-	if err := appendGrantUsedEvent(ctx, tx, req, consumed, input); err != nil {
+	if err := recordGrantUse(ctx, tx, req, consumed, input); err != nil {
 		return Grant{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -769,6 +762,7 @@ type decisionInsert struct {
 	ContextSummary          json.RawMessage
 	ContextHash             string
 	Metadata                json.RawMessage
+	CorrelationID           string
 }
 
 func insertDecision(ctx context.Context, q queryExecer, input decisionInsert) (Decision, error) {
@@ -780,7 +774,9 @@ func insertDecision(ctx context.Context, q queryExecer, input decisionInsert) (D
 	var riskLevel string
 	var executionAuthorizationLevel *int
 	if input.Target != nil {
-		resourceID = input.Target.EndpointID
+		if input.Target.EndpointID != "" {
+			resourceID = input.Target.EndpointID
+		}
 		capabilityEndpointID = input.Target.EndpointID
 		providerID = input.Target.ProviderID
 		targetNodeID = input.Target.TargetNodeID
@@ -798,13 +794,13 @@ func insertDecision(ctx context.Context, q queryExecer, input decisionInsert) (D
 			resource_kind, resource_id, operation, capability_endpoint_id, provider_id,
 			risk_level, execution_authorization_level, actor_authorization_level,
 			decision, reason_code, safe_explanation, grant_id, context_hash,
-			context_summary, metadata
+			context_summary, metadata, request_correlation_id
 		)
 		VALUES (
 			$1, nullif($2, ''), nullif($3, ''), nullif($4, ''), nullif($5, ''),
 			$6, nullif($7, ''), $8, nullif($9, ''), nullif($10, ''),
 			nullif($11, ''), $12, $13, $14, $15, $16, nullif($17, ''), $18,
-			$19, $20
+			$19, $20, nullif($21, '')
 		)
 	`),
 		decisionID,
@@ -827,6 +823,7 @@ func insertDecision(ctx context.Context, q queryExecer, input decisionInsert) (D
 		input.ContextHash,
 		input.ContextSummary,
 		input.Metadata,
+		input.CorrelationID,
 	)
 	return scanDecision(row)
 }
@@ -850,9 +847,9 @@ func createOrReuseApproval(
 	originNode *nodeRecord,
 	scope *scopeRecord,
 	target *capabilityTarget,
-) (*Approval, bool, error) {
+) (*Approval, error) {
 	if actor == nil || target == nil {
-		return nil, false, nil
+		return nil, nil
 	}
 
 	existingRow := q.QueryRowContext(ctx, approvalSelectSQL()+`
@@ -867,10 +864,10 @@ func createOrReuseApproval(
 	`, actor.ID, decision.Operation, target.EndpointID, decision.ContextHash)
 	existing, err := scanApproval(existingRow)
 	if err == nil {
-		return &existing, false, nil
+		return &existing, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, false, err
+		return nil, err
 	}
 
 	ttl := input.ApprovalTTL
@@ -884,7 +881,7 @@ func createOrReuseApproval(
 	approvalID := ids.NewApprovalID()
 	metadata, err := json.Marshal(approvalMetadata(decision.ContextHash, req.CorrelationID, input.Metadata))
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	actionSummary := fmt.Sprintf("Approve %s for actor %s on node %s.", decision.Operation, actor.Key, target.TargetNodeKey)
 	row := q.QueryRowContext(ctx, approvalSelectSQL(`
@@ -920,9 +917,9 @@ func createOrReuseApproval(
 	)
 	approval, err := scanApproval(row)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return &approval, true, nil
+	return &approval, nil
 }
 
 func updateApprovalStatus(ctx context.Context, q queryExecer, approvalID, status, actorID, reason string) (Approval, error) {
@@ -1041,137 +1038,30 @@ func incrementGrantUse(ctx context.Context, q queryExecer, grant Grant) (Grant, 
 	return scanGrant(row)
 }
 
-func appendDecisionEvent(ctx context.Context, tx *sql.Tx, req requestctx.Context, decision Decision, approval *Approval, grant *Grant, target *capabilityTarget) error {
-	payload := map[string]any{
-		"policy_decision_id":               decision.PolicyDecisionID,
-		"decision":                         decision.Decision,
-		"reason_code":                      decision.ReasonCode,
-		"operation":                        decision.Operation,
-		"context_hash":                     decision.ContextHash,
-		"capability_endpoint_id":           pointerValue(decision.CapabilityEndpointID),
-		"provider_id":                      pointerValue(decision.ProviderID),
-		"target_node_id":                   pointerValue(decision.TargetNodeID),
-		"risk_level":                       pointerValue(decision.RiskLevel),
-		"execution_authorization_level":    intPointerValue(decision.ExecutionAuthorizationLevel),
-		"actor_authorization_level":        intPointerValue(decision.ActorAuthorizationLevel),
-		"approval_id":                      pointerValue(decision.ApprovalID),
-		"grant_id":                         pointerValue(decision.GrantID),
-		"capability_address":               "",
-		"provider_address":                 "",
-		"approval_request_created_or_used": approval != nil,
-		"grant_used":                       grant != nil,
-	}
-	if target != nil {
-		payload["capability_address"] = target.CapabilityAddress
-		payload["provider_address"] = target.ProviderAddress
-	}
-	_, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypePolicyDecisionCreated,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         req.ScopeID,
-		TargetKind:      "policy_decision",
-		TargetID:        decision.PolicyDecisionID,
-		Status:          decision.Decision,
-		Result:          decision.ReasonCode,
-		Payload:         payload,
-		VisibilityClass: "security",
-	})
-	if err != nil {
-		return fmt.Errorf("append policy decision event: %w", err)
-	}
-	return nil
+func recordApprovalHistory(ctx context.Context, tx *sql.Tx, req requestctx.Context, approval Approval, action string) error {
+	return recordAuthorizationHistory(ctx, tx, req, approval.ApprovalID, "", pointerValue(approval.ScopeID), action, approvalEventPayload(approval))
 }
 
-func appendApprovalRequestedEvent(ctx context.Context, tx *sql.Tx, req requestctx.Context, approval Approval, decision Decision) error {
-	_, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeApprovalRequested,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    req.ScopeID,
-		TargetKind: "approval",
-		TargetID:   approval.ApprovalID,
-		Status:     approval.Status,
-		Result:     "approval_requested",
-		Payload: map[string]any{
-			"approval_id":              approval.ApprovalID,
-			"policy_decision_id":       decision.PolicyDecisionID,
-			"operation":                approval.Operation,
-			"requested_by_actor_id":    approval.RequestedByActorID,
-			"target_node_id":           pointerValue(approval.TargetNodeID),
-			"capability_endpoint_id":   pointerValue(approval.CapabilityEndpointID),
-			"provider_id":              pointerValue(approval.ProviderID),
-			"risk_level":               approval.RiskLevel,
-			"authorization_level":      approval.ExecutionAuthorizationLevel,
-			"expires_at":               approval.ExpiresAt.UTC().Format(time.RFC3339),
-			"approval_creation_source": "policy_explain",
-		},
-		VisibilityClass: "security",
-	})
-	if err != nil {
-		return fmt.Errorf("append approval requested event: %w", err)
-	}
-	return nil
+func recordGrantHistory(ctx context.Context, tx *sql.Tx, req requestctx.Context, grant Grant, action string) error {
+	return recordAuthorizationHistory(ctx, tx, req, "", grant.GrantID, req.ScopeID, action, grantEventPayload(grant))
 }
 
-func appendApprovalLifecycleEvent(ctx context.Context, tx *sql.Tx, req requestctx.Context, eventType string, approval Approval, result string) error {
-	_, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       eventType,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         pointerValue(approval.ScopeID),
-		TargetKind:      "approval",
-		TargetID:        approval.ApprovalID,
-		Status:          approval.Status,
-		Result:          result,
-		Payload:         approvalEventPayload(approval),
-		VisibilityClass: "security",
-	})
-	if err != nil {
-		return fmt.Errorf("append approval lifecycle event: %w", err)
-	}
-	return nil
+func recordGrantUse(ctx context.Context, tx *sql.Tx, req requestctx.Context, grant Grant, input GrantConsumeInput) error {
+	evidence := grantEventPayload(grant)
+	evidence["consume_reason"] = input.Reason
+	evidence["route_id"] = input.RouteID
+	evidence["capability_call_id"] = input.CapabilityCallID
+	return recordAuthorizationHistory(ctx, tx, req, "", grant.GrantID, req.ScopeID, "grant_used", evidence)
 }
 
-func appendGrantLifecycleEvent(ctx context.Context, tx *sql.Tx, req requestctx.Context, eventType string, grant Grant, result string) error {
-	_, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       eventType,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         req.ScopeID,
-		TargetKind:      "grant",
-		TargetID:        grant.GrantID,
-		Status:          grant.Status,
-		Result:          result,
-		Payload:         grantEventPayload(grant),
-		VisibilityClass: "security",
-	})
+func recordAuthorizationHistory(ctx context.Context, tx *sql.Tx, req requestctx.Context, approvalID, grantID, scopeID, action string, evidence map[string]any) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO policy.authorization_history
+			(receipt_id, approval_id, grant_id, actor_id, origin_node_id, scope_id, correlation_id, action, evidence)
+		VALUES ($1, nullif($2, ''), nullif($3, ''), $4, $5, nullif($6, ''), $7, $8, $9)
+	`, ids.NewEventID(), approvalID, grantID, req.ActorID, req.OriginNodeID, scopeID, req.CorrelationID, action, mustJSON(evidence))
 	if err != nil {
-		return fmt.Errorf("append grant lifecycle event: %w", err)
-	}
-	return nil
-}
-
-func appendGrantUsedEvent(ctx context.Context, tx *sql.Tx, req requestctx.Context, grant Grant, input GrantConsumeInput) error {
-	payload := grantEventPayload(grant)
-	payload["consume_reason"] = input.Reason
-	payload["route_id"] = input.RouteID
-	payload["capability_call_id"] = input.CapabilityCallID
-	_, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeGrantUsed,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         req.ScopeID,
-		TargetKind:      "grant",
-		TargetID:        grant.GrantID,
-		RouteID:         input.RouteID,
-		Status:          grant.Status,
-		Result:          "grant_used",
-		Payload:         payload,
-		VisibilityClass: "security",
-	})
-	if err != nil {
-		return fmt.Errorf("append grant used event: %w", err)
+		return fmt.Errorf("record authorization history: %w", err)
 	}
 	return nil
 }
@@ -1275,7 +1165,7 @@ func expireStaleTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, now 
 	}
 	for _, approval := range expiredApprovals {
 		result.ApprovalsExpired++
-		if err := appendApprovalLifecycleEvent(ctx, tx, req, events.TypeApprovalExpired, approval, "approval_expired"); err != nil {
+		if err := recordApprovalHistory(ctx, tx, req, approval, "approval_expired"); err != nil {
 			return result, err
 		}
 	}
@@ -1306,7 +1196,7 @@ func expireStaleTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, now 
 	}
 	for _, grant := range expiredGrants {
 		result.GrantsExpired++
-		if err := appendGrantLifecycleEvent(ctx, tx, req, events.TypeGrantExpired, grant, "grant_expired"); err != nil {
+		if err := recordGrantHistory(ctx, tx, req, grant, "grant_expired"); err != nil {
 			return result, err
 		}
 	}

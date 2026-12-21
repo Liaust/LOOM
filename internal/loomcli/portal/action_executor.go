@@ -16,8 +16,6 @@ import (
 	"loom.local/loom/internal/knowledge"
 	"loom.local/loom/internal/lane"
 	"loom.local/loom/internal/maintenance"
-	"loom.local/loom/internal/projectcontracts"
-	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/response"
 	"loom.local/loom/internal/search"
 	"loom.local/loom/internal/storagearchive"
@@ -52,7 +50,8 @@ func ExecutePortalAction(ctx context.Context, client Client, correlationID strin
 	if !action.InputValid() {
 		return PortalActionResult{}, fmt.Errorf("action %q has invalid input", action.ID)
 	}
-	return ActionExecutor{Client: client, CorrelationID: correlationID, MainAvailability: mainAvailability}.Execute(ctx, action), nil
+	executor := ActionExecutor{Client: client, CorrelationID: correlationID, MainAvailability: mainAvailability}
+	return executor.Execute(ctx, action), nil
 }
 
 func (e ActionExecutor) Execute(ctx context.Context, action PortalAction) PortalActionResult {
@@ -111,12 +110,6 @@ func (e ActionExecutor) Execute(ctx context.Context, action PortalAction) Portal
 		return e.executeProtectedFolderDelete(ctx, action)
 	case PortalExecutorScheduleInspect:
 		return e.executeScheduleInspect(ctx, action)
-	case PortalExecutorScheduleFireNow:
-		return e.executeScheduleFireNow(ctx, action)
-	case PortalExecutorSchedulePause:
-		return e.executeSchedulePause(ctx, action)
-	case PortalExecutorScheduleResume:
-		return e.executeScheduleResume(ctx, action)
 	case PortalExecutorScheduleFireInspect:
 		return e.executeScheduleFireInspect(ctx, action)
 	case PortalExecutorDirectEndpointInspect:
@@ -127,56 +120,27 @@ func (e ActionExecutor) Execute(ctx context.Context, action PortalAction) Portal
 		return e.executeDirectEventRawPayload(ctx, action)
 	case PortalExecutorInvocationInspect:
 		return e.executeInvocationInspect(ctx, action)
-	case PortalExecutorProviderInspect:
-		return e.executeProviderInspect(ctx, action)
-	case PortalExecutorProviderHealth:
-		return e.executeProviderHealth(ctx, action)
-	case PortalExecutorProviderAdInspect:
-		return e.executeProviderAdvertisementInspect(ctx, action)
-	case PortalExecutorCapabilityInspect:
-		return e.executeCapabilityInspect(ctx, action)
-	case PortalExecutorCapabilityUsageDocs:
-		return e.executeCapabilityUsageDocs(ctx, action)
-	case PortalExecutorCapabilityCallInspect:
-		return e.executeCapabilityCallInspect(ctx, action)
-	case PortalExecutorCapabilityCall:
-		return e.executeCapabilityCall(ctx, action)
-	case PortalExecutorRuntimeBindingInspect:
-		return e.executeRuntimeBindingInspect(ctx, action)
 	case PortalExecutorProjectInspect:
 		return e.executeProjectInspect(ctx, action)
 	case PortalExecutorProjectValidateLocal:
 		return e.executeProjectValidateLocal(action)
 	case PortalExecutorProjectValidateBackend:
 		return e.executeProjectValidateBackend(ctx, action)
-	case PortalExecutorProjectRegisterBackend:
-		return e.executeProjectRegisterBackend(ctx, action)
 	case PortalExecutorProjectRegistrationPlan:
 		return e.executeProjectRegistrationPlan(ctx, action)
 	case PortalExecutorProjectDoctor:
 		return e.executeProjectDoctor(ctx, action)
 	case PortalExecutorProjectDiff:
 		return e.executeProjectDiff(ctx, action)
-	case PortalExecutorProjectActivate:
-		return e.executeProjectActivate(ctx, action)
-	case PortalExecutorProjectDeactivate:
-		return e.executeProjectDeactivate(ctx, action)
-	case PortalExecutorProjectArchive:
-		return e.executeProjectArchive(ctx, action)
+	case PortalExecutorProjectRegisterBackend, PortalExecutorProjectActivate, PortalExecutorProjectDeactivate,
+		PortalExecutorProjectScaffoldBackend, PortalExecutorProjectScaffoldCleanup, PortalExecutorProjectAddFacet, PortalExecutorProjectMigrateLayout, PortalExecutorBoxProjectScaffold:
+		return failedActionResult(action, "project.registration_retired", "Use Files for folders, Git for repositories, and native service configuration.")
+	case PortalExecutorProjectArchive, PortalExecutorProjectArchiveRestore:
+		return failedActionResult(action, "project_archive.retired", "Use Files for ordinary moves and inspect saved project archive operations for recovery.")
 	case PortalExecutorProjectArchiveInspect:
 		return e.executeProjectArchiveInspect(ctx, action)
-	case PortalExecutorProjectArchiveRestore:
-		return e.executeProjectArchiveRestore(ctx, action)
 	case PortalExecutorProjectAutomationHealth:
 		return e.executeProjectAutomationHealth(ctx, action)
-	case PortalExecutorProjectScaffoldBackend:
-		return e.executeProjectScaffoldBackend(ctx, action)
-	case PortalExecutorProjectScaffoldCleanup:
-		return e.executeProjectScaffoldCleanup(action)
-	case PortalExecutorProjectAddFacet:
-		return e.executeProjectAddFacet(ctx, action)
-	case PortalExecutorProjectMigrateLayout:
-		return e.executeProjectMigrateLayout(ctx, action)
 	case PortalExecutorProjectFacetInspect:
 		return e.executeProjectFacetInspect(action)
 	case PortalExecutorProjectWatchPlan:
@@ -191,8 +155,6 @@ func (e ActionExecutor) Execute(ctx context.Context, action PortalAction) Portal
 		return e.executeProjectExport(ctx, action, true)
 	case PortalExecutorBoxInit:
 		return e.executeBoxInit(action)
-	case PortalExecutorBoxProjectScaffold:
-		return e.executeBoxProjectScaffold(action)
 	case PortalExecutorBoxWatchApply:
 		return e.executeBoxWatchApply(ctx, action)
 	case PortalExecutorBoxDropzoneRetry, PortalExecutorBoxDropzonePause, PortalExecutorBoxDropzoneResume, PortalExecutorBoxDropzoneClean:
@@ -239,10 +201,6 @@ func (e ActionExecutor) Execute(ctx context.Context, action PortalAction) Portal
 		return e.executeJobLogsInspect(ctx, action)
 	case PortalExecutorJobOutputsInspect:
 		return e.executeJobOutputsInspect(ctx, action)
-	case PortalExecutorJobRetry:
-		return e.executeJobRetry(ctx, action)
-	case PortalExecutorJobCancel:
-		return e.executeJobCancel(ctx, action)
 	case PortalExecutorJobAttentionAcknowledge:
 		return e.executeJobAttentionAcknowledge(ctx, action)
 	case PortalExecutorJobAttentionArchive:
@@ -1399,256 +1357,6 @@ func (e ActionExecutor) executeBoxInit(action PortalAction) PortalActionResult {
 		RawCommand:    append([]string{}, action.RawCommand...),
 		RefreshScreen: ScreenBox,
 	}
-}
-
-func (e ActionExecutor) executeBoxProjectScaffold(action PortalAction) PortalActionResult {
-	name := strings.TrimSpace(action.InputValues["project_name"])
-	if name == "" {
-		return failedActionResult(action, "portal.action_input_missing", "Project name is required.")
-	}
-	resolved := boxResolvedFromAction(action)
-	if strings.TrimSpace(resolved.RootPath) == "" {
-		return failedActionResult(action, "portal.action_target_missing", "Box project scaffold action is missing a Box path.")
-	}
-	status := box.Inspect(resolved)
-	if status.State != "ok" {
-		return failedActionResult(action, "portal.box_not_ready", "Box must be initialized before creating a Box project.")
-	}
-	result, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
-		Name:            name,
-		OwnerNode:       status.OwnerNode,
-		Preset:          "minimal",
-		Directory:       status.DefaultProjectPath,
-		DirectorySource: projectcontracts.ScaffoldDirectoryBox,
-		BoxDefaultUsed:  true,
-		BoxRoot:         status.RootPath,
-		BoxProfile:      status.Profile,
-		BoxContractPath: status.ContractPath,
-	})
-	if err != nil {
-		return failedActionResult(action, "portal.action_failed", err.Error())
-	}
-	return PortalActionResult{
-		ActionID:      action.ID,
-		Title:         action.Label,
-		Status:        ActionLifecycleSucceeded,
-		Summary:       "Project scaffold created in Box.",
-		RawCommand:    append([]string{}, action.RawCommand...),
-		RefreshScreen: ScreenProjects,
-		Fields: []ActionResultField{
-			{Label: "Project", Value: result.Name},
-			{Label: "Slug", Value: result.Slug},
-			{Label: "Root", Value: result.ProjectRoot},
-			{Label: "Parent", Value: result.ParentDir},
-			{Label: "Files", Value: strconv.Itoa(len(result.Files))},
-		},
-	}
-}
-
-func (e ActionExecutor) executeProjectScaffoldBackend(ctx context.Context, action PortalAction) PortalActionResult {
-	if e.Client == nil {
-		return failedActionResult(action, "portal.client_missing", ErrMissingClient.Error())
-	}
-	name := strings.TrimSpace(action.InputValues["project_name"])
-	if name == "" {
-		return failedActionResult(action, "portal.action_input_missing", "Project name is required.")
-	}
-	targetNode := strings.TrimSpace(firstNonEmpty(action.InputValues["target_node"], action.InputValues["owner_node"], action.Executor.Payload["default_target_node"], action.Executor.Payload["owner_node"], "main"))
-	preset := strings.TrimSpace(firstNonEmpty(action.InputValues["preset"], projectcontracts.PresetMinimal))
-	facets := splitCommaField(action.InputValues["facets"])
-	dryRun := false
-	if raw := strings.TrimSpace(action.InputValues["dry_run"]); raw != "" {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
-			return failedActionResult(action, "portal.action_input_invalid", "Dry Run must be true or false.")
-		}
-		dryRun = parsed
-	}
-	registerAfterCreate := true
-	if raw := strings.TrimSpace(action.InputValues["register_after_create"]); raw != "" {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
-			return failedActionResult(action, "portal.action_input_invalid", "Register After Create must be true or false.")
-		}
-		registerAfterCreate = parsed
-	}
-	if localResult, ok := e.executeProjectScaffoldLocal(action, name, targetNode, preset, facets, dryRun); ok {
-		return localResult
-	}
-	if targetNode != "main" {
-		return failedActionResult(action, "portal.project_target_unsupported", "Project creation is currently available for main and the current node's local LOOM Box.")
-	}
-	input := projectcontracts.ScaffoldOptions{
-		Name:      name,
-		OwnerNode: targetNode,
-		Preset:    preset,
-		Facets:    facets,
-		DryRun:    dryRun,
-	}
-	envelope, err := e.Client.ScaffoldProject(ctx, e.CorrelationID, input)
-	if err != nil {
-		return failedActionResult(action, "portal.action_failed", err.Error())
-	}
-	result := envelope.Data
-	result.Name = firstNonEmpty(result.Name, name)
-	result.Slug = firstNonEmpty(result.Slug, projectcontracts.DeriveProjectSlug(name))
-	result.OwnerNode = firstNonEmpty(result.OwnerNode, targetNode, "main")
-	result.Preset = firstNonEmpty(result.Preset, preset, projectcontracts.PresetMinimal)
-	if len(result.Facets) == 0 {
-		result.Facets = append([]string{}, facets...)
-	}
-	facetSummary := strings.Join(result.Facets, ", ")
-	if facetSummary == "" {
-		facetSummary = "preset defaults"
-	}
-	projectPath := firstNonEmpty(result.ProjectRoot, result.ParentDir)
-	capabilityPrefix := result.OwnerNode + "@" + result.Slug
-	status := ActionLifecycleSucceeded
-	summary := fmt.Sprintf("Project scaffold created on %s under loom-box/Projects.", firstNonEmpty(result.OwnerNode, targetNode, "main"))
-	if result.Validation.State == projectcontracts.ScaffoldValidationPlannedOnly || dryRun {
-		summary = fmt.Sprintf("Project scaffold planned on %s under loom-box/Projects.", firstNonEmpty(result.OwnerNode, targetNode, "main"))
-	}
-	fields := []ActionResultField{
-		{Label: "Project", Value: result.Name},
-		{Label: "Slug", Value: result.Slug},
-		{Label: "Target Node", Value: firstNonEmpty(result.OwnerNode, targetNode)},
-		{Label: "Capability Prefix", Value: capabilityPrefix},
-		{Label: "Project Path", Value: projectPath},
-		{Label: "Parent", Value: result.ParentDir},
-		{Label: "Preset", Value: result.Preset},
-		{Label: "Facets", Value: facetSummary},
-		{Label: "Validation", Value: firstNonEmpty(result.Validation.State, "-")},
-		{Label: "Files", Value: strconv.Itoa(len(result.Files))},
-	}
-	if !dryRun && registerAfterCreate {
-		registerEnvelope, err := e.Client.RegisterProjectContractFromBackend(ctx, e.CorrelationID, projects.RegisterProjectContractFromBackendInput{
-			ProjectRef:  result.Slug,
-			ProjectRoot: result.ProjectRoot,
-		})
-		if err != nil {
-			fields = append(fields,
-				ActionResultField{Label: "Registration", Value: "failed"},
-				ActionResultField{Label: "Registration Error", Value: err.Error()},
-				ActionResultField{Label: "Next Steps", Value: "Run Validate Contract, then Re-register Contract from Projects."},
-			)
-			return PortalActionResult{
-				ActionID:      action.ID,
-				Title:         action.Label,
-				Status:        ActionLifecycleFailed,
-				Summary:       "Project scaffold was created, but backend registration failed.",
-				Fields:        fields,
-				RawCommand:    append([]string{}, action.RawCommand...),
-				CorrelationID: firstNonEmpty(envelope.Meta.CorrelationID, e.CorrelationID),
-				RefreshScreen: ScreenProjects,
-			}
-		}
-		registration := registerEnvelope.Data
-		registrationStatus := "-"
-		registrationRevision := "-"
-		registrationRoot := result.ProjectRoot
-		if registration.Detail.Registration != nil {
-			registrationStatus = firstNonEmpty(registration.Detail.Registration.RegistrationStatus, "-")
-			registrationRevision = strconv.Itoa(registration.Detail.Registration.RegistrationRevision)
-			registrationRoot = firstNonEmpty(registration.Detail.Registration.ProjectRoot, registrationRoot)
-		}
-		summary = fmt.Sprintf("Project created and registered on %s under loom-box/Projects.", firstNonEmpty(result.OwnerNode, targetNode, "main"))
-		fields = append(fields,
-			ActionResultField{Label: "Registration", Value: registrationStatus},
-			ActionResultField{Label: "Revision", Value: registrationRevision},
-			ActionResultField{Label: "Registered Root", Value: firstNonEmpty(registrationRoot, "-")},
-			ActionResultField{Label: "Created", Value: fmt.Sprintf("%t", registration.Created)},
-			ActionResultField{Label: "Updated", Value: fmt.Sprintf("%t", registration.Updated)},
-			ActionResultField{Label: "Unchanged", Value: fmt.Sprintf("%t", registration.Unchanged)},
-			ActionResultField{Label: "Next Steps", Value: "Refresh Projects, open the new project, then activate the needed facets."},
-		)
-	} else if dryRun {
-		fields = append(fields,
-			ActionResultField{Label: "Registration", Value: "skipped_dry_run"},
-			ActionResultField{Label: "Next Steps", Value: "Turn off Dry Run to create and register the project."},
-		)
-	} else {
-		fields = append(fields,
-			ActionResultField{Label: "Registration", Value: "not_requested"},
-			ActionResultField{Label: "Next Steps", Value: "Refresh Projects, open the new project, then validate and register its contract."},
-		)
-	}
-	return PortalActionResult{
-		ActionID:      action.ID,
-		Title:         action.Label,
-		Status:        status,
-		Summary:       summary,
-		Fields:        fields,
-		RawCommand:    append([]string{}, action.RawCommand...),
-		RefreshScreen: ScreenProjects,
-	}
-}
-
-func (e ActionExecutor) executeProjectScaffoldLocal(action PortalAction, name, targetNode, preset string, facets []string, dryRun bool) (PortalActionResult, bool) {
-	localOwner := strings.TrimSpace(action.Executor.Payload["local_owner_node"])
-	if localOwner == "" || targetNode != localOwner {
-		return PortalActionResult{}, false
-	}
-	resolved := box.Resolved{
-		RootPath:         strings.TrimSpace(action.Executor.Payload["local_box_root"]),
-		Profile:          strings.TrimSpace(action.Executor.Payload["local_box_profile"]),
-		OwnerNode:        localOwner,
-		RuntimeStateRoot: strings.TrimSpace(action.Executor.Payload["local_box_state_root"]),
-	}
-	if strings.TrimSpace(resolved.RootPath) == "" {
-		return failedActionResult(action, "portal.action_target_missing", "Local Box path is missing."), true
-	}
-	status := box.Inspect(resolved)
-	if status.State != "ok" {
-		return failedActionResult(action, "portal.box_not_ready", "Local Box must be initialized before creating a project on this node."), true
-	}
-	result, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
-		Name:            name,
-		OwnerNode:       targetNode,
-		Preset:          preset,
-		Facets:          facets,
-		Directory:       status.DefaultProjectPath,
-		DirectorySource: projectcontracts.ScaffoldDirectoryBox,
-		BoxDefaultUsed:  true,
-		BoxRoot:         status.RootPath,
-		BoxProfile:      status.Profile,
-		BoxContractPath: status.ContractPath,
-		DryRun:          dryRun,
-	})
-	if err != nil {
-		return failedActionResult(action, "portal.action_failed", err.Error()), true
-	}
-	if len(result.Facets) == 0 {
-		result.Facets = append([]string{}, facets...)
-	}
-	facetSummary := strings.Join(result.Facets, ", ")
-	if facetSummary == "" {
-		facetSummary = "preset defaults"
-	}
-	summary := fmt.Sprintf("Project scaffold created on %s under loom-box/Projects.", targetNode)
-	if result.Validation.State == projectcontracts.ScaffoldValidationPlannedOnly || dryRun {
-		summary = fmt.Sprintf("Project scaffold planned on %s under loom-box/Projects.", targetNode)
-	}
-	return PortalActionResult{
-		ActionID: action.ID,
-		Title:    action.Label,
-		Status:   ActionLifecycleSucceeded,
-		Summary:  summary,
-		Fields: []ActionResultField{
-			{Label: "Project", Value: result.Name},
-			{Label: "Slug", Value: result.Slug},
-			{Label: "Target Node", Value: targetNode},
-			{Label: "Capability Prefix", Value: targetNode + "@" + result.Slug},
-			{Label: "Project Path", Value: result.ProjectRoot},
-			{Label: "Parent", Value: result.ParentDir},
-			{Label: "Preset", Value: result.Preset},
-			{Label: "Facets", Value: facetSummary},
-			{Label: "Validation", Value: firstNonEmpty(result.Validation.State, "-")},
-			{Label: "Files", Value: strconv.Itoa(len(result.Files))},
-			{Label: "Next Steps", Value: "Refresh Projects after node sync/registration, then fill and activate project contracts."},
-		},
-		RawCommand:    append([]string{}, action.RawCommand...),
-		RefreshScreen: ScreenProjects,
-	}, true
 }
 
 func splitCommaField(raw string) []string {

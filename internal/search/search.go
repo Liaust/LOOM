@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/objects"
 	"loom.local/loom/internal/objectstore"
@@ -318,7 +317,7 @@ func (s Service) indexObjectVersionWithLimits(ctx context.Context, req requestct
 
 	text, err := readExtractableTextWithLimit(target.StoragePath, limits.MaxTextBytesPerObject)
 	if err != nil {
-		result, recordErr := s.recordFailure(ctx, req, target, "text_extraction", events.TypeTextExtractionFailed, "text_extraction_failed", err)
+		result, recordErr := s.recordFailure(ctx, target, "text_extraction", "text_extraction_failed", err)
 		if recordErr != nil {
 			return result, fmt.Errorf("%w; additionally failed to record index failure: %v", err, recordErr)
 		}
@@ -327,7 +326,7 @@ func (s Service) indexObjectVersionWithLimits(ctx context.Context, req requestct
 	chunks := chunkText(text)
 	if limits.MaxChunksPerObject > 0 && len(chunks) > limits.MaxChunksPerObject {
 		err := fmt.Errorf("text chunk count %d exceeds max_chunks_per_object %d", len(chunks), limits.MaxChunksPerObject)
-		result, recordErr := s.recordFailure(ctx, req, target, "full_text", events.TypeSearchIndexFailed, "search_index_failed", err)
+		result, recordErr := s.recordFailure(ctx, target, "full_text", "search_index_failed", err)
 		if recordErr != nil {
 			return result, fmt.Errorf("%w; additionally failed to record index failure: %v", err, recordErr)
 		}
@@ -336,7 +335,7 @@ func (s Service) indexObjectVersionWithLimits(ctx context.Context, req requestct
 
 	result, err := s.writeIndex(ctx, req, target, text, chunks)
 	if err != nil {
-		failureResult, recordErr := s.recordFailure(ctx, req, target, "full_text", events.TypeSearchIndexFailed, "search_index_failed", err)
+		failureResult, recordErr := s.recordFailure(ctx, target, "full_text", "search_index_failed", err)
 		if recordErr != nil {
 			return failureResult, fmt.Errorf("%w; additionally failed to record index failure: %v", err, recordErr)
 		}
@@ -1149,69 +1148,6 @@ func (s Service) writeIndex(ctx context.Context, req requestctx.Context, target 
 	}
 	statuses = append(statuses, fullTextStatus)
 
-	eventIDs := []string{}
-	for _, input := range []events.AppendInput{
-		{
-			EventType:  events.TypeTextExtracted,
-			EventLevel: "node_activity",
-			Request:    req,
-			ScopeID:    target.HomeScopeID,
-			TargetKind: "object",
-			TargetID:   target.ObjectID,
-			Status:     "indexed",
-			Result:     "ok",
-			Payload: map[string]any{
-				"object_id":         target.ObjectID,
-				"object_version_id": target.ObjectVersionID,
-				"extracted_text_id": extractedTextID,
-				"text_hash":         hashText(text),
-				"extractor_version": ExtractorVersion,
-			},
-			VisibilityClass: "internal",
-		},
-		{
-			EventType:  events.TypeChunksCreated,
-			EventLevel: "node_activity",
-			Request:    req,
-			ScopeID:    target.HomeScopeID,
-			TargetKind: "object",
-			TargetID:   target.ObjectID,
-			Status:     "indexed",
-			Result:     "ok",
-			Payload: map[string]any{
-				"object_id":         target.ObjectID,
-				"object_version_id": target.ObjectVersionID,
-				"chunk_count":       len(chunks),
-				"chunker_version":   ChunkerVersion,
-			},
-			VisibilityClass: "internal",
-		},
-		{
-			EventType:  events.TypeSearchIndexed,
-			EventLevel: "node_activity",
-			Request:    req,
-			ScopeID:    target.HomeScopeID,
-			TargetKind: "object",
-			TargetID:   target.ObjectID,
-			Status:     "indexed",
-			Result:     "ok",
-			Payload: map[string]any{
-				"object_id":             target.ObjectID,
-				"object_version_id":     target.ObjectVersionID,
-				"search_document_count": searchDocumentCount,
-				"index_version":         IndexVersion,
-				"language_config":       LanguageConfig,
-			},
-			VisibilityClass: "internal",
-		},
-	} {
-		event, err := events.AppendTx(ctx, tx, input)
-		if err != nil {
-			return IndexResult{}, err
-		}
-		eventIDs = append(eventIDs, event.EventID)
-	}
-
 	if err := tx.Commit(); err != nil {
 		return IndexResult{}, err
 	}
@@ -1223,7 +1159,6 @@ func (s Service) writeIndex(ctx context.Context, req requestctx.Context, target 
 		SearchDocumentCount: searchDocumentCount,
 		Status:              "indexed",
 		Statuses:            statuses,
-		EventIDs:            eventIDs,
 	}, nil
 }
 
@@ -1354,7 +1289,7 @@ func (s Service) recordStatus(ctx context.Context, target indexTarget, indexType
 	return indexStatus, nil
 }
 
-func (s Service) recordFailure(ctx context.Context, req requestctx.Context, target indexTarget, indexType, eventType, code string, cause error) (IndexResult, error) {
+func (s Service) recordFailure(ctx context.Context, target indexTarget, indexType, code string, cause error) (IndexResult, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return IndexResult{}, err
@@ -1362,27 +1297,6 @@ func (s Service) recordFailure(ctx context.Context, req requestctx.Context, targ
 	defer tx.Rollback()
 
 	status, err := upsertStatusTx(ctx, tx, target, indexType, "failed", code, cause.Error())
-	if err != nil {
-		return IndexResult{}, err
-	}
-	event, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  eventType,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    target.HomeScopeID,
-		TargetKind: "object",
-		TargetID:   target.ObjectID,
-		Status:     "failed",
-		Result:     "error",
-		Payload: map[string]any{
-			"object_id":         target.ObjectID,
-			"object_version_id": target.ObjectVersionID,
-			"index_type":        indexType,
-			"error_code":        code,
-			"error_message":     cause.Error(),
-		},
-		VisibilityClass: "internal",
-	})
 	if err != nil {
 		return IndexResult{}, err
 	}
@@ -1394,7 +1308,6 @@ func (s Service) recordFailure(ctx context.Context, req requestctx.Context, targ
 		ObjectVersionID: target.ObjectVersionID,
 		Status:          "failed",
 		Statuses:        []IndexStatus{status},
-		EventIDs:        []string{event.EventID},
 	}, nil
 }
 

@@ -266,9 +266,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.help = false
 			return m, nil
 		}
-		if updated, ok := m.capabilityExplorerBack(); ok {
-			return updated, nil
-		}
 		if updated, ok := m.projectExplorerBack(); ok {
 			return updated, nil
 		}
@@ -290,17 +287,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.setScreenState(m.screen, state)
 		return m, nil
 	case keyMsg.Type == tea.KeySpace:
-		if updated, ok := m.toggleCapabilityExplorerActions(); ok {
-			return updated, nil
-		}
 		if updated, ok := m.toggleProjectExplorerActions(); ok {
 			return updated, nil
 		}
 		return m, nil
 	case key.Matches(keyMsg, m.keymap.Back):
-		if updated, ok := m.capabilityExplorerBack(); ok {
-			return updated, nil
-		}
 		if updated, ok := m.projectExplorerBack(); ok {
 			return updated, nil
 		}
@@ -316,9 +307,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			selected := clampIndex(m.currentScreenState().SelectedIndex, len(screens))
 			return m, m.openScreenWithLoad(screens[selected].ID)
-		}
-		if updated, ok := m.openCapabilityExplorerSelection(); ok {
-			return updated, nil
 		}
 		if updated, cmd, ok := m.openProjectSelection(); ok {
 			return updated, cmd
@@ -1570,8 +1558,6 @@ func (m Model) currentSelectableCount() int {
 		return len(ScreenSelectableItems(state))
 	case ScreenNodes:
 		return len(ScreenSelectableItems(state))
-	case ScreenCapabilities:
-		return len(ScreenSelectableItems(state))
 	case ScreenDatabase:
 		return len(ScreenSelectableItems(state))
 	default:
@@ -1622,134 +1608,6 @@ func (m Model) maybeLoadScopedSearchData() tea.Cmd {
 	}
 	m.scopedLoading[screen] = true
 	return loadScreenCmd(m.client, m.correlationID, screen, m.homeSnapshot, m.snapshotOptions)
-}
-
-func (m Model) openCapabilityExplorerSelection() (Model, bool) {
-	if NormalizeScreen(m.screen) != ScreenCapabilities {
-		return m, false
-	}
-	state := m.currentScreenState()
-	items := ScreenRecordItems(state)
-	if len(items) == 0 {
-		return m, false
-	}
-	if state.SelectedIndex < 0 || state.SelectedIndex >= len(items) {
-		return m, false
-	}
-	selected := state.SelectedIndex
-	item := items[selected]
-	explorer := normalizeCapabilityExplorerState(state.Data.Capabilities)
-	switch {
-	case item.RecordKind == "capability_scope" && item.RecordRef != "":
-		explorer.Level = CapabilityExplorerProviders
-		explorer.SelectedScope = item.RecordRef
-		explorer.SelectedProvider = ""
-		explorer.ExpandedRef = ""
-		state.Data.Capabilities.Explorer = explorer
-		state.SelectedIndex = 0
-		m.setScreenState(ScreenCapabilities, state)
-		return m, true
-	case item.RecordKind == "provider" && item.RecordRef != "" && explorer.Level == CapabilityExplorerProviders:
-		explorer.Level = CapabilityExplorerCapabilities
-		explorer.SelectedProvider = item.RecordRef
-		explorer.SelectedScope = firstNonEmpty(explorer.SelectedScope, scopeFromAddress(item.RecordRef))
-		explorer.ExpandedRef = ""
-		state.Data.Capabilities.Explorer = explorer
-		state.SelectedIndex = 0
-		m.setScreenState(ScreenCapabilities, state)
-		return m, true
-	default:
-		return m, false
-	}
-}
-
-func (m Model) toggleCapabilityExplorerActions() (Model, bool) {
-	if NormalizeScreen(m.screen) != ScreenCapabilities {
-		return m, false
-	}
-	state := m.currentScreenState()
-	items := ScreenRecordItems(state)
-	if len(items) == 0 || state.SelectedIndex < 0 || state.SelectedIndex >= len(items) {
-		return m, false
-	}
-	item := items[state.SelectedIndex]
-	if item.Kind != SelectableKindRecord || len(item.RelatedActions) == 0 {
-		return m, false
-	}
-	switch item.RecordKind {
-	case "provider", "capability":
-	default:
-		return m, false
-	}
-
-	explorer := normalizeCapabilityExplorerState(state.Data.Capabilities)
-	if explorer.ExpandedRef == item.RecordRef {
-		explorer.ExpandedRef = ""
-	} else {
-		explorer.ExpandedRef = item.RecordRef
-	}
-	state.Data.Capabilities.Explorer = explorer
-	m.setScreenState(ScreenCapabilities, state)
-	return m, true
-}
-
-func (m Model) capabilityExplorerBack() (Model, bool) {
-	if NormalizeScreen(m.screen) != ScreenCapabilities {
-		return m, false
-	}
-	state := m.currentScreenState()
-	explorer := normalizeCapabilityExplorerState(state.Data.Capabilities)
-	if strings.TrimSpace(explorer.ExpandedRef) != "" {
-		parentRef := selectedCapabilityParentRef(state)
-		explorer.ExpandedRef = ""
-		state.Data.Capabilities.Explorer = explorer
-		state.SelectedIndex = capabilityExplorerIndexForRef(state, parentRef)
-		m.setScreenState(ScreenCapabilities, state)
-		return m, true
-	}
-	switch explorer.Level {
-	case CapabilityExplorerCapabilities:
-		explorer.Level = CapabilityExplorerProviders
-		explorer.SelectedProvider = ""
-		explorer.ExpandedRef = ""
-	case CapabilityExplorerProviders:
-		explorer.Level = CapabilityExplorerNodes
-		explorer.SelectedScope = ""
-		explorer.SelectedProvider = ""
-		explorer.ExpandedRef = ""
-	default:
-		return m, false
-	}
-	state.Data.Capabilities.Explorer = explorer
-	state.SelectedIndex = 0
-	m.setScreenState(ScreenCapabilities, state)
-	return m, true
-}
-
-func selectedCapabilityParentRef(state ScreenState) string {
-	items := ScreenRecordItems(state)
-	if len(items) == 0 || state.SelectedIndex < 0 || state.SelectedIndex >= len(items) {
-		return ""
-	}
-	item := items[state.SelectedIndex]
-	if item.RecordKind == "capability_inline_action" {
-		return item.RecordLabel
-	}
-	return item.RecordRef
-}
-
-func capabilityExplorerIndexForRef(state ScreenState, ref string) int {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return 0
-	}
-	items := ScreenRecordItems(state)
-	for idx, item := range items {
-		if item.RecordRef == ref || item.RecordLabel == ref {
-			return idx
-		}
-	}
-	return 0
 }
 
 func (m Model) openProjectSelection() (Model, tea.Cmd, bool) {

@@ -7,6 +7,7 @@ import (
 	"path"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -63,9 +64,6 @@ func validPrincipal(p Principal) error {
 	return nil
 }
 func effects(xs []pc.DeclarationEffect) error {
-	if _, ok := pc.ApplicationDeployResource(xs); ok {
-		return nil
-	}
 	if len(xs) == 0 {
 		return fail(pc.DeclarationInvalid, "effects_required")
 	}
@@ -74,6 +72,9 @@ func effects(xs []pc.DeclarationEffect) error {
 	}
 	seen := map[pc.DeclarationEffect]bool{}
 	for _, x := range xs {
+		if _, legacy := pc.ApplicationDeployResource([]pc.DeclarationEffect{x}); legacy {
+			return fail(pc.DeclarationUnsupported, "application_provisioning_retired")
+		}
 		if (x != pc.DeclarationReconcile && x != pc.DeclarationProjections) || seen[x] {
 			return fail(pc.DeclarationInvalid, "invalid_effects")
 		}
@@ -181,6 +182,17 @@ func validPrerequisites(p Prerequisites) error {
 	}
 	return nil
 }
+func retiredApplicationAction(a pc.DeclarationAction) bool {
+	return a.Kind == pc.DeclarationApplyApplication || a.Owner == pc.DeclarationOwnerApplication
+}
+
+func retiredApplicationPlan(b pc.DeclarationPlanBasis) bool {
+	if _, legacy := pc.ApplicationDeployResource(b.Effects); legacy {
+		return true
+	}
+	return slices.ContainsFunc(b.Actions, retiredApplicationAction)
+}
+
 func actionOwner(a pc.DeclarationAction) bool {
 	switch a.Kind {
 	case pc.DeclarationRegisterProject, pc.DeclarationRegisterRepository:
@@ -189,16 +201,12 @@ func actionOwner(a pc.DeclarationAction) bool {
 		return a.Owner == pc.DeclarationOwnerKnowledge
 	case pc.DeclarationReconcileProtection:
 		return a.Owner == pc.DeclarationOwnerProtection
-	case pc.DeclarationApplyApplication:
-		return a.Owner == pc.DeclarationOwnerApplication
-	case pc.DeclarationReconcileHermesSchedule, pc.DeclarationReconcileAgent:
+	case pc.DeclarationReconcileAgent:
 		return a.Owner == pc.DeclarationOwnerHermes
-	case pc.DeclarationReconcileSchedule:
-		return a.Owner == pc.DeclarationOwnerAutomation
 	case pc.DeclarationRefreshProjection:
 		return a.Owner == pc.DeclarationOwnerNotes || a.Owner == pc.DeclarationOwnerProvenance
 	case pc.DeclarationRetireResource:
-		return a.Owner == pc.DeclarationOwnerProjects || a.Owner == pc.DeclarationOwnerKnowledge || a.Owner == pc.DeclarationOwnerProtection || a.Owner == pc.DeclarationOwnerApplication || a.Owner == pc.DeclarationOwnerAutomation || a.Owner == pc.DeclarationOwnerHermes
+		return a.Owner == pc.DeclarationOwnerProjects || a.Owner == pc.DeclarationOwnerKnowledge || a.Owner == pc.DeclarationOwnerProtection || a.Owner == pc.DeclarationOwnerAutomation || a.Owner == pc.DeclarationOwnerHermes
 	}
 	return false
 }
@@ -229,6 +237,9 @@ func (s *Service) validate(ctx context.Context, p Principal, x *Resolution, requ
 	}
 	payloads := make(map[string]json.RawMessage, len(x.Payloads))
 	for _, a := range b.Actions {
+		if retiredApplicationAction(a) {
+			return fail(pc.DeclarationUnsupported, "application_provisioning_retired")
+		}
 		if !actionOwner(a) {
 			return fail(pc.DeclarationUnsupported, "unknown_action_owner")
 		}
@@ -237,9 +248,6 @@ func (s *Service) validate(ctx context.Context, p Principal, x *Resolution, requ
 			return fail(pc.DeclarationUnsupported, "owner_not_configured")
 		}
 		id := string(a.Kind) + ":" + string(a.Resource)
-		if a.Kind == pc.DeclarationApplyApplication && strings.HasPrefix(a.ID, "apply_application_browse:") {
-			id = "apply_application_browse:" + string(a.Resource)
-		}
 		target := b.Target.ProjectID + "/" + string(a.Resource)
 		if a.Kind == pc.DeclarationRegisterProject {
 			if a.Resource != "" {
@@ -252,24 +260,18 @@ func (s *Service) validate(ctx context.Context, p Principal, x *Resolution, requ
 			if !ok {
 				return fail(pc.DeclarationInvalid, "action_binding_missing")
 			}
-			expected := map[pc.DeclarationActionKind]pc.DeclarationResourceKind{pc.DeclarationRegisterRepository: pc.DeclarationRepository, pc.DeclarationEnrollKnowledge: pc.DeclarationKnowledge, pc.DeclarationReconcileProtection: pc.DeclarationProtection, pc.DeclarationApplyApplication: pc.DeclarationApplication, pc.DeclarationReconcileSchedule: pc.DeclarationSchedule, pc.DeclarationReconcileHermesSchedule: pc.DeclarationHermesSchedule, pc.DeclarationReconcileAgent: pc.DeclarationAgent}
+			expected := map[pc.DeclarationActionKind]pc.DeclarationResourceKind{pc.DeclarationRegisterRepository: pc.DeclarationRepository, pc.DeclarationEnrollKnowledge: pc.DeclarationKnowledge, pc.DeclarationReconcileProtection: pc.DeclarationProtection, pc.DeclarationReconcileSchedule: pc.DeclarationSchedule, pc.DeclarationReconcileHermesSchedule: pc.DeclarationHermesSchedule, pc.DeclarationReconcileAgent: pc.DeclarationAgent}
 			if kind, ok := expected[a.Kind]; ok && kind != binding.Kind {
 				return fail(pc.DeclarationInvalid, "action_binding_kind")
 			}
 			if a.Kind == pc.DeclarationRetireResource {
-				owners := map[pc.DeclarationResourceKind]pc.DeclarationOwner{pc.DeclarationRepository: pc.DeclarationOwnerProjects, pc.DeclarationKnowledge: pc.DeclarationOwnerKnowledge, pc.DeclarationProtection: pc.DeclarationOwnerProtection, pc.DeclarationApplication: pc.DeclarationOwnerApplication, pc.DeclarationSchedule: pc.DeclarationOwnerAutomation, pc.DeclarationHermesSchedule: pc.DeclarationOwnerHermes, pc.DeclarationAgent: pc.DeclarationOwnerHermes}
+				owners := map[pc.DeclarationResourceKind]pc.DeclarationOwner{pc.DeclarationRepository: pc.DeclarationOwnerProjects, pc.DeclarationKnowledge: pc.DeclarationOwnerKnowledge, pc.DeclarationProtection: pc.DeclarationOwnerProtection, pc.DeclarationSchedule: pc.DeclarationOwnerAutomation, pc.DeclarationHermesSchedule: pc.DeclarationOwnerHermes, pc.DeclarationAgent: pc.DeclarationOwnerHermes}
 				if owners[binding.Kind] != a.Owner {
 					return fail(pc.DeclarationInvalid, "retirement_owner")
 				}
 			}
 		}
 		effect := pc.DeclarationReconcile
-		if resource, selected := pc.ApplicationDeployResource(b.Effects); selected {
-			if a.Kind != pc.DeclarationRegisterProject && (a.Kind != pc.DeclarationApplyApplication || a.Resource != resource) {
-				return fail(pc.DeclarationInvalid, "application_deploy_action_required")
-			}
-			effect = b.Effects[0]
-		}
 		if len(b.Effects) == 1 && b.Effects[0] == pc.DeclarationWatches {
 			if a.Kind != pc.DeclarationEnrollKnowledge && a.Kind != pc.DeclarationReconcileProtection {
 				return fail(pc.DeclarationInvalid, "watch_configuration_action_required")

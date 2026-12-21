@@ -1,18 +1,43 @@
 # Changelog
 
-## Unreleased - Workspace Source Refresh
+## 0.10.0
 
-- Adds the standalone Electron desktop source and matching filesystem/Notes
-  owners: direct editing, durable offline work, Main-first file operations,
-  on-demand attachments, project focus, structured editors and knowledge views.
-- Includes Box-aware context, active/passive/archived projects, native Hermes
-  profiles/schedules, current search/worker/recovery improvements and migrations
-  through00115. Existing SQL migrations and public Git ancestry are preserved.
-- Makes public examples operator-configured rather than selecting maintainer
-  accounts or private update channels. Refreshes the public architecture and
-  installation explanation; legacy Obsidian/ORCA material remains historical.
-- This is a source candidate, not a new published version, signed desktop
-  distribution, mobile client or universal recovery/installation guarantee.
+### Added
+
+- Inbox captures notes and attachments, or creates one shared task when you
+  explicitly choose the task action.
+- Boards keep tasks, questions, answers, and links to originals and results.
+  Continue work by task ID from another session. Give each board its own
+  typed fields and reference a task from another board without copying it.
+- The iPhone client source includes the shared editor, Inbox, a share
+  extension, Boards and pending edits. The Mac client has an expandable
+  capture window with separate note and task drafts.
+- The public source includes Herdr integration helpers, native agent
+  instructions and a Knowledge schema. No configured identities, personal
+  layout, credentials or signed apps are supplied.
+- Filename lookup complements content search where it is configured. Health
+  shows service-reported checks separately from Activity and resource use.
+
+### Changed
+
+- Work directly with ordinary files. You do not need project registration to
+  browse, edit, or hand off a file. Access and write eligibility are properties
+  of the selected location; Storage is not uniformly read-only or writable.
+- The Mac source build requires an explicit SSH alias. The update wrapper
+  now requires an explicit host and leaves files untouched on dry runs.
+- See the [short v0.10.0 guide](docs/README.md) in place of the previous
+  reference collection. Use the help shipped with your CLI for command options.
+
+### Previous workflows
+
+- File placement is a folder operation, not a project lifecycle transition.
+  Use the owning service or agent runtime for execution and scheduling.
+  Project lifecycle, central automation, and Provenance are no longer part of
+  the starter workflow.
+- This is a source release. Start with fresh data; no in-place v0.9.0 upgrade
+  or public binary download is provided. For old client and recovery guidance,
+  use the [v0.9.0 documentation](https://github.com/Liaust/LOOM/tree/v0.9.0/docs)
+  with that version.
 
 ## 0.9.0 - Public Beta
 
@@ -63,8 +88,7 @@ additional release guarantees.
 - Installation is manual; example host bindings are synthetic. Legacy Portal
   forms do not yet have complete parity with file-first project workflows.
 
-See [current state](.project/STATE.md), [roadmap](.project/ROADMAP.md), and
-[recovery guidance](docs/operations/backup-restore-and-drills.md).
+See the [v0.9.0 recovery guide](https://github.com/Liaust/LOOM/blob/v0.9.0/docs/operations/backup-restore-and-drills.md).
 
 ## public-preview-2026-09-15
 

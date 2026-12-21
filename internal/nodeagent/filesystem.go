@@ -148,7 +148,7 @@ func newFilesystemRootsAddCommand(opts *rootOptions) *cobra.Command {
 	cmd.Flags().BoolVar(&root.AllowIngest, "allow-ingest", true, "Allow ingest_file on this root")
 	cmd.Flags().Int64Var(&root.MaxFileBytes, "max-file-bytes", filesystemconnector.DefaultMaxFileBytes, "Maximum file size ingest_file may read from this root")
 	cmd.Flags().BoolVar(&root.IncludeHiddenDefault, "include-hidden-default", false, "Include hidden entries unless a call overrides it")
-	cmd.Flags().BoolVar(&root.PrivateBackupOnly, "private-backup-only", false, "Mark this root as private backup-only and exclude it from connector advertisement")
+	cmd.Flags().BoolVar(&root.PrivateBackupOnly, "private-backup-only", false, "Reserve this root for private backups and exclude it from general filesystem access")
 	cmd.Flags().StringVar(&rawMetadata, "metadata", "", "Optional JSON object metadata for local root configuration")
 	_ = cmd.MarkFlagRequired("key")
 	_ = cmd.MarkFlagRequired("path")

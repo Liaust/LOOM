@@ -1,16 +1,189 @@
 package update
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"loom.local/loom/internal/version"
 )
+
+func TestPlanBindsActiveReleaseManifest(t *testing.T) {
+	active, target, current := prepareUpdateReleases(t, t.TempDir(), false)
+	if err := os.Remove(current); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(active), current); err != nil {
+		t.Fatal(err)
+	}
+	manifest := activeReleaseTestManifest(active)
+	manifest.MigrationsDir = filepath.Join(active, "unused")
+	manifest.BackupScope = &ReleaseBackupScope{
+		SchemaVersion: ReleaseBackupScopeSchemaVersion,
+		Class:         ReleaseBackupScopeOperationalOnly,
+	}
+	manifestPath := filepath.Join(active, DefaultReleaseManifestFileYAML)
+	if err := WriteReleaseManifest(manifestPath, manifest); err != nil {
+		t.Fatal(err)
+	}
+	installPath := filepath.Join(t.TempDir(), "install.yaml")
+	if err := os.WriteFile(installPath, []byte("version: example-install-tool\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec := UpdateSpec{ReleasePath: target, ActivePath: current, ManifestPath: installPath, CurrentMigrationVersion: int64Ptr(36)}
+	build := func() UpdatePlan {
+		t.Helper()
+		p, err := Plan(t.Context(), PlannerInput{Spec: spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	plan := build()
+	resolved := testResolvedReleasePath(t, active)
+	got := plan.Active
+	if got.Path != active || got.ManifestPath != filepath.Join(resolved, DefaultReleaseManifestFileYAML) ||
+		got.ReleaseID != manifest.ReleaseID || got.Version != manifest.Version || got.Version == version.Current().Version ||
+		got.Commit != manifest.Commit || got.FlakeOutput != manifest.FlakeOutput || got.Source != "release_manifest" ||
+		!reflect.DeepEqual(got.BackupScope, manifest.BackupScope) {
+		t.Fatalf("active release = %+v, manifest = %+v", got, manifest)
+	}
+	if got.MigrationsDir != filepath.Join(current, "migrations") || plan.Migrations.ActiveLatestVersion != 36 ||
+		plan.Rollback.Class != RollbackClassServiceOnly || !plan.Backup.Required || plan.BackupScope.OperationalPackageAllowed {
+		t.Fatalf("active declaration changed migration or backup policy: %+v", plan)
+	}
+	if plan.ServiceImpact.PostgresRemainUpExpected {
+		t.Fatal("a Main plan cannot promise PostgreSQL uptime before Nix evaluates the service changes")
+	}
+	var rendered bytes.Buffer
+	RenderPlan(&rendered, plan)
+	for _, value := range []string{manifest.ReleaseID, manifest.Version, manifest.Commit} {
+		if !strings.Contains(rendered.String(), value) {
+			t.Fatalf("text plan omitted active release value %q", value)
+		}
+	}
+	if again, roundTrip := build(), cloneUpdatePlan(t, plan); again.PlanHash != plan.PlanHash || HashPlan(roundTrip) != plan.PlanHash {
+		t.Fatal("active release plan hash changed across reads or JSON round trip")
+	}
+	manifest.Metadata = map[string]any{"note": "updated fixture annotation"}
+	if err := WriteReleaseManifest(manifestPath, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if next := build(); !reflect.DeepEqual(next.Active, got) || next.PlanHash == plan.PlanHash {
+		t.Fatal("manifest metadata changed without invalidating the plan hash")
+	}
+}
+
+func TestPlanActiveReleaseLegacyIdentityAndJSONManifest(t *testing.T) {
+	active, target, current := prepareUpdateReleases(t, t.TempDir(), false)
+	runActiveReleaseGit(t, active, "init", "--template=")
+	runActiveReleaseGit(t, active, "commit", "--allow-empty", "-m", "synthetic active release")
+	commit := runActiveReleaseGit(t, active, "rev-parse", "HEAD")
+	spec := UpdateSpec{ReleasePath: target, ActivePath: current, CurrentMigrationVersion: int64Ptr(36)}
+	plan, err := Plan(t.Context(), PlannerInput{Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Active.Path != active || plan.Active.Commit != commit ||
+		plan.Active.Version != "" || plan.Active.ManifestPath != "" || plan.Rollback.Class != RollbackClassServiceOnly {
+		t.Fatalf("legacy active release = %+v", plan.Active)
+	}
+
+	jsonPath := filepath.Join(active, DefaultReleaseManifestFileJSON)
+	if err := os.WriteFile(jsonPath, []byte(`{"release_id":"release_legacy_json","version":"2.0.0-example"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = Plan(t.Context(), PlannerInput{Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Active.ReleaseID != "release_legacy_json" || plan.Active.Version != "2.0.0-example" ||
+		plan.Active.Commit != commit || plan.Active.ManifestPath != filepath.Join(testResolvedReleasePath(t, active), DefaultReleaseManifestFileJSON) {
+		t.Fatalf("legacy JSON active release = %+v", plan.Active)
+	}
+}
+
+func TestPlanRejectsInvalidActiveReleaseManifest(t *testing.T) {
+	for _, name := range []string{"malformed", "empty", "wrong schema", "wrong target", "active link as target", "relative target", "directory", "symlink", "dangling symlink"} {
+		t.Run(name, func(t *testing.T) {
+			active, target, current := prepareUpdateReleases(t, t.TempDir(), false)
+			path := filepath.Join(active, DefaultReleaseManifestFileYAML)
+			jsonPath := filepath.Join(active, DefaultReleaseManifestFileJSON)
+			if err := os.WriteFile(jsonPath, []byte(`{"release_id":"release_fallback"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			switch name {
+			case "malformed":
+				err = os.WriteFile(path, []byte("version: ["), 0o644)
+			case "empty":
+				err = os.WriteFile(path, nil, 0o644)
+			case "wrong schema":
+				err = os.WriteFile(path, []byte("schema_version: invalid\n"), 0o644)
+			case "wrong target":
+				err = WriteReleaseManifest(path, activeReleaseTestManifest(target))
+			case "active link as target":
+				err = WriteReleaseManifest(path, activeReleaseTestManifest(current))
+			case "relative target":
+				err = os.WriteFile(path, []byte("source_path: relative\n"), 0o644)
+			case "directory":
+				err = os.Mkdir(path, 0o755)
+			case "symlink":
+				err = os.Symlink(jsonPath, path)
+			case "dangling symlink":
+				err = os.Symlink(jsonPath+".missing", path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = Plan(t.Context(), PlannerInput{Spec: UpdateSpec{
+				ReleasePath: target, ActivePath: current, CurrentMigrationVersion: int64Ptr(36),
+			}})
+			if err == nil || !strings.Contains(err.Error(), "active release manifest") {
+				t.Fatalf("Plan error = %v, want explicit active manifest refusal", err)
+			}
+		})
+	}
+}
+
+func activeReleaseTestManifest(active string) ReleaseManifest {
+	return ReleaseManifest{
+		SourcePath:  active,
+		ReleaseID:   "release_active_example",
+		Version:     "2.0.0-active-example",
+		Commit:      "commit_active_example",
+		FlakeOutput: ".#active-example",
+	}
+}
+
+func testResolvedReleasePath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func runActiveReleaseGit(t *testing.T, root string, args ...string) string {
+	t.Helper()
+	options := []string{"-C", root, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "user.name=LOOM Test", "-c", "user.email=loom@example.invalid"}
+	cmd := exec.CommandContext(t.Context(), "git", append(options, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, output)
+	}
+	return strings.TrimSpace(string(output))
+}
 
 func TestPlanRefusesMode0700ReleaseRoot(t *testing.T) {
 	root := t.TempDir()
@@ -205,6 +378,14 @@ func TestPlanBackupScopeDeclarationFailsClosed(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			plan := planFixtureWithBackupScope(t, test.declaration, false)
+			var display bytes.Buffer
+			RenderPlan(&display, plan)
+			if !plan.Backup.Required || plan.Backup.MinimumCommand != "loom backup list --status succeeded --limit 10" ||
+				!strings.Contains(display.String(), "coverage: "+test.wantBackup) ||
+				!strings.Contains(display.String(), "Verify the registered production backup") ||
+				strings.Contains(display.String(), "backup create") {
+				t.Fatalf("plan must inspect existing coverage without requesting a new backup:\n%s", display.String())
+			}
 			if plan.BackupScope.DeclarationStatus != test.wantStatus || plan.BackupScope.RequiredBackup != test.wantBackup || plan.BackupScope.OperationalPackageAllowed != test.wantAllowed {
 				t.Fatalf("backup scope = %#v", plan.BackupScope)
 			}

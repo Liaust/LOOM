@@ -69,17 +69,19 @@ func (s *Service) WithNotesWorkspaceRoot(ctx context.Context, id, nodeKey string
 	return s.withWorkspaceSourcePaths(ctx, id, nodeKey, nil, false, true, false, fn)
 }
 
-func (s *Service) withWorkspaceSourcePaths(ctx context.Context, id, nodeKey string, relatives []string, reference, rootOnly, directory bool, fn func(SourceRoot, string) error) (result error) {
-	return s.withWorkspaceSourceAdmission(ctx, id, nodeKey, relatives, reference, rootOnly, directory, false, fn)
+func (s *Service) withWorkspaceSourcePaths(ctx context.Context, id, nodeKey string, relatives []string, reference, rootOnly, directory bool, fn func(SourceRoot, string) error) error {
+	return s.withWorkspaceSourceFence(ctx, id, nodeKey, relatives, reference, rootOnly, directory, false, fn, nil)
 }
 
 // WithNotesRecoveryRoot grants only current-filesystem backup preparation. All
 // owner/configuration/custody fences remain; unresolved absences stay unresolved.
 func (s *Service) WithNotesRecoveryRoot(ctx context.Context, id, nodeKey string, fn func(SourceRoot, string) error) error {
-	return s.withWorkspaceSourceAdmission(ctx, id, nodeKey, nil, true, true, false, true, fn)
+	return s.withWorkspaceSourceFence(ctx, id, nodeKey, nil, true, true, false, true, fn, nil)
 }
 
-func (s *Service) withWorkspaceSourceAdmission(ctx context.Context, id, nodeKey string, relatives []string, reference, rootOnly, directory, recovery bool, fn func(SourceRoot, string) error) (result error) {
+// withWorkspaceSourceFence holds the same project, custody and enrollment
+// locks for workspace operations and for a set of filename references.
+func (s *Service) withWorkspaceSourceFence(ctx context.Context, id, nodeKey string, relatives []string, reference, rootOnly, directory, recovery bool, fn func(SourceRoot, string) error, readReferences func(*sql.Tx, SourceRoot, []byte) error) (result error) {
 	phase := "request"
 	defer func() {
 		if result != nil {
@@ -91,10 +93,10 @@ func (s *Service) withWorkspaceSourceAdmission(ctx context.Context, id, nodeKey 
 			result = &NotesAdmissionError{Phase: phase, Reason: reason, Err: result}
 		}
 	}()
-	if !rootOnly && (len(relatives) < 1 || len(relatives) > 2) {
+	if readReferences == nil && !rootOnly && (len(relatives) < 1 || len(relatives) > 2) {
 		return fmt.Errorf("one or two Notes paths required")
 	}
-	if id == "" || nodeKey == "" || fn == nil {
+	if id == "" || nodeKey == "" || (fn == nil && readReferences == nil) {
 		return fmt.Errorf("invalid Notes source identity")
 	}
 	if s == nil || s.store.db == nil {
@@ -287,6 +289,17 @@ func (s *Service) withWorkspaceSourceAdmission(ctx context.Context, id, nodeKey 
 	if !allowed {
 		return ErrNotesCustodyPaused
 	}
+	if readReferences != nil {
+		phase = "reference_batch"
+		if err := readReferences(tx, root, configJSON); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		phase = "transaction_commit"
+		return tx.Commit()
+	}
 	phase = "path_policy"
 	var policyFingerprint string
 	if rootOnly {
@@ -301,13 +314,7 @@ func (s *Service) withWorkspaceSourceAdmission(ctx context.Context, id, nodeKey 
 		}
 		// If indexing already knows this path, its privacy/custody denial still wins;
 		// absence of an index row is not a reason to deny an original-file save.
-		err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM knowledge.knowledge_objects o WHERE o.notes_source_root_id=$1 AND o.relative_path=$2 AND
- (NOT `+notesCustodyWriteAllowedSQL("o")+` OR o.metadata->>'private_no_index'='true' OR o.metadata->>'index_policy'='private_no_index'
- OR EXISTS (SELECT 1 FROM files.file_metadata f LEFT JOIN objects.objects object ON object.object_id=f.object_id
- WHERE f.object_id=o.metadata->'synced_object'->>'object_id' AND (f.index_policy='private_no_index'
- OR f.metadata->>'private_no_index'='true' OR object.metadata->>'private_no_index'='true'))
- OR EXISTS (SELECT 1 FROM storage.storage_entries e WHERE e.storage_entry_id=o.storage_entry_id
- AND (e.metadata->>'private_no_index'='true' OR e.metadata->>'index_policy'='private_no_index'))))`, id, relative).Scan(&allowed)
+		err = tx.QueryRowContext(ctx, `SELECT `+workspaceKnownPathAllowedSQL("$1", "$2"), id, relative).Scan(&allowed)
 		if err != nil {
 			return err
 		}
@@ -335,6 +342,16 @@ func (s *Service) withWorkspaceSourceAdmission(ctx context.Context, id, nodeKey 
 	}
 	phase = "transaction_commit"
 	return tx.Commit()
+}
+
+func workspaceKnownPathAllowedSQL(root, relative string) string {
+	return `NOT EXISTS(SELECT 1 FROM knowledge.knowledge_objects o WHERE o.notes_source_root_id=` + root + ` AND o.relative_path=` + relative + ` AND
+ (NOT ` + notesCustodyWriteAllowedSQL("o") + ` OR o.metadata->>'private_no_index'='true' OR o.metadata->>'index_policy'='private_no_index'
+ OR EXISTS (SELECT 1 FROM files.file_metadata f LEFT JOIN objects.objects object ON object.object_id=f.object_id
+ WHERE f.object_id=o.metadata->'synced_object'->>'object_id' AND (f.index_policy='private_no_index'
+ OR f.metadata->>'private_no_index'='true' OR object.metadata->>'private_no_index'='true'))
+ OR EXISTS (SELECT 1 FROM storage.storage_entries e WHERE e.storage_entry_id=o.storage_entry_id
+ AND (e.metadata->>'private_no_index'='true' OR e.metadata->>'index_policy'='private_no_index'))))`
 }
 func workspaceWriterActive(status string) bool { return status == "applied" || status == "reported" }
 func workspaceRegistrationMetadataMatches(root SourceRoot, raw []byte) bool {
@@ -367,47 +384,72 @@ func workspacePathPolicy(root SourceRoot, raw []byte, relative string) (string, 
 }
 
 func workspacePathPolicyKind(root SourceRoot, raw []byte, relative string, directory bool) (string, error) {
+	config, err := workspaceWatchPathConfig(root, raw)
+	if err != nil {
+		return "", err
+	}
+	if err := workspaceWatchPathIncluded(config, relative, directory); err != nil {
+		return "", err
+	}
+	resolver, err := workspacePathResolver(root, config)
+	if err != nil {
+		return "", err
+	}
+	return workspaceResolvedPathPolicy(resolver, relative, directory)
+}
+
+func workspaceWatchPathConfig(root SourceRoot, raw []byte) (rootpolicy.RootConfig, error) {
 	var config rootpolicy.RootConfig
 	if err := json.Unmarshal(raw, &config); err != nil {
-		return "", err
+		return config, err
 	}
 	if config.RootKey != root.BackendRootKey || len(config.Include) == 0 {
-		return "", ErrNotesCustodyPaused
+		return config, ErrNotesCustodyPaused
 	}
 	if workspace, err := independentWorkspacePolicy(root); err != nil {
-		return "", err
+		return config, err
 	} else if workspace != nil {
 		config.Include, config.Exclude = workspace.Include, workspace.Exclude
 	}
 	if err := rootpolicy.ValidatePatterns(config.Include); err != nil {
-		return "", err
+		return config, err
 	}
 	if err := rootpolicy.ValidatePatterns(config.Exclude); err != nil {
-		return "", err
+		return config, err
 	}
+	return config, nil
+}
+
+func workspaceWatchPathIncluded(config rootpolicy.RootConfig, relative string, directory bool) error {
 	included, _ := rootpolicy.MatchAny(config.Include, relative)
 	if directory {
 		included = workspaceDirectoryIncluded(config.Include, relative)
 	}
 	if relative != "" && !included {
-		return "", fmt.Errorf("%w: outside current watched-root includes", ErrNotesPathExcluded)
+		return fmt.Errorf("%w: outside current watched-root includes", ErrNotesPathExcluded)
 	}
 	if config.IgnorePolicy.Profile == "" {
 		excluded, _ := rootpolicy.MatchAny(config.Exclude, relative)
 		if relative != "" && excluded {
-			return "", fmt.Errorf("%w: current watched-root policy", ErrNotesPathExcluded)
+			return fmt.Errorf("%w: current watched-root policy", ErrNotesPathExcluded)
 		}
-		return "legacy-patterns", nil
+	}
+	return nil
+}
+
+func workspacePathResolver(root SourceRoot, config rootpolicy.RootConfig) (*filepolicy.Resolver, error) {
+	if config.IgnorePolicy.Profile == "" {
+		return nil, nil
 	}
 	profile, err := filepolicy.ParseProfile(config.IgnorePolicy.Profile)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	// The compiled watched-root config names its safe-root-relative location.
 	// Recover that existing anchor; never select a new arbitrary policy boundary.
 	rootRelative := config.RootRelativePath
 	if rootRelative == "" || path.IsAbs(rootRelative) || path.Clean(rootRelative) != rootRelative || rootRelative == ".." || strings.HasPrefix(rootRelative, "../") {
-		return "", ErrNotesCustodyPaused
+		return nil, ErrNotesCustodyPaused
 	}
 	safeRoot := root.SourcePath
 	if rootRelative != "." {
@@ -416,21 +458,24 @@ func workspacePathPolicyKind(root SourceRoot, raw []byte, relative string, direc
 		}
 	}
 	if filepath.Join(safeRoot, filepath.FromSlash(rootRelative)) != root.SourcePath {
-		return "", ErrNotesCustodyPaused
+		return nil, ErrNotesCustodyPaused
 	}
 	policyRelative := config.IgnorePolicy.PolicyRootRelativePath
 	if policyRelative == "" {
 		policyRelative = "."
 	}
 	if path.IsAbs(policyRelative) || path.Clean(policyRelative) != policyRelative || policyRelative == ".." || strings.HasPrefix(policyRelative, "../") {
-		return "", ErrNotesCustodyPaused
+		return nil, ErrNotesCustodyPaused
 	}
-	resolver, err := filepolicy.NewResolver(root.SourcePath, profile, filepolicy.ResolverOptions{
+	return filepolicy.NewResolver(root.SourcePath, profile, filepolicy.ResolverOptions{
 		DiscoverUserRules: config.IgnorePolicy.DiscoverUserRules, PolicyRoot: filepath.Join(safeRoot, filepath.FromSlash(policyRelative)),
 		ContractExcludes: config.Exclude, MaxPolicyBytes: 1 << 20, DiscoveryDeadline: time.Now().Add(2 * time.Second),
 	})
-	if err != nil {
-		return "", err
+}
+
+func workspaceResolvedPathPolicy(resolver *filepolicy.Resolver, relative string, directory bool) (string, error) {
+	if resolver == nil {
+		return "legacy-patterns", nil
 	}
 	if relative == "" {
 		return resolver.Fingerprint(), nil

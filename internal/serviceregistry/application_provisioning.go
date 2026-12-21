@@ -268,30 +268,60 @@ func (r ApplicationRuntime) readManagedGrant(owner ApplicationOwner) (applicatio
 }
 
 func (r ApplicationRuntime) resolveGrant(p ApplicationHostPolicy, owner ApplicationOwner) (ApplicationGrant, error) {
+	binding, err := r.resolveGrantBinding(p, owner, false)
+	return binding.live, err
+}
+
+type applicationGrantBinding struct {
+	bound, live                 ApplicationGrant
+	boundRevision, liveRevision string
+}
+
+// Only inspection and committed boot may distinguish the publication's original
+// binding from today's probe address. New effects still require an exact grant.
+func (r ApplicationRuntime) resolveGrantBinding(p ApplicationHostPolicy, owner ApplicationOwner, allowIngressMove bool) (applicationGrantBinding, error) {
 	for _, g := range p.Grants {
 		if g.Owner == owner {
-			return p.grant(owner)
+			grant, err := p.grant(owner)
+			return applicationGrantBinding{bound: grant, live: grant}, err
 		}
 	}
 	// Validate the header even when neither kind of grant exists.
 	if _, err := p.grant(owner); err != nil && err.Error() != "application.policy.scope_denied" {
-		return ApplicationGrant{}, err
+		return applicationGrantBinding{}, err
 	}
 	stored, err := r.readManagedGrant(owner)
 	if errors.Is(err, os.ErrNotExist) {
-		return ApplicationGrant{}, applicationError("policy.scope_denied")
+		return applicationGrantBinding{}, applicationError("policy.scope_denied")
 	}
 	if err != nil {
-		return ApplicationGrant{}, applicationError("provisioning.state_invalid")
+		return applicationGrantBinding{}, applicationError("provisioning.state_invalid")
 	}
 	current, err := p.deriveGrant(stored.Request)
 	if err != nil {
-		return ApplicationGrant{}, err
+		return applicationGrantBinding{}, err
 	}
-	if current.Revision != stored.Revision {
-		return ApplicationGrant{}, applicationError("provisioning.policy_changed")
+	if current.Revision != stored.Revision && (!allowIngressMove || !p.onlyLegacyIngressMoved(stored)) {
+		return applicationGrantBinding{}, applicationError("provisioning.policy_changed")
 	}
-	return current.Grant, nil
+	return applicationGrantBinding{bound: stored.Grant, live: current.Grant, boundRevision: stored.Revision, liveRevision: current.Revision}, nil
+}
+
+// A legacy public grant pins the ingress IP even though the local route only
+// depends on hostname, owner and port. Reproduce the entire original digest
+// with just that IP changed, after deriving successfully under live policy.
+func (p ApplicationHostPolicy) onlyLegacyIngressMoved(stored applicationManagedGrant) bool {
+	q, edge := stored.Request, stored.Grant.Edge
+	if q.Endpoint == nil || q.SourceIdentity != "" || q.Network != "" || len(q.ProjectState) != 0 || edge == nil || p.Provisioning == nil || p.Provisioning.PublicEndpoints == nil {
+		return false
+	}
+	provisioning := *p.Provisioning
+	endpoints := *provisioning.PublicEndpoints
+	endpoints.IngressIPv4 = edge.IngressIPv4
+	provisioning.PublicEndpoints = &endpoints
+	p.Provisioning = &provisioning
+	original, err := p.deriveGrant(q)
+	return err == nil && original.Revision == stored.Revision
 }
 
 func applicationProvisionPlanID(p ApplicationProvisionPlan) string {

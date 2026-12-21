@@ -34,13 +34,20 @@ func TestProjectCreateDevelopmentContext(t *testing.T) {
 	}
 	agents := readFile(t, created.ProjectRoot, "AGENTS.md")
 	workflow := readFile(t, created.ProjectRoot, ".project/protocols/WORKFLOW.md")
-	for _, want := range []string{"Read known files directly", "not a prerequisite", "loom provenance candidate register", "actual producer/task", "Project workers do not adopt MINA"} {
+	for _, want := range []string{"Read known files directly", "not a prerequisite", "Keep decisions and", "evidence with their original files", "Project workers keep their own identity", "Registration is optional"} {
 		if !strings.Contains(agents, want) {
 			t.Fatalf("minimal agents missing %q: %s", want, agents)
 		}
 	}
-	if !strings.Contains(workflow, "including a CLI opened through ORCA") || strings.Contains(workflow, "An ORCA session uses ORCA lifecycle tools") {
-		t.Fatalf("incorrect native harness owner: %s", workflow)
+	for _, want := range []string{"native harness owns its worktrees", "original evidence", "Knowledge SQL", "does not authorize deployment"} {
+		if !strings.Contains(workflow, want) {
+			t.Fatalf("workflow missing %q: %s", want, workflow)
+		}
+	}
+	for _, retired := range []string{"use-loom-provenance", "loom provenance", "Use ORCA", "through ORCA"} {
+		if strings.Contains(agents+workflow, retired) {
+			t.Fatalf("retired instruction %q in generated guidance", retired)
+		}
 	}
 	for _, path := range []string{"AGENTS.md", ".project/STATE.md"} {
 		if err := os.WriteFile(filepath.Join(created.ProjectRoot, path), []byte("User edited context\n"), 0600); err != nil {

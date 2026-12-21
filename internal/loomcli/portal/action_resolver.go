@@ -103,6 +103,5 @@ func actionResolverScreens(screen string) []string {
 	add(ScreenJobs)
 	add(ScreenAutomations)
 	add(ScreenNodes)
-	add(ScreenCapabilities)
 	return result
 }

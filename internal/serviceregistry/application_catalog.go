@@ -121,8 +121,9 @@ type ApplicationDataPolicy struct {
 	BindingRef   string                         `json:"binding_ref,omitempty"`
 }
 type ApplicationCredentialPolicy struct {
-	Path     string `json:"path"`
-	Revision string `json:"revision"`
+	Path           string `json:"path"`
+	Revision       string `json:"revision"`
+	OpenBaoBinding string `json:"openbao_binding,omitempty"`
 }
 type ApplicationGrant struct {
 	Network          ApplicationNetworkProfile              `json:"network,omitempty"`
@@ -142,18 +143,23 @@ type ApplicationGrant struct {
 // Startup policy is root-owned. Publisher and installer are separate identities;
 // a producer/delivery adapter, not an apply request, supplies artifact provenance.
 type ApplicationHostPolicy struct {
-	SchemaVersion string                         `json:"schema_version"`
-	NodeID        string                         `json:"node_id"`
-	Platform      string                         `json:"platform"`
-	InstallerUID  uint32                         `json:"installer_uid"`
-	PublisherUID  uint32                         `json:"publisher_uid"`
-	Grants        []ApplicationGrant             `json:"grants"`
-	Provisioning  *ApplicationProvisioningPolicy `json:"provisioning,omitempty"`
+	SchemaVersion    string                         `json:"schema_version"`
+	NodeID           string                         `json:"node_id"`
+	Platform         string                         `json:"platform"`
+	InstallerUID     uint32                         `json:"installer_uid"`
+	PublisherUID     uint32                         `json:"publisher_uid"`
+	Grants           []ApplicationGrant             `json:"grants"`
+	Provisioning     *ApplicationProvisioningPolicy `json:"provisioning,omitempty"`
+	BootExpectations []ApplicationBootExpectation   `json:"boot_expectations,omitempty"`
+}
+
+func (p ApplicationHostPolicy) validHeader() bool {
+	return p.SchemaVersion == "application.policy.v1" && p.InstallerUID != 0 && p.InstallerUID != p.PublisherUID && len(p.Grants) <= 128 && (p.Platform == "x86_64-linux" || p.Platform == "aarch64-linux")
 }
 
 func (p ApplicationHostPolicy) grant(o ApplicationOwner) (ApplicationGrant, error) {
 	var match *ApplicationGrant
-	if p.SchemaVersion != "application.policy.v1" || p.NodeID != o.NodeID || p.InstallerUID == 0 || p.InstallerUID == p.PublisherUID || len(p.Grants) > 128 || (p.Platform != "x86_64-linux" && p.Platform != "aarch64-linux") {
+	if !p.validHeader() || p.NodeID != o.NodeID {
 		return ApplicationGrant{}, applicationError("policy.invalid")
 	}
 	for i := range p.Grants {
@@ -179,6 +185,9 @@ func (p ApplicationHostPolicy) grant(o ApplicationOwner) (ApplicationGrant, erro
 		if !applicationRef(ref) || !applicationAbsolutePath(v.Path) || !applicationRevisionPattern.MatchString(v.Revision) {
 			return ApplicationGrant{}, applicationError("credential.policy_invalid")
 		}
+	}
+	if err := p.validateApplicationCredentialFence(*match); err != nil {
+		return ApplicationGrant{}, err
 	}
 	return *match, nil
 }

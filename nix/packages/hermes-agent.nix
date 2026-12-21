@@ -1,4 +1,4 @@
-{ lib, hermes-upstream, system }:
+{ lib, hermes-upstream, system, mac-computer-use-bridge }:
 
 let
   # Native upstream CLI, gateway and TUI, with Discord/Telegram/Slack
@@ -26,7 +26,7 @@ upstream.overrideAttrs (old: {
     ${packagingPython}/bin/python3 - "$out" <<'PYMACPATCH'
 import hashlib, json, pathlib, shutil, subprocess, sys
 out = pathlib.Path(sys.argv[1])
-lock = json.loads(pathlib.Path("${../locks/mac-computer-use.json}").read_text())
+lock = json.loads(pathlib.Path("${mac-computer-use-bridge.dependencyLock}").read_text())
 source = pathlib.Path("${upstream.hermesVenv}/lib/python3.12/site-packages")
 patch = pathlib.Path("${../patches/hermes-mac-computer-use.patch}")
 owners = ["tools/computer_use/cua_backend.py", "tools/computer_use/tool.py", "tools/computer_use/backend.py"]

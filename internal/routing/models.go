@@ -183,22 +183,6 @@ type RoutePlan struct {
 	ResultTargetJSON        json.RawMessage `json:"result_target_json"`
 }
 
-type ExecutionContext struct {
-	RouteID                 string `json:"route_id"`
-	CapabilityCallID        string `json:"capability_call_id"`
-	CorrelationID           string `json:"correlation_id"`
-	ActorID                 string `json:"actor_id"`
-	OriginNodeID            string `json:"origin_node_id"`
-	ScopeID                 string `json:"scope_id,omitempty"`
-	TargetNodeID            string `json:"target_node_id"`
-	ProviderID              string `json:"provider_id"`
-	CapabilityEndpointID    string `json:"capability_endpoint_id"`
-	ActiveEndpointVersionID string `json:"active_endpoint_version_id,omitempty"`
-	Operation               string `json:"operation"`
-	PolicyDecisionID        string `json:"policy_decision_id,omitempty"`
-	GrantID                 string `json:"grant_id,omitempty"`
-}
-
 type ExecutionResult struct {
 	Status     string          `json:"status"`
 	Result     json.RawMessage `json:"result,omitempty"`
@@ -217,6 +201,8 @@ type RuntimeBindingSnapshot struct {
 	Status                      string          `json:"status"`
 	ImplementationHash          string          `json:"implementation_hash,omitempty"`
 	VersionLabel                string          `json:"version_label,omitempty"`
+	ServiceManager              string          `json:"service_manager,omitempty"`
+	ServiceUnit                 string          `json:"service_unit,omitempty"`
 	SnapshotHash                string          `json:"snapshot_hash,omitempty"`
 	CapturedAt                  time.Time       `json:"captured_at"`
 }

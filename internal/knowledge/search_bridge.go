@@ -113,6 +113,7 @@ func notesSearchReturnedCoverage(results []NotesSearchResult) *NotesSearchCovera
 
 type NotesSearchResult struct {
 	filePath    string
+	pdfPage     int
 	FileID      string               `json:"file_id,omitempty"`
 	ProjectName string               `json:"project_name,omitempty"`
 	Freshness   NotesSearchFreshness `json:"freshness"`
@@ -476,7 +477,9 @@ func (s *Service) resolveNotesSearchInput(ctx context.Context, input NotesSearch
 	}
 	input.SourceNodeKey = strings.TrimSpace(input.SourceNodeKey)
 	input.FileClass = strings.TrimSpace(input.FileClass)
-	input.Path = strings.TrimSpace(input.Path)
+	if !notesPhysicalSearchPath(input) {
+		input.Path = strings.TrimSpace(input.Path)
+	}
 	input.Tags = normalizeTags(input.Tags)
 	input.Phrases = normalizePhrases(input.Phrases)
 	return normalizeNotesSearchTemporalInput(input)
@@ -903,7 +906,9 @@ func notesSearchObjectsSQL(input NotesSearchInput, args *[]any) string {
 		*args = append(*args, input.candidateObjectIDsJSON)
 		query += fmt.Sprintf(" AND ko.knowledge_object_id IN (SELECT jsonb_array_elements_text($%d::jsonb))", len(*args))
 	}
-	if value := strings.TrimSpace(input.Path); value != "" {
+	if notesPhysicalSearchPath(input) {
+		query += " AND " + notesPhysicalSearchPathSQL(input, args)
+	} else if value := strings.TrimSpace(input.Path); value != "" {
 		add("ko.relative_path ILIKE", "%"+value+"%")
 	}
 	return query

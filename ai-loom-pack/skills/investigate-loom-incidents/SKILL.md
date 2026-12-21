@@ -1,42 +1,39 @@
 ---
 name: investigate-loom-incidents
-description: Investigate ambiguous degraded or failed LOOM behavior when the task needs a timeline, preserved evidence, bounded remediation, defect classification, and a complete handoff.
+description: Diagnose a LOOM failure when the cause is unclear or spans services. Use the affected service's own evidence and verify the repair.
 ---
 
 # Investigate LOOM Incidents
 
-Build the evidence record before attempting repair. Use this skill when routine
-project, storage, or node inspection does not already identify a bounded fix.
+An obvious local defect needs a focused fix and a check, not an incident
+process. For ambiguous failures, start with the smallest observation that
+distinguishes the possible causes.
 
 ## Source-Of-Truth Order
 
 1. User report, affected scope instructions, and current safety state.
-2. Durable LOOM events, job attempts, correlation IDs, and structured status.
-3. Canonical project/Box/config source and storage custody evidence.
+2. The affected service's own result, health report or failure response.
+3. Actual files, configuration, running revision and any relevant Activity.
 4. Redacted logs and host evidence from approved read-only checks.
 5. Release-matched docs, current CLI help, and the relevant runbook.
-6. Hypotheses only after observations are timestamped and preserved.
+6. Hypotheses clearly separated from observations.
 
 Do not edit generated views, delete failed artifacts, rotate credentials, or
 restart/rebuild production merely to see whether the symptom disappears.
 
-## Inspect, Plan, Apply, Verify
+## Investigate And Repair
 
-1. Define incident start, expected behavior, observed behavior, affected
-   node/project/path, impact, and current risk.
-2. Capture timestamps, correlation/job/transfer/storage IDs, commands, relevant
-   output, and a minimal reproduction.
-3. Build a timeline and identify the first confirmed divergence.
-4. Classify the defect as project, configuration, data/custody, environment,
-   external dependency, or LOOM core.
-5. Plan the smallest reversible remediation with explicit stop conditions.
-6. Apply only when scope and authority cover that remediation.
-7. Verify the original symptom, downstream state, durable records, and absence
-   of collateral effects.
-8. Produce a complete handoff if the owner changes or uncertainty remains.
+Compare expected behavior with the observed failure. Read the relevant
+source, recent change or failing call. When ordering matters, compare
+timestamps. A running process is not proof that its last transfer worked.
+Preserve the relevant failure before changing it. Do not retry an uncertain
+external effect just to reproduce it.
 
-Read [the evidence and handoff contract](references/handoff.md) before
-collecting a support artifact or proposing repair.
+Choose a check that can disprove the likely cause. Avoid stacking speculative
+fixes. Apply a reversible correction within the task's authority, then check
+the original symptom and its direct effects. Report remaining uncertainty.
+Use the [handoff guide](references/handoff.md) only if another owner needs
+to continue or a support artifact would help.
 
 ## Safety Classification
 

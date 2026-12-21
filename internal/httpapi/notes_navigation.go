@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"loom.local/loom/internal/boxregistry"
 	"loom.local/loom/internal/knowledge"
 	"loom.local/loom/internal/notesworkspacesync"
 	"loom.local/loom/internal/response"
@@ -62,4 +63,15 @@ func notesNavigationInput(ctx context.Context, r *http.Request) (knowledge.Notes
 		return knowledge.NotesPassageInput{}, err
 	}
 	return input, nil
+}
+
+// Middleware owns selector validation and binding. Strict citation validators
+// remove selectors only after that binding, never on an unscoped legacy server.
+func withoutBoundBoxSelectors(ctx context.Context, values url.Values) url.Values {
+	if _, scoped := boxregistry.FromContext(ctx); scoped {
+		for _, key := range []string{"box_id", "box", "all_boxes"} {
+			values.Del(key)
+		}
+	}
+	return values
 }

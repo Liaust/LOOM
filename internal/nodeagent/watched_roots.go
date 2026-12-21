@@ -50,6 +50,8 @@ type watchedRootStatus struct {
 	Findings         int                                  `json:"findings"`
 	BackupStatus     *LocalWatchedRootBackupStatus        `json:"backup_status,omitempty"`
 	PathCounts       map[string]int                       `json:"path_counts,omitempty"`
+	PathCountsState  string                               `json:"path_counts_state"`
+	PathCountsAt     *time.Time                           `json:"path_counts_observed_at,omitempty"`
 	Paths            watchedroots.RootPaths               `json:"paths"`
 	Error            string                               `json:"error,omitempty"`
 }
@@ -72,9 +74,46 @@ func newWatchedRootsCommand(opts *rootOptions) *cobra.Command {
 	cmd.AddCommand(newWatchedRootsApplyPlanCommand(opts))
 	cmd.AddCommand(newWatchedRootsListCommand(opts))
 	cmd.AddCommand(newWatchedRootsStatusCommand(opts))
+	cmd.AddCommand(newWatchedRootCostCommand(opts))
 	cmd.AddCommand(newWatchedRootsRunCommand(opts))
 	cmd.AddCommand(newWatchedRootsExplainCommand(opts))
 	cmd.AddCommand(newWatchedRootsBackupsCommand(opts))
+	cmd.AddCommand(newWatchedRootsRebuildIndexCommand(opts))
+	return cmd
+}
+
+func newWatchedRootsRebuildIndexCommand(opts *rootOptions) *cobra.Command {
+	var yes bool
+	cmd := &cobra.Command{Use: "rebuild-index <root-key>", Short: "Rebuild derived inventory lookups, retaining canonical records and the previous index", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !yes {
+				return errors.New("rebuild-index requires --yes")
+			}
+			store, _, _, err := opts.loadAll()
+			if err != nil {
+				return err
+			}
+			root := filesystemconnector.NormalizeRootKey(args[0])
+			if _, _, err = loadWatchedRootInstance(store.DataDir, root); err != nil {
+				return err
+			}
+			release, err := noderuntime.NewStore(store.DataDir).AcquireWorkerExecutionLock(cmd.Context(), noderuntime.WatchedRootWorkerKey(root))
+			if err != nil {
+				return err
+			}
+			defer release()
+			retained, err := watchedroots.NewStore(store.DataDir).RebuildInventory(cmd.Context(), root)
+			if err != nil {
+				return fmt.Errorf("derived index repair failed (previous index retained at %s): %w", retained, err)
+			}
+			if opts.jsonOutput {
+				return renderJSON(opts.out, localSuccess(correlation.Normalize(opts.correlationID), map[string]string{"root_key": root, "status": "rebuilt", "retained_index": retained}))
+			}
+			_, err = fmt.Fprintf(opts.out, "root=%s index=rebuilt retained=%s\n", root, retained)
+			return err
+		},
+	}
+	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm rebuilding derived lookups without deleting canonical records")
 	return cmd
 }
 
@@ -1286,12 +1325,6 @@ func watchedRootsStatus(opts *rootOptions, rootKey string) (watchedRootStatusRes
 		return watchedRootStatusResult{}, err
 	}
 	runtimeStore := noderuntime.NewStore(store.DataDir)
-	if err := runtimeStore.EnsureDefaultInstances(noderuntime.DefaultInstanceInput{
-		HeartbeatIntervalSeconds: config.HeartbeatIntervalSeconds,
-		PollIntervalSeconds:      config.PollIntervalSeconds,
-	}); err != nil {
-		return watchedRootStatusResult{}, err
-	}
 	instances, err := runtimeStore.LoadInstances()
 	if err != nil {
 		return watchedRootStatusResult{}, err
@@ -1304,9 +1337,10 @@ func watchedRootsStatus(opts *rootOptions, rootKey string) (watchedRootStatusRes
 		}
 		rootConfig, err := watchedRootConfigFromInstance(instance)
 		status := watchedRootStatus{
-			WorkerKey: instance.WorkerKey,
-			Status:    "configured",
-			Worker:    instance,
+			WorkerKey:       instance.WorkerKey,
+			Status:          "configured",
+			Worker:          instance,
+			PathCountsState: "unknown",
 		}
 		if err != nil {
 			status.Status = "invalid_config"
@@ -1327,15 +1361,10 @@ func watchedRootsStatus(opts *rootOptions, rootKey string) (watchedRootStatusRes
 		} else if !watchedroots.IsNotExist(err) {
 			return watchedRootStatusResult{}, err
 		}
-		if _, err := watchedroots.ValidateRootConfigForRun(rootConfig, config.Filesystem); err != nil {
-			status.Status = "invalid_config"
-			status.Error = err.Error()
-			roots = append(roots, status)
-			continue
-		}
 		if summary, err := watchedStore.LoadLatestSummary(rootConfig.RootKey); err == nil {
 			status.Summary = &summary
 			status.Status = summary.Status
+			status.Findings = summary.Findings
 		} else if watchedroots.IsNotExist(err) {
 			status.Status = "unscanned"
 		} else {
@@ -1354,6 +1383,21 @@ func watchedRootsStatus(opts *rootOptions, rootKey string) (watchedRootStatusRes
 		}
 		if rootCheckpoint, err := watchedStore.LoadCheckpoint(rootConfig.RootKey); err == nil {
 			status.RootCheckpoint = &rootCheckpoint
+			if counts := rootCheckpoint.StoredCounts; counts != nil {
+				status.PathCounts = map[string]int{
+					watchedroots.PathStatusIncluded:        counts.Included,
+					watchedroots.PathStatusExcluded:        counts.Excluded,
+					watchedroots.PathStatusSkipped:         counts.Skipped,
+					watchedroots.PathStatusDeleted:         counts.Deleted,
+					watchedroots.PathStatusMissingDeferred: counts.MissingDeferred,
+					watchedroots.PathStatusError:           counts.Errors,
+				}
+				status.PathCountsAt = rootCheckpoint.LastFinishedAt
+				status.PathCountsState = "observed"
+				if rootCheckpoint.ContentConfigHash != watchedroots.ContentConfigHash(rootConfig) || rootCheckpoint.PendingRescan || !rootCheckpoint.RootReachable {
+					status.PathCountsState = "stale"
+				}
+			}
 		} else if !watchedroots.IsNotExist(err) {
 			return watchedRootStatusResult{}, err
 		}
@@ -1362,25 +1406,8 @@ func watchedRootsStatus(opts *rootOptions, rootKey string) (watchedRootStatusRes
 		} else {
 			return watchedRootStatusResult{}, err
 		}
-		if findings, err := watchedStore.ListFindings(rootConfig.RootKey, 0); err == nil {
-			for _, finding := range findings {
-				if watchedroots.FindingIsActive(finding) {
-					status.Findings++
-				}
-			}
-		} else {
-			return watchedRootStatusResult{}, err
-		}
 		if backupStatus, err := store.LocalWatchedRootBackupStatus(config, state, rootConfig.RootKey); err == nil {
 			status.BackupStatus = &backupStatus
-		} else {
-			return watchedRootStatusResult{}, err
-		}
-		if states, err := watchedStore.ListPathStates(rootConfig.RootKey, 0); err == nil {
-			status.PathCounts = map[string]int{}
-			for _, state := range states {
-				status.PathCounts[state.Status]++
-			}
 		} else {
 			return watchedRootStatusResult{}, err
 		}

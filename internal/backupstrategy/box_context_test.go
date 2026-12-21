@@ -92,7 +92,7 @@ func TestBoxRecoveryContextRetainsFixedOperationalLayout(t *testing.T) {
 
 func TestAdditionalBoxArchiveRootsStableAndNoPersonalDuplication(t *testing.T) {
 	catalog := recoveryCatalogFixture()
-	roots, err := AdditionalBoxArchiveRoots(catalog)
+	roots, err := AdditionalBoxArchiveRoots(catalog, true)
 	if err != nil || len(roots) != 3 {
 		t.Fatalf("roots=%+v err=%v", roots, err)
 	}
@@ -100,12 +100,12 @@ func TestAdditionalBoxArchiveRootsStableAndNoPersonalDuplication(t *testing.T) {
 		t.Fatalf("unstable names: %+v", roots)
 	}
 	catalog.Boxes[1].Key, catalog.Boxes[1].Label = "renamed", "New label"
-	renamed, err := AdditionalBoxArchiveRoots(catalog)
+	renamed, err := AdditionalBoxArchiveRoots(catalog, true)
 	if err != nil || !reflect.DeepEqual(roots, renamed) {
 		t.Fatal("rename changed capture identity")
 	}
 	catalog.Boxes[1].Available = false
-	if roots, err := AdditionalBoxArchiveRoots(catalog); err != nil || len(roots) != 0 {
+	if roots, err := AdditionalBoxArchiveRoots(catalog, true); err == nil || len(roots) != 0 {
 		t.Fatalf("unavailable Box selected: %+v %v", roots, err)
 	}
 	for _, name := range []string{"box_company_source", "box_company_state", "box_company_archive"} {

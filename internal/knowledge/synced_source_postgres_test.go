@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -64,7 +65,7 @@ func TestSyncedSourceForeignPathPostgres(t *testing.T) {
 	}
 }
 
-func assertSyncedSearchBody(t *testing.T, s *Service, object KnowledgeObject, query string) {
+func assertSyncedSearchBody(t *testing.T, s *Service, object KnowledgeObject, query string) string {
 	t.Helper()
 	result, err := s.SearchNotes(t.Context(), NotesSearchInput{Query: query, NotesSourceRootID: object.NotesSourceRootID, Mode: NotesSearchModeLexical})
 	if err != nil || len(result.Results) != 1 {
@@ -78,6 +79,7 @@ func assertSyncedSearchBody(t *testing.T, s *Service, object KnowledgeObject, qu
 	if err != nil || version.SourceHash != object.SourceHash || version.SourceRevision != object.SourceRevision {
 		t.Fatalf("search version identity: %+v %v", version, err)
 	}
+	return version.KnowledgeObjectVersionID
 }
 
 func TestSyncedSourceCurrentBindingPostgres(t *testing.T) {
@@ -186,8 +188,12 @@ func TestSyncedSourceNativeRetryPostgres(t *testing.T) {
 	}
 	advanceBoxSyncedFixture(t, s)
 	before, err := s.InspectPipeline(t.Context(), object.KnowledgeObjectID)
-	if err != nil || before.Run.Status != FilePipelineStatusCompleteWithWarning {
+	if err != nil || before.Run.Status != FilePipelineStatusCompleteWithWarning || before.Run.CompletedAt == nil {
 		t.Fatalf("unavailable run: %+v %v", before.Run, err)
+	}
+	beforeVersion, err := s.store.getKnowledgeObjectVersion(t.Context(), before.Run.KnowledgeObjectVersionID)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if err = os.Rename(blob+".unavailable", blob); err != nil {
 		t.Fatal(err)
@@ -201,17 +207,35 @@ func TestSyncedSourceNativeRetryPostgres(t *testing.T) {
 	}
 	advanceBoxSyncedFixture(t, s)
 	after, err := s.InspectPipeline(t.Context(), object.KnowledgeObjectID)
-	if err != nil || after.Run.KnowledgePipelineRunID != retried.KnowledgePipelineRunID || after.Run.Generation != before.Run.Generation+1 || after.Run.SourceHash != before.Run.SourceHash || after.Run.KnowledgeObjectVersionID != before.Run.KnowledgeObjectVersionID {
+	if err != nil || after.Run.Status != FilePipelineStatusComplete || after.Run.KnowledgePipelineRunID != retried.KnowledgePipelineRunID || after.Run.Generation != before.Run.Generation+1 ||
+		after.Run.SourceHash != before.Run.SourceHash || after.Run.SourceRevision != before.Run.SourceRevision ||
+		after.Run.KnowledgeObjectVersionID != retried.KnowledgeObjectVersionID || after.Run.KnowledgeObjectVersionID == before.Run.KnowledgeObjectVersionID {
 		t.Fatalf("retry identity: %+v %v", after.Run, err)
 	}
-	assertSyncedSearchBody(t, s, object, "cobalt observatory")
+	// Retrying before lexical publication forks the output version while
+	// keeping the same underlying source and its original version evidence.
+	if got := assertSyncedSearchBody(t, s, object, "cobalt observatory"); got != after.Run.KnowledgeObjectVersionID {
+		t.Fatalf("search cited %s instead of the retry publication %s", got, after.Run.KnowledgeObjectVersionID)
+	}
+	retainedVersion, err := s.store.getKnowledgeObjectVersion(t.Context(), beforeVersion.KnowledgeObjectVersionID)
+	if err != nil || !reflect.DeepEqual(beforeVersion, retainedVersion) {
+		t.Fatalf("retry changed the original object version: %v", err)
+	}
 	var runs, versions int
-	if err := s.store.db.QueryRow(`SELECT (SELECT count(*) FROM knowledge.pipeline_runs WHERE knowledge_object_id=$1),(SELECT count(*) FROM knowledge.knowledge_object_versions WHERE knowledge_object_id=$1)`, object.KnowledgeObjectID).Scan(&runs, &versions); err != nil || runs != 2 || versions != 1 {
+	if err := s.store.db.QueryRow(`SELECT (SELECT count(*) FROM knowledge.pipeline_runs WHERE knowledge_object_id=$1),(SELECT count(*) FROM knowledge.knowledge_object_versions WHERE knowledge_object_id=$1)`, object.KnowledgeObjectID).Scan(&runs, &versions); err != nil || runs != 2 || versions != 2 {
 		t.Fatalf("retry rewrote source history: %d %d %v", runs, versions, err)
 	}
 	old, err := s.InspectPipeline(t.Context(), before.Run.KnowledgePipelineRunID)
-	if err != nil || old.Run.Status != FilePipelineStatusStale || old.Run.CompletedAt == nil || !old.Run.CompletedAt.Equal(*before.Run.CompletedAt) || advanceBoxSyncedFixture(t, s) != 0 {
-		t.Fatalf("retry lost old receipt or repeated work: %v", err)
+	// The prior run finished a lexical publication with warnings. Its
+	// completion remains historical after the new publication takes over.
+	if err != nil || old.Run.Status != before.Run.Status || old.Run.CompletedAt == nil || !old.Run.CompletedAt.Equal(*before.Run.CompletedAt) {
+		t.Fatalf("retry changed historical completion: status=%s completed=%v error=%v", old.Run.Status, old.Run.CompletedAt, err)
+	}
+	if advanceBoxSyncedFixture(t, s) != 0 {
+		t.Fatal("completed retry repeated work")
+	}
+	if len(old.Stages) != len(before.Stages) {
+		t.Fatalf("retry changed the number of historical stages: %d to %d", len(before.Stages), len(old.Stages))
 	}
 	for i, stage := range old.Stages {
 		if stage.KnowledgePipelineStageRunID != before.Stages[i].KnowledgePipelineStageRunID || stage.Status != before.Stages[i].Status {

@@ -5,9 +5,10 @@ description: Use an approved Proton Pass credential for a bounded non-interactiv
 
 # Use Proton Pass
 
-Proton Pass is the credential authority. This skill helps use an already
-approved credential without copying its value into LOOM or agent-visible
-artifacts. It does not implement a LOOM credential broker.
+Use this only for an existing approved Proton Pass item or binding. New LOOM
+agent secrets use `use-loom-1password` in an enrolled profile. Keep existing
+approved Proton Pass references in place; a missing OpenBao grant does not
+authorize a Proton fallback. This skill does not implement a credential broker.
 
 ## Trigger Boundary
 

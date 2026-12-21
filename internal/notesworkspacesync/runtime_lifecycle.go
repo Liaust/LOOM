@@ -243,6 +243,9 @@ func (r *Runtime) Readiness(ctx context.Context, now time.Time) (bool, *time.Tim
 		if inventory.Watch != nil && inventory.Watch.Healthy() != inventory.Healthy {
 			return ready("watch_health")
 		}
+		if watch, ok := inventory.Watch.(*sharedSourceWatch); ok && watch.Healthy() && watch.stamp() != inventory.FeedStamp {
+			return ready("source_feed_refresh")
+		}
 		if r.OpenSourceWatch != nil && (inventory.Watch == nil || !inventory.Watch.Healthy() && !sourceWatchObserving(inventory.Watch)) {
 			if inventory.Watch != nil || !inventory.RetryAt.After(now) {
 				return ready("watch_retry")
@@ -252,7 +255,7 @@ func (r *Runtime) Readiness(ctx context.Context, now time.Time) (bool, *time.Tim
 			}
 		}
 		var raw []byte
-		err := r.DB.QueryRowContext(ctx, `SELECT record FROM notes_workspace.source_inventory_generations WHERE collection_id=$1 AND generation=$2`, inventory.Scope.Collection, inventory.Scope.Generation).Scan(&raw)
+		err := r.DB.QueryRowContext(ctx, `SELECT record-'verified_changes' FROM notes_workspace.source_inventory_generations WHERE collection_id=$1 AND generation=$2`, inventory.Scope.Collection, inventory.Scope.Generation).Scan(&raw)
 		if err != nil {
 			return false, nil, err
 		}

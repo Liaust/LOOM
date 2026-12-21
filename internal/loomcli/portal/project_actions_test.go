@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"loom.local/loom/internal/localclient"
-	"loom.local/loom/internal/projectcontracts"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/projectstate"
 	"loom.local/loom/internal/response"
@@ -51,7 +50,7 @@ func TestProjectPhysicalArchivePortalQuarantinesRestoredAndInvalidState(t *testi
 	for _, raw := range []json.RawMessage{portalPhysicalArchiveState(t, projects.ProjectRestorePhasePending), portalPhysicalArchiveState(t, projects.ProjectRestorePhaseComplete), json.RawMessage(`{"schema_version":"project.physical_archive_state.v1"}`)} {
 		project := projects.Project{ProjectID: "project_test", Slug: "test", Status: "active", ArchiveState: raw}
 		detail := projects.ProjectRegistrationDetail{Project: projects.ProjectDetail{Project: project}, Registration: &projects.ProjectContractRegistration{}}
-		for _, action := range []PortalAction{NewProjectActivateAction(detail, "scripts", ScreenProjects), NewProjectAddFacetAction(detail, ScreenProjects), NewProjectMigrateLayoutAction(detail, nil, ScreenProjects), NewProjectArchiveAction(detail, ScreenProjects)} {
+		for _, action := range []PortalAction{NewProjectActivateAction(detail, "scripts", ScreenProjects), NewProjectAddFacetAction(detail, ScreenProjects), NewProjectMigrateLayoutAction(detail, nil, ScreenProjects)} {
 			if action.State != ActionDisabled {
 				t.Fatalf("runtime guard missing: %+v", action)
 			}
@@ -78,69 +77,6 @@ func TestProjectPhysicalArchivePortalInspectionIsInactiveAndRedacted(t *testing.
 	data, _ := json.Marshal(result)
 	if result.Status != ActionLifecycleSucceeded || !strings.Contains(string(data), "activation_not_available") || !strings.Contains(string(data), "inactive") || strings.Contains(string(data), "/private") {
 		t.Fatalf("portal inspection: %s", data)
-	}
-}
-
-func TestProjectActivateActionDisablesAutomationFacetWhenLocalTargetInactive(t *testing.T) {
-	plan, err := json.Marshal(projectcontracts.ProjectPlan{
-		Project: projectcontracts.PlanProject{Slug: "portal-project", Name: "Portal Project", OwnerNode: "main"},
-		Scripts: []projectcontracts.ScriptFacetItem{{
-			Key:               "run",
-			CapabilityAddress: "main@portal-project.run",
-		}},
-		Schedules: []projectcontracts.ScheduleFacetItem{{
-			Key:              "daily",
-			ManifestPath:     "schedules/daily/loom.schedule.yaml",
-			TargetCapability: "main@portal-project.run",
-			ContractStatus:   "draft",
-		}},
-		DirectEvents: []projectcontracts.DirectEventFacetItem{{
-			Key:              "gmail",
-			ManifestPath:     "direct_events/gmail/loom.direct_event.yaml",
-			TargetCapability: "main@portal-project.run",
-			EventType:        "gmail.message.received",
-		}},
-	})
-	if err != nil {
-		t.Fatalf("marshal plan: %v", err)
-	}
-	detail := projects.ProjectRegistrationDetail{
-		Project: projects.ProjectDetail{Project: projects.Project{
-			ProjectID: "project_test",
-			Slug:      "portal-project",
-			Name:      "Portal Project",
-		}},
-		Registration: &projects.ProjectContractRegistration{RegistrationPlan: plan},
-	}
-
-	action := NewProjectActivateAction(detail, "schedules", ScreenProjects)
-	if action.State != ActionDisabled || !strings.Contains(action.DisabledReason, "Activate scripts first") {
-		t.Fatalf("schedule activation action state=%s reason=%q", action.State, action.DisabledReason)
-	}
-	action = NewProjectActivateAction(detail, "direct_events", ScreenProjects)
-	if action.State != ActionDisabled || !strings.Contains(action.DisabledReason, "Activate scripts first") {
-		t.Fatalf("direct-event activation action state=%s reason=%q", action.State, action.DisabledReason)
-	}
-	if strings.Join(action.RawCommand, " ") != "loom project activate portal-project --facet direct-events" {
-		t.Fatalf("direct-event raw command = %#v", action.RawCommand)
-	}
-	allAction := NewProjectActivateAction(detail, "all", ScreenProjects)
-	if allAction.State == ActionDisabled {
-		t.Fatalf("activate all should remain available, reason=%q", allAction.DisabledReason)
-	}
-
-	detail.ScriptExposures = []projects.ProjectScriptExposure{{
-		ScriptKey:         "run",
-		CapabilityAddress: "main@portal-project.run",
-		ActivationStatus:  projects.ProjectScriptExposureStatusActive,
-	}}
-	action = NewProjectActivateAction(detail, "schedules", ScreenProjects)
-	if action.State == ActionDisabled {
-		t.Fatalf("schedule activation should be available after target activation, reason=%q", action.DisabledReason)
-	}
-	action = NewProjectActivateAction(detail, "direct_events", ScreenProjects)
-	if action.State == ActionDisabled {
-		t.Fatalf("direct-event activation should be available after target activation, reason=%q", action.DisabledReason)
 	}
 }
 

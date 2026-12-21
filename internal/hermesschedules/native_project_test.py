@@ -97,12 +97,26 @@ class ProjectOwnerTest(unittest.TestCase):
         self.request = dict(operation="reconcile", source=self.source, project_id="project_test", resource="review", expected_revision="absent", expected_id="", token="first", input_hash=owner.digest("input"), spec=dict(schedule="every 60m", prompt="read AGENTS.md", skills=[], status="paused", workdir=str(self.home)))
 
     def execute(self, request=None):
-        return owner.execute(self.native, self.home, self.source, request or self.request)
+        request = request or self.request
+        if request["operation"] in ("reconcile", "retire"):
+            # Build legacy native records and exercise the shared Box schedule
+            # code without reopening the retired project ingress.
+            return owner.execute_schedule(self.native, self.home, self.source, request, lambda: None)
+        return owner.execute(self.native, self.home, self.source, request)
 
     def next_request(self, job, token, **changes):
         req = copy.deepcopy(self.request)
         req.update(expected_revision=job["revision"], expected_id=job["id"], token=token, **changes)
         return req
+
+    def test_retired_project_schedule_ingress_does_not_write(self):
+        for revision in (owner.REVISION, owner.PLATFORM_REVISION):
+            source = dict(self.source, revision=revision)
+            for operation in ("reconcile", "retire"):
+                with self.subTest(revision=revision, operation=operation):
+                    with self.assertRaisesRegex(ValueError, "schedule declarations are retired"):
+                        owner.execute(self.native, self.home, source, dict(self.request, source=source, operation=operation))
+        self.assertEqual(self.writes, 0)
 
     def test_create_pause_atomic_replay_withdraw_restore_and_unowned(self):
         first = self.execute()[0]
@@ -250,7 +264,7 @@ class ProjectOwnerTest(unittest.TestCase):
             if calls == 2:
                 raise ConnectionError("caller gone")
         with self.assertRaises(ConnectionError):
-            owner.execute(self.native, self.home, self.source, self.request, alive)
+            owner.execute_schedule(self.native, self.home, self.source, self.request, alive)
         self.assertEqual(self.writes, 0)
         self.assertEqual(len(owner.strict_jobs(self.home)), 1)
 

@@ -1,6 +1,6 @@
 --- a/nix/python.nix
 +++ b/nix/python.nix
-@@ -96,8 +96,17 @@
+@@ -85,8 +85,17 @@
  
    pythonPackageOverrides =
      final: _prev:
@@ -20,7 +20,8 @@
          numpy = mkPrebuiltOverride final pythonPackages.numpy { };
  
          pyarrow = mkPrebuiltOverride final pythonPackages.pyarrow { };
-@@ -143,7 +152,7 @@
+@@ -129,7 +138,7 @@
+             addAutoPatchelfSearchPath "${final.sherpa-onnx-core}/${python.sitePackages}/sherpa_onnx/lib"
            '';
          });
 -      };

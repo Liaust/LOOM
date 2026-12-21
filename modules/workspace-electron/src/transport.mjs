@@ -5,6 +5,8 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import {BoxRoots,isBoxRef} from './box-roots.mjs';
+import {applicationRoot,applicationBinding,sameApplicationBinding,isLegacyApplicationWorkspace} from './application-data.mjs';
+import {applicationWatchBody,registeredApplicationView} from './application-watch.mjs';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -37,7 +39,7 @@ export function queryParameters(query) {
 }
 
 export class MainFiles {
-  constructor(directory, { host = 'loom-main', remoteSocket = '/run/loom/loomd.sock',boxes=new BoxRoots() } = {}) {
+  constructor(directory, { host, remoteSocket = '/run/loom/loomd.sock',boxes=new BoxRoots() } = {}) {
     this.directory = directory;
     this.host = host;
     this.remoteSocket = remoteSocket;
@@ -57,6 +59,7 @@ export class MainFiles {
   }
 
   async startLane(name) {
+    if (!this.host || this.host.startsWith('-')) throw new Error('Missing or invalid SSH host.');
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     const socket = path.join(this.directory, `${name}.sock`);
     await unlink(socket).catch(error => { if (error.code !== 'ENOENT') throw error; });
@@ -95,18 +98,113 @@ export class MainFiles {
   }
 
   async request(endpoint, query = {}, options = {}) {
-    if(query.root&&this.applicationViews.has(query.root))query={...query,view_revision:this.applicationViews.get(query.root)};
     return this.apiRequest(`/v1/files/${endpoint}`, query, options);
   }
 
-  setApplicationViews(roots){this.applicationViews=new Map(roots.filter(root=>root.source_kind==='application_data'&&root.view_revision).map(root=>[root.ref,root.view_revision]));}
+  setApplicationViews(roots) {
+    const next = new Map();
+    for (const descriptor of roots) {
+      if (!applicationRoot(descriptor.ref)) continue;
+      const {ref} = descriptor;
+      const binding = applicationBinding(descriptor);
+      if (next.has(ref) && !sameApplicationBinding(next.get(ref), binding)) {
+        next.set(ref, null);
+      } else {
+        const prior = this.applicationViews.get(ref);
+        next.set(ref, sameApplicationBinding(prior, binding) ? prior : binding);
+      }
+    }
+    this.applicationViews = next;
+  }
+
+  applicationView(root) {
+    const view = this.applicationViews.get(root);
+    if (!view) throw Error('Application data view is unavailable or has conflicting catalogue entries. Refresh its source list.');
+    this.assertApplicationView(view);
+    return view;
+  }
+
+  assertApplicationView(view) {
+    if (this.applicationViews.get(view.root) !== view) throw Error('The application data view changed. Reopen its source.');
+    const box = view.box_id && [...this.boxes.boxes.values()].find(box => box.box_id === view.box_id);
+    if (!(box && box.available !== false) && !(!view.box_id && isLegacyApplicationWorkspace(this.boxes))) {
+      throw Error('The application data view has no available registered Box owner. Refresh its source list.');
+    }
+    return box;
+  }
+
+  applicationQuery(view, query, headers) {
+    const box = this.assertApplicationView(view);
+    const boxAliases = box ? [box.box_id, box.box_key, box.ref] : [];
+    const otherBoxHeader = Object.entries(headers).some(([name,value]) =>
+      name.toLowerCase() === 'x-loom-box' && (view.box_id===undefined || value!==view.box_id));
+    if (query.root !== view.root ||
+        (query.view_revision !== undefined && query.view_revision !== view.view_revision) ||
+        (query.project_id !== undefined && query.project_id !== view.project_id) ||
+        (query.box_id !== undefined && query.box_id !== view.box_id) ||
+        (query.box_key !== undefined && query.box_key !== box?.box_key) ||
+        (query.box !== undefined && !boxAliases.includes(query.box)) ||
+        otherBoxHeader ||
+        (query.all_boxes !== undefined && ![false, 'false'].includes(query.all_boxes))) {
+      throw Error('Request conflicts with the selected application data view or its Box owner.');
+    }
+    const result = {...query, box_id:view.box_id, project_id:view.project_id, view_revision:view.view_revision};
+    delete result.box;
+    delete result.box_key;
+    delete result.all_boxes;
+    return result;
+  }
+
   setBoxes(boxes){this.boxes=boxes instanceof BoxRoots?boxes:new BoxRoots(boxes);return this.boxes;}
 
-  async apiRequest(route, query = {}, { lane = 'metadata', headers = {}, signal, method = 'GET', body } = {}) {
+  async watchApplication(view, paths, {signal} = {}) {
+    if (!registeredApplicationView(view)) throw Error('Application watches require a registered view.');
+    const query = this.applicationQuery(view, {root: view.root}, {});
+    const body = applicationWatchBody(paths);
+    return this.#sendRequest('/v1/files/watch', query, {
+      lane: 'explorer-watch', headers: {}, signal, method: 'POST', body, view,
+    });
+  }
+
+  async watchChanges(binding, collection, cursor, {signal} = {}) {
+    const current = () => this.boxes.identity(binding.root, binding.box_id, binding.box_key);
+    current();
+    // The existing Unix-socket reader accepts exactly these three parameters.
+    const response = await this.#sendRequest('/v1/files/watch', {root: binding.root, collection, cursor}, {
+      lane: 'metadata', method: 'GET', headers: {Accept: 'application/json'}, signal,
+    });
+    try {
+      current();
+      if (!/^application\/json(?:;|$)/i.test(response.headers['content-type'] || '')) {
+        throw Error('Verified file changes are unavailable.');
+      }
+      const {data} = await this.readJSON(response);
+      current();
+      return data;
+    } finally {
+      if (!response.readableEnded) response.destroy();
+    }
+  }
+
+  async apiRequest(route, query = {}, { lane = 'metadata', headers = {}, signal, method = 'GET', body, view } = {}) {
     if (!/^\/v1\/[a-z0-9_./-]+$/i.test(route) || route.includes('..')) throw new Error('Invalid API route.');
+    if (route === '/v1/files/watch' &&
+        (view || [query.root].flat().some(applicationRoot) || applicationRoot(body?.root) || query.view_revision !== undefined)) {
+      throw Error('Application watches require a bound directory subscription.');
+    }
     // Resolve before the first await: sidebar/catalog changes cannot retarget
     // queued requests while a transport lane is opening.
-    query=scopedQuery(this.boxes,route,query,body);
+    if (view || route.startsWith('/v1/files/') && applicationRoot(query.root)) {
+      if (!route.startsWith('/v1/files/') || !['GET','HEAD'].includes(method) || body !== undefined) throw Error('Application data requests are read-only.');
+      view ??= this.applicationView(query.root);
+      query = this.applicationQuery(view, query, headers);
+    } else {
+      query = scopedQuery(this.boxes,route,query,body);
+    }
+    return this.#sendRequest(route, query, {lane, headers, signal, method, body, view});
+  }
+
+  async #sendRequest(route, query, {lane, headers, signal, method, body, view}) {
     const parameters=queryParameters(query);
     const binary = Buffer.isBuffer(body);
     const payload = body === undefined ? null : binary ? body : JSON.stringify(body);
@@ -114,11 +212,18 @@ export class MainFiles {
     const started = performance.now();
     const connection = await this.lane(lane);
     if (signal?.aborted) throw new Error('Request cancelled.');
-    return new Promise((resolve, reject) => {
+    const send=fresh=>new Promise((resolve, reject) => {
+      if (view) this.assertApplicationView(view);
+      let receivedHeaders=false;
       const request = http.request({
         socketPath: connection.socket, path: route + (parameters.size ? `?${parameters}` : ''),
-        method, agent: connection.agent, headers: { ...(payload ? { 'Content-Type': binary ? 'application/octet-stream' : 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}), ...headers }, signal,
+        method, agent: fresh?false:connection.agent, headers: { ...(payload ? { 'Content-Type': binary ? 'application/octet-stream' : 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}), ...headers }, signal,
       }, response => {
+        receivedHeaders=true;
+        if (view) {
+          try { this.assertApplicationView(view); }
+          catch (error) { response.destroy(); reject(error); return; }
+        }
         if (['watch','explorer-watch'].includes(lane) && response.statusCode === 200) request.setTimeout(0);
         response.loomMs = performance.now() - started;
         if (response.statusCode >= 200 && response.statusCode < 300) return resolve(response);
@@ -134,11 +239,17 @@ export class MainFiles {
           reject(error);
         });
       });
-      request.on('error', reject);
+      request.on('error', error=>{
+        // A server restart/keep-alive race can retire an otherwise healthy
+        // SSH lane's idle HTTP socket. Only reads may try one fresh socket.
+        if(!fresh&&!receivedHeaders&&!signal?.aborted&&request.reusedSocket&&['GET','HEAD'].includes(method)&&['ECONNRESET','EPIPE','ERR_SOCKET_CLOSED'].includes(error.code))send(true).then(resolve,reject);
+        else reject(error);
+      });
       const timeout = method === 'POST' && (route==='/v1/files/workspace-path'||route==='/v1/files/snapshot'||route==='/v1/files/retained-move'||route==='/v1/project-exports'||/^\/v1\/projects\/[A-Za-z0-9_.-]+\/archive\/(restore\/)?(apply|recover)$/.test(route)) ? 195000 : 30000;
       request.setTimeout(timeout, () => request.destroy(new Error(`Main did not respond within ${timeout / 1000} seconds. Inspect the saved operation before recovery.`)));
       request.end(payload);
     });
+    return send(false);
   }
 
   async json(endpoint, query, options) {

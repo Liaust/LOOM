@@ -28,7 +28,7 @@ func TestProjectDevelopmentConversationIndexIsOptionalAndCaptured(t *testing.T) 
 	if before.Posture != ProjectDevelopmentReady {
 		t.Fatal("missing optional index blocked context")
 	}
-	body := "# Conversations\n\nCoding | Codex 00000000-0000-4000-8000-000000000003 | main | repos/flow-report | ordinary\n"
+	body := "# Conversations\n\nCoding | Codex 00000000-0000-7000-8000-6f318144bbd1 | main | repos/flow-report | ordinary\n"
 	writeProjectDevelopmentFile(t, input, ".project/CONVERSATIONS.md", body)
 	got := ReadProjectDevelopment(t.Context(), input)
 	doc := projectDevelopmentDocument(t, got, ".project/CONVERSATIONS.md")
@@ -366,9 +366,33 @@ func TestProjectDevelopmentZeroRepositoryServiceProjection(t *testing.T) {
 	if got.Development.Posture != ProjectDevelopmentReady || len(got.Members) != 0 || got.Development.SourceRevision != input.SourceRevision {
 		t.Fatalf("zero-repo projection: %+v", got)
 	}
-	source, err := service.ObserveProjectContextForProvenance(t.Context(), input.ProjectID)
-	if err != nil || !reflect.DeepEqual(source.Projection.Development, got.Development) {
-		t.Fatalf("project bridge: %+v %v", source, err)
+}
+
+func TestObserveProjectDevelopmentReadsChangedSourceAndQualifiesMissingRoot(t *testing.T) {
+	input := projectDevelopmentFixture(t)
+	model := localReadModel(input.ProjectRoot, input.ProjectID, nil)
+	service := Service{Reader: staticProjectReader{model: model}, LocalNode: input.LocalNode}
+	first, err := service.ObserveProjectDevelopment(t.Context(), input.ProjectID, input.ProjectRoot)
+	if err != nil || first.Purpose != "Understand the source material." {
+		t.Fatalf("initial context: %+v, %v", first, err)
+	}
+	long := strings.Repeat("界", ProjectDevelopmentExcerptLimit/3+5)
+	writeProjectDevelopmentFile(t, input, ".project/STATE.md", "## Focus\nChanged source.\n\n## Progress\n"+long+"\n")
+	changed, err := service.ObserveProjectDevelopment(t.Context(), input.ProjectID, input.ProjectRoot)
+	if err != nil || changed.CurrentFocus != "Changed source." || changed.SourceDigest == first.SourceDigest ||
+		!reflect.DeepEqual(changed.TruncatedFields, []string{"progress"}) || len(changed.Progress) > ProjectDevelopmentExcerptLimit {
+		t.Fatalf("changed source, digest or bounds lost: focus=%q fields=%v error=%v", changed.CurrentFocus, changed.TruncatedFields, err)
+	}
+	if _, err := service.ObserveProjectDevelopment(t.Context(), input.ProjectID, filepath.Dir(input.ProjectRoot)); err != ErrProjectStateUnavailable {
+		t.Fatalf("changed registered location should require a fresh authorized target: %v", err)
+	}
+	if _, err := service.ObserveProjectDevelopment(t.Context(), input.ProjectID, ""); err != ErrProjectStateUnavailable {
+		t.Fatalf("an archived target must never follow a current registered root: %v", err)
+	}
+	model.Source.ProjectRoot = filepath.Join(input.ProjectRoot, "missing-project")
+	missing, err := service.ObserveProjectDevelopment(t.Context(), input.ProjectID, model.Source.ProjectRoot)
+	if err != nil || missing.Posture != ProjectDevelopmentUnavailable || missing.ReasonCode != "project_root_unavailable" || missing.CurrentFocus != "" {
+		t.Fatalf("missing root context: %+v, %v", missing, err)
 	}
 }
 

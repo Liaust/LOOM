@@ -17,6 +17,24 @@ func (s Store) ListNotesOverviewRows(ctx context.Context, input NotesOverviewInp
 	if s.db == nil {
 		return nil, fmt.Errorf("knowledge store is not configured")
 	}
+	query, args := notesOverviewQuery(ctx, input)
+	rows, err := s.queryNotesOverview(ctx, input, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []notesOverviewObjectRow
+	for rows.Next() {
+		row, err := scanNotesOverviewObjectRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func notesOverviewQuery(ctx context.Context, input NotesOverviewInput) (string, []any) {
 	clauses, args := notesOverviewRootClauses(input)
 	clauses = append(clauses, notesSelectedRootSQL(notesBoxSelection(ctx), "r", &args))
 	clauses[0] = notesReadableRootWithObjectsSQL("r", input.SourceLifecycle, input.IncludeInactive,
@@ -27,7 +45,35 @@ func (s Store) ListNotesOverviewRows(ctx context.Context, input NotesOverviewInp
 	}
 	query := `
 		WITH selected_roots AS MATERIALIZED (
-			SELECT r.notes_source_root_id FROM knowledge.notes_source_roots r WHERE ` + selectedRoots + `
+			SELECT r.* FROM knowledge.notes_source_roots r WHERE ` + selectedRoots + `
+		), ` + notesCorpusEvidenceCTEsSQL() + `,
+		current_pipeline AS MATERIALIZED (
+			SELECT DISTINCT ON (run.knowledge_object_id) run.knowledge_object_id, run.status, run.updated_at,
+			       CASE WHEN run.status = 'failed' THEN run.updated_at END AS failed_at
+			FROM knowledge.pipeline_runs run
+			JOIN knowledge.knowledge_objects o USING (knowledge_object_id)
+			JOIN selected_roots USING (notes_source_root_id)
+			ORDER BY run.knowledge_object_id, run.generation DESC, run.updated_at DESC, run.knowledge_pipeline_run_id DESC
+		), legacy_pipeline AS MATERIALIZED (
+			SELECT DISTINCT ON (legacy.knowledge_object_id) legacy.knowledge_object_id, legacy.status, legacy.updated_at, legacy.failed_at
+			FROM knowledge.pipeline_statuses legacy
+			JOIN knowledge.knowledge_objects o USING (knowledge_object_id)
+			JOIN selected_roots USING (notes_source_root_id)
+			WHERE NOT EXISTS (SELECT 1 FROM current_pipeline current WHERE current.knowledge_object_id = legacy.knowledge_object_id)
+			ORDER BY legacy.knowledge_object_id, legacy.updated_at DESC, legacy.knowledge_pipeline_status_id DESC
+		), latest_pipeline AS (
+			SELECT * FROM current_pipeline UNION ALL SELECT * FROM legacy_pipeline
+		), object_search AS MATERIALIZED (
+			SELECT kc.knowledge_object_id,
+			       COUNT(sd.search_document_id)::int AS search_document_count,
+			       MAX(sd.indexed_at) AS last_indexed_at
+			FROM knowledge.knowledge_chunks kc
+			JOIN knowledge.knowledge_objects searchable USING (knowledge_object_id)
+			JOIN selected_roots USING (notes_source_root_id)
+			JOIN search.search_documents sd
+			  ON sd.source_kind = 'knowledge_chunk' AND sd.source_id = kc.knowledge_chunk_id
+			WHERE searchable.deleted_at IS NULL
+			GROUP BY kc.knowledge_object_id
 		), object_rows AS MATERIALIZED (
 			SELECT o.notes_source_root_id,
 			       COALESCE(NULLIF(o.file_class, ''), 'unknown') AS file_class,
@@ -53,36 +99,12 @@ func (s Store) ListNotesOverviewRows(ctx context.Context, input NotesOverviewInp
 			       o.last_processed_at,
 			       object_search.last_indexed_at,
 			       ps.status AS pipeline_status, ps.updated_at AS pipeline_updated_at, ps.failed_at AS pipeline_failed_at
-			FROM knowledge.knowledge_objects o
-			JOIN selected_roots USING (notes_source_root_id)
-			LEFT JOIN LATERAL (
-				SELECT COUNT(sd.search_document_id)::int AS search_document_count,
-				       MAX(sd.indexed_at) AS last_indexed_at
-				FROM knowledge.knowledge_chunks kc
-				LEFT JOIN search.search_documents sd
-				  ON sd.source_kind = 'knowledge_chunk'
-				 AND sd.source_id = kc.knowledge_chunk_id
-				WHERE kc.knowledge_object_id = o.knowledge_object_id
-			) object_search ON true
-			LEFT JOIN LATERAL (
-				SELECT current_run.status, current_run.updated_at,
-				       CASE WHEN current_run.status = 'failed' THEN current_run.updated_at END AS failed_at
-				FROM (
-					SELECT status, updated_at FROM knowledge.pipeline_runs
-					WHERE knowledge_object_id = o.knowledge_object_id
-					ORDER BY generation DESC, updated_at DESC, knowledge_pipeline_run_id DESC LIMIT 1
-				) current_run
-				UNION ALL
-				SELECT legacy.status, legacy.updated_at, legacy.failed_at
-				FROM (
-					SELECT status, updated_at, failed_at FROM knowledge.pipeline_statuses
-					WHERE knowledge_object_id = o.knowledge_object_id
-					ORDER BY updated_at DESC, knowledge_pipeline_status_id DESC LIMIT 1
-				) legacy
-				WHERE NOT EXISTS (SELECT 1 FROM knowledge.pipeline_runs WHERE knowledge_object_id = o.knowledge_object_id)
-			) ps ON true
+			FROM selected_objects o
+			JOIN authorized_roots visibility_root USING (notes_source_root_id)
+			LEFT JOIN object_search ON object_search.knowledge_object_id = o.knowledge_object_id
+			LEFT JOIN latest_pipeline ps ON ps.knowledge_object_id = o.knowledge_object_id
 			WHERE o.deleted_at IS NULL
-			  AND ` + visibleNotesCustodyObjectSQL("o", true) + `
+			  AND ` + notesStatementJoinedVisibleObjectSQL("o") + `
 			  AND ` + notesLifecycleSelectionSQL("o", input.SourceLifecycle) + `
 			  AND ` + visibleNotesKnowledgeRelativePathSQL("o.relative_path") + `
 		),
@@ -142,20 +164,7 @@ func (s Store) ListNotesOverviewRows(ctx context.Context, input NotesOverviewInp
 		ORDER BY r.node_key, r.root_kind, COALESCE(p.slug, r.project_id, ''), r.backend_root_key,
 		         COALESCE(object_stats.file_class, ''), COALESCE(object_stats.processing_state, ''),
 		         COALESCE(object_stats.extraction_status, '')`
-	rows, err := s.queryNotesOverview(ctx, input, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []notesOverviewObjectRow
-	for rows.Next() {
-		row, err := scanNotesOverviewObjectRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
+	return query, args
 }
 
 func (s Store) ListNotesOverviewPipelineRows(ctx context.Context, input NotesOverviewInput) ([]notesOverviewPipelineRow, error) {

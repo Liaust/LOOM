@@ -41,7 +41,6 @@ import (
 	"loom.local/loom/internal/projectstate"
 	"loom.local/loom/internal/projectwatch"
 	"loom.local/loom/internal/response"
-	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/search"
 	"loom.local/loom/internal/serviceregistry"
 	loomstatus "loom.local/loom/internal/status"
@@ -117,7 +116,6 @@ func TestRenderScreenIncludesOperationalSections(t *testing.T) {
 		{ScreenAutomations, "Direct Events"},
 		{ScreenJobs, "Indexing"},
 		{ScreenNodes, "Active Watched Roots"},
-		{ScreenCapabilities, "Tools By Task"},
 	} {
 		t.Run(tc.screen, func(t *testing.T) {
 			output := RenderScreen(mode, snapshot, registry, tc.screen)
@@ -383,7 +381,6 @@ func TestRunExitAfterRenderRendersEveryScreen(t *testing.T) {
 		{ScreenAutomations, "Direct Events"},
 		{ScreenJobs, "Jobs"},
 		{ScreenNodes, "Nodes And Watched Roots"},
-		{ScreenCapabilities, "Capabilities And Providers"},
 	} {
 		t.Run(tc.screen, func(t *testing.T) {
 			var out bytes.Buffer
@@ -443,7 +440,7 @@ func TestRunExitAfterRenderProjectsUsesLiveData(t *testing.T) {
 		t.Fatalf("Run returned error: %v", err)
 	}
 	output := out.String()
-	for _, want := range []string{"Projects", "Project List", "Active", "Portal Project"} {
+	for _, want := range []string{"Projects", "Project List", "Portal Project"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("projects screen missing %q:\n%s", want, output)
 		}
@@ -455,7 +452,7 @@ func TestRunExitAfterRenderProjectsUsesLiveData(t *testing.T) {
 	}
 }
 
-func TestProjectsHomeOrdersActiveBeforeArchivedSummary(t *testing.T) {
+func TestProjectsHomeShowsOneNameSortedList(t *testing.T) {
 	result := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenProjects, Snapshot{})
 	state := result.State
 	archived := fakeArchivedPortalProject()
@@ -463,13 +460,14 @@ func TestProjectsHomeOrdersActiveBeforeArchivedSummary(t *testing.T) {
 	state.Data.Projects.Projects = append(state.Data.Projects.Projects, archived)
 
 	output := RenderScreenWithState(RenderInput{Mode: testMode(), Screen: ScreenProjects, State: state, Width: 120, Height: 50})
-	for _, want := range []string{"Project List", "Active", "Archived", "runtime actions are quarantined", "Portal Project", "Archived Portal Project"} {
+	for _, want := range []string{"Project List", "Portal Project", "Archived Portal Project"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("projects home output missing %q:\n%s", want, output)
 		}
 	}
-	if strings.Index(output, "\nActive\n") > strings.Index(output, "\nArchived\n") {
-		t.Fatalf("active projects should render before archived group:\n%s", output)
+	if strings.Contains(output, "runtime actions are quarantined") ||
+		strings.Index(output, "Archived Portal Project") > strings.LastIndex(output, "Portal Project") {
+		t.Fatalf("project home used a lifecycle group: %s", output)
 	}
 }
 
@@ -571,9 +569,9 @@ func TestRenderProjectSubviewsExposeRelevantBlocks(t *testing.T) {
 		want  []string
 	}{
 		{ProjectExplorerStructure, []string{"Facets", "Validation And Plan"}},
-		{ProjectExplorerRuntime, []string{"Capabilities", "main@system.status.read", "Automation", "Runtime"}},
+		{ProjectExplorerRuntime, []string{"Services", "Automation"}},
 		{ProjectExplorerStorage, []string{"Data Policy", "Sync Status", "Backup Status"}},
-		{ProjectExplorerTimeline, []string{"Recent Activity", "jobs:", "capability calls:"}},
+		{ProjectExplorerTimeline, []string{"Recent Activity", "jobs:"}},
 	}
 	for _, tc := range tests {
 		t.Run(string(tc.level), func(t *testing.T) {
@@ -620,36 +618,14 @@ func TestLoadScreenProjectsHandlesEmptyList(t *testing.T) {
 		t.Fatalf("projects screen status = %s, want loaded", result.State.Status)
 	}
 	output := RenderScreenWithState(RenderInput{Mode: testMode(), Screen: ScreenProjects, State: result.State, Registry: actions.DefaultRegistry()})
-	if !strings.Contains(output, "No projects yet.") || !strings.Contains(output, "Create Project") {
+	if !strings.Contains(output, "No projects yet.") || strings.Contains(output, "Create Project") {
 		t.Fatalf("empty projects state missing helpful message:\n%s", output)
-	}
-}
-
-func TestProjectsEmptyStateExposesTargetAwareCreateProjectAction(t *testing.T) {
-	client := newFakePortalClient()
-	client.noProjects = true
-	missingBox := box.Resolved{RootPath: filepath.Join(t.TempDir(), "missing-box"), PathSource: "test", Profile: box.ProfileWorkspace, ProfileSource: "test", OwnerNode: "macbook", NodeRole: "workspace"}
-	result := LoadScreen(context.Background(), client, "corr_test", ScreenProjects, Snapshot{}, SnapshotOptions{BoxResolved: &missingBox})
-	actions := ScreenAvailableActions(result.State)
-	action, ok := findPortalAction(actions, "project.scaffold.backend")
-	if !ok {
-		t.Fatalf("empty project screen missing create project action: %#v", actions)
-	}
-	if action.Label != "Create Project" || action.TargetLabel != "select node" {
-		t.Fatalf("unexpected project create action copy: %#v", action)
-	}
-	targetField, ok := portalActionInputField(action, "target_node")
-	if !ok || targetField.Kind != ActionFieldSelect || !containsString(targetField.Options, "main") {
-		t.Fatalf("unexpected target node field: %#v", targetField)
-	}
-	if _, ok := findPortalAction(actions, "project.create.hint"); ok {
-		t.Fatalf("projects home should not expose old create hint when backend creation is available: %#v", actions)
 	}
 }
 
 func TestLoadScreenProjectsKeepsPartialSubsystemFailures(t *testing.T) {
 	client := newFakePortalClient()
-	client.runtimeBindingsErr = errors.New("runtime binding store offline")
+	client.schedulesErr = errors.New("schedule store offline")
 	result := LoadScreen(context.Background(), client, "corr_test", ScreenProjects, Snapshot{})
 	if result.Err != nil {
 		t.Fatalf("LoadScreen returned error: %v", result.Err)
@@ -657,18 +633,18 @@ func TestLoadScreenProjectsKeepsPartialSubsystemFailures(t *testing.T) {
 	if result.State.Status != ScreenLoadPartial {
 		t.Fatalf("projects screen status = %s, want partial", result.State.Status)
 	}
-	if len(result.State.Data.Projects.Projects) == 0 || len(result.State.Data.Projects.Capabilities) == 0 {
-		t.Fatalf("partial runtime failure should preserve project and capability data: %#v", result.State.Data.Projects)
+	if len(result.State.Data.Projects.Projects) == 0 || len(result.State.Data.Projects.Services) == 0 {
+		t.Fatalf("partial schedule failure should preserve project and service data: %#v", result.State.Data.Projects)
 	}
 	found := false
 	for _, partial := range result.State.PartialErrors {
-		if partial.Source == "project_runtime_bindings" {
+		if partial.Source == "project_schedules" {
 			found = true
 			break
 		}
 	}
 	if !found {
-		t.Fatalf("expected project_runtime_bindings partial, got %#v", result.State.PartialErrors)
+		t.Fatalf("expected project_schedules partial, got %#v", result.State.PartialErrors)
 	}
 }
 
@@ -717,12 +693,12 @@ func TestProjectsSelectableItemsAreContextualByExplorerLevel(t *testing.T) {
 	runtime := result.State
 	runtime.Data.Projects.Explorer.Level = ProjectExplorerRuntime
 	runtimeKinds := selectableRecordKinds(ScreenRecordItems(runtime))
-	for _, want := range []string{"project_workflow", "project_provider", "project_capability", "project_runtime_binding", "project_schedule", "project_direct_event_endpoint", "project_direct_event"} {
+	for _, want := range []string{"project_workflow", "project_schedule", "project_direct_event_endpoint", "project_direct_event"} {
 		if !containsString(runtimeKinds, want) {
 			t.Fatalf("runtime missing %s in %#v", want, runtimeKinds)
 		}
 	}
-	for _, notWant := range []string{"project_watched_root", "project_job", "project_capability_call"} {
+	for _, notWant := range []string{"project_watched_root", "project_job", "project_capability_call", "project_provider", "project_capability", "project_runtime_binding"} {
 		if containsString(runtimeKinds, notWant) {
 			t.Fatalf("runtime should not expose %s in %#v", notWant, runtimeKinds)
 		}
@@ -740,7 +716,7 @@ func TestProjectsSelectableItemsAreContextualByExplorerLevel(t *testing.T) {
 	timeline := result.State
 	timeline.Data.Projects.Explorer.Level = ProjectExplorerTimeline
 	timelineKinds := selectableRecordKinds(ScreenRecordItems(timeline))
-	for _, want := range []string{"project_invocation", "project_job", "project_capability_call"} {
+	for _, want := range []string{"project_invocation", "project_job"} {
 		if !containsString(timelineKinds, want) {
 			t.Fatalf("timeline missing %s in %#v", want, timelineKinds)
 		}
@@ -759,11 +735,15 @@ func TestProjectInlineActionsOnlyExpandForCurrentContextRows(t *testing.T) {
 
 	runtime := result.State
 	runtime.Data.Projects.Explorer.Level = ProjectExplorerRuntime
-	capabilityRef := "main@system.status.read"
-	runtime.Data.Projects.Explorer.ExpandedRef = capabilityRef
+	for _, row := range ScreenRecordItems(runtime) {
+		if row.RecordKind == "project_workflow" {
+			runtime.Data.Projects.Explorer.ExpandedRef = row.RecordRef
+			break
+		}
+	}
 	expandedRuntime := ScreenRecordItems(runtime)
 	if countSelectableRecordKind(expandedRuntime, "project_inline_action") < 2 {
-		t.Fatalf("expanded runtime capability row did not expose contextual inline actions: %#v", selectableRecordKinds(expandedRuntime))
+		t.Fatalf("expanded workflow row did not expose contextual inline actions: %#v", selectableRecordKinds(expandedRuntime))
 	}
 }
 
@@ -775,10 +755,10 @@ func TestProjectAvailableActionsAreContextualAndSmall(t *testing.T) {
 		setup func(*ScreenState)
 		want  []string
 	}{
-		{name: "home", level: ProjectExplorerHome, want: []string{"Create Project"}},
-		{name: "detail", level: ProjectExplorerDetail, want: []string{"Inspect Project", "View Automation Health", "View Registration Plan", "Re-register Contract", "Add Facet", "Run Project Doctor", "Activate Project", "Review Archive"}},
-		{name: "structure", level: ProjectExplorerStructure, want: []string{"Validate Contract", "View Registration Plan", "Add Facet", "Regenerate Missing Contracts"}},
-		{name: "runtime", level: ProjectExplorerRuntime, want: []string{"Register Runtime", "Validate Runtime", "Disable Runtime"}},
+		{name: "home", level: ProjectExplorerHome},
+		{name: "detail", level: ProjectExplorerDetail, want: []string{"Inspect Project", "View Automation Health", "View Registration Plan", "Run Project Doctor"}},
+		{name: "structure", level: ProjectExplorerStructure, want: []string{"Validate Contract", "View Registration Plan"}},
+		{name: "runtime", level: ProjectExplorerRuntime, want: []string{"View Automation Health"}},
 		{name: "storage", level: ProjectExplorerStorage, want: []string{"View Watch Plan", "View Sync Status", "View Backup Status"}},
 		{name: "timeline", level: ProjectExplorerTimeline, want: []string{"View Automation Health", "Run Project Doctor"}},
 		{
@@ -788,7 +768,7 @@ func TestProjectAvailableActionsAreContextualAndSmall(t *testing.T) {
 				state.Data.Projects.SelectedProject.Project.Status = "archived"
 				state.Data.Projects.RegistrationDetail.Project.Project.Status = "archived"
 			},
-			want: []string{"Repository Status", "Inspect Repository", "Inspect Archive", "Plan Restore"},
+			want: []string{"Repository Status", "Inspect Repository", "Inspect Archive"},
 		},
 	}
 	for _, tc := range tests {
@@ -807,7 +787,7 @@ func TestProjectAvailableActionsAreContextualAndSmall(t *testing.T) {
 					t.Fatalf("%s actions missing %q in %#v", tc.name, label, portalActionLabels(actions))
 				}
 			}
-			for _, forbidden := range []string{"Back", "Refresh", "Open Folder"} {
+			for _, forbidden := range []string{"Back", "Refresh", "Open Folder", "Review Archive", "Plan Restore", "Create Project", "Re-register Contract", "Activate Project", "Add Facet"} {
 				if hasPortalActionLabel(actions, forbidden) {
 					t.Fatalf("%s actions should not include navigation action %q in %#v", tc.name, forbidden, portalActionLabels(actions))
 				}
@@ -824,7 +804,6 @@ func TestProjectSurfaceShowsStatusSignals(t *testing.T) {
 	output := RenderScreenWithState(RenderInput{Mode: testMode(), Screen: ScreenProjects, State: state, Width: 120, Height: 40})
 	for _, want := range []string{
 		"Project Status",
-		"lifecycle:",
 		"active",
 		"registration:",
 		"registered",
@@ -927,8 +906,8 @@ func TestArchivedProjectHomeRowShowsArchivedBeforeActivation(t *testing.T) {
 	state.Data.Projects.RegistrationDetail.Registration.ActivationStatus = projects.ProjectActivationStatusBaseActive
 
 	output := RenderScreenWithState(RenderInput{Mode: testMode(), Screen: ScreenProjects, State: state, Width: 120, Height: 40})
-	if !strings.Contains(output, "Portal Project  archived") {
-		t.Fatalf("archived project row should render archived status:\n%s", output)
+	if strings.Contains(output, "Portal Project  archived") || !strings.Contains(output, "Portal Project") {
+		t.Fatalf("project row should use the name without archived status:\n%s", output)
 	}
 	if strings.Contains(output, "Portal Project  "+projects.ProjectActivationStatusBaseActive) {
 		t.Fatalf("archived project row should not render activation status as primary status:\n%s", output)
@@ -1002,8 +981,8 @@ func TestProjectLocalOnlyActionsHiddenWhenRootIsNotReadable(t *testing.T) {
 	if containsString(structureLabels, "Validate Local Contract") {
 		t.Fatalf("structure actions exposed unreadable local validation: %#v", structureLabels)
 	}
-	if !containsString(structureLabels, "Validate Contract") || !containsString(structureLabels, "Add Facet") {
-		t.Fatalf("structure actions lost backend management actions: %#v", structureLabels)
+	if !containsString(structureLabels, "Validate Contract") || containsString(structureLabels, "Add Facet") {
+		t.Fatalf("structure actions must retain validation and omit mutations: %#v", structureLabels)
 	}
 
 	state.Data.Projects.Explorer.Level = ProjectExplorerDetail
@@ -1025,31 +1004,6 @@ func TestProjectLocalValidationAppearsForReadableRoot(t *testing.T) {
 	labels := portalActionLabels(ScreenAvailableActions(state))
 	if !containsString(labels, "Validate Local Contract") {
 		t.Fatalf("structure actions should expose local validation for readable root: %#v", labels)
-	}
-}
-
-func TestProjectPlaceholderActionsAreDisabled(t *testing.T) {
-	result := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenProjects, Snapshot{})
-	for _, tc := range []struct {
-		level ProjectExplorerLevel
-		label string
-	}{
-		{ProjectExplorerStructure, "Regenerate Missing Contracts"},
-		{ProjectExplorerRuntime, "Register Runtime"},
-		{ProjectExplorerRuntime, "Validate Runtime"},
-		{ProjectExplorerRuntime, "Disable Runtime"},
-	} {
-		t.Run(string(tc.level)+" "+tc.label, func(t *testing.T) {
-			state := result.State
-			state.Data.Projects.Explorer.Level = tc.level
-			action, ok := findPortalActionByLabel(ScreenAvailableActions(state), tc.label)
-			if !ok {
-				t.Fatalf("missing action %q", tc.label)
-			}
-			if !action.Disabled() || action.DisabledReason == "" {
-				t.Fatalf("action %q should be disabled with reason: %#v", tc.label, action)
-			}
-		})
 	}
 }
 
@@ -1088,16 +1042,16 @@ func TestArchivedProjectAvailableActionsRemainRepositoryInspectableAndMutationQu
 			state.Data.Projects.SelectedProject.Project.Status = "archived"
 			state.Data.Projects.RegistrationDetail.Project.Project.Status = "archived"
 			labels := portalActionLabels(ScreenAvailableActions(state))
-			if len(labels) != 4 || !containsString(labels, "Repository Status") || !containsString(labels, "Inspect Repository") || !containsString(labels, "Inspect Archive") || !containsString(labels, "Plan Restore") {
-				t.Fatalf("archived project actions = %#v, want repository/archive inspection and restore planning only", labels)
+			if len(labels) != 3 || !containsString(labels, "Repository Status") || !containsString(labels, "Inspect Repository") || !containsString(labels, "Inspect Archive") {
+				t.Fatalf("archived project actions = %#v, want repository/archive inspection only", labels)
 			}
 			allActions := ScreenActions(state)
 			allLabels := portalActionLabels(allActions)
-			if len(allLabels) != 4 || !containsString(allLabels, "Repository Status") || !containsString(allLabels, "Inspect Repository") || !containsString(allLabels, "Inspect Archive") || !containsString(allLabels, "Plan Restore") {
-				t.Fatalf("archived project screen actions = %#v, want repository/archive inspection and restore planning only", allLabels)
+			if len(allLabels) != 3 || !containsString(allLabels, "Repository Status") || !containsString(allLabels, "Inspect Repository") || !containsString(allLabels, "Inspect Archive") {
+				t.Fatalf("archived project screen actions = %#v, want repository/archive inspection only", allLabels)
 			}
 			inventory := ActionInventoryForScreen(state)
-			if len(inventory) != 4 {
+			if len(inventory) != 3 {
 				t.Fatalf("archived project inventory = %#v, want bounded read-only repository/archive actions", inventory)
 			}
 			for _, action := range allActions {
@@ -1113,10 +1067,6 @@ func TestArchivedProjectAvailableActionsRemainRepositoryInspectableAndMutationQu
 				PortalExecutorProjectValidateBackend,
 				PortalExecutorProjectActivate,
 				PortalExecutorProjectDeactivate,
-				PortalExecutorCapabilityCall,
-				PortalExecutorJobRetry,
-				PortalExecutorJobCancel,
-				PortalExecutorScheduleFireNow,
 			)
 			for _, item := range contentSelectableItems(ScreenRecordItems(state)) {
 				if item.PrimaryAction != nil {
@@ -1273,7 +1223,7 @@ func testProjectExplorerState() ScreenState {
 	return state
 }
 
-func TestProjectActionsValidateActivateAndResolve(t *testing.T) {
+func TestProjectActionsValidateAndResolveReadOnly(t *testing.T) {
 	client := newFakePortalClient()
 	detail := fakeProjectRegistrationDetail()
 	scaffold, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
@@ -1304,11 +1254,11 @@ func TestProjectActionsValidateActivateAndResolve(t *testing.T) {
 		t.Fatalf("missing-root validation should be disabled: %#v", missingValidate)
 	}
 
-	activation, err := ExecutePortalAction(context.Background(), client, "corr_test", NewProjectActivateAction(detail, "scripts", ScreenProjects), true)
+	activation, err := ExecutePortalAction(context.Background(), client, "corr_test", NewProjectActivateAction(detail, "modules", ScreenProjects), true)
 	if err != nil {
 		t.Fatalf("ExecutePortalAction(activate) returned error: %v", err)
 	}
-	if activation.Status != ActionLifecycleSucceeded || client.activateProject.Facet != "scripts" {
+	if activation.Status != ActionLifecycleFailed || client.activateProject.Facet != "" {
 		t.Fatalf("activation result/input = %#v / %#v", activation, client.activateProject)
 	}
 
@@ -1332,7 +1282,7 @@ func TestProjectActionsValidateActivateAndResolve(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecutePortalAction(automation health) returned error: %v", err)
 	}
-	for _, want := range []string{"Overall", "Backend Drift", "Target Capabilities", "Runtime Bindings", "Credentials", "Dispatcher"} {
+	for _, want := range []string{"Overall", "Backend Drift", "Jobs", "Credentials", "Dispatcher"} {
 		if !hasActionFieldLabel(health.Fields, want) {
 			t.Fatalf("automation health missing %q field: %#v", want, health.Fields)
 		}
@@ -1342,127 +1292,7 @@ func TestProjectActionsValidateActivateAndResolve(t *testing.T) {
 	}
 }
 
-func TestProjectAddFacetActionExecutesBackendDryRun(t *testing.T) {
-	client := newFakePortalClient()
-	detail := fakeProjectRegistrationDetail()
-	action := NewProjectAddFacetAction(detail, ScreenProjects)
-	if action.State != ActionAvailable || action.Executor.Kind != PortalExecutorProjectAddFacet || action.Interaction() != ActionInteractionFormRun {
-		t.Fatalf("add facet action should be an available backend form action: %#v", action)
-	}
-	if !hasPortalActionInputField(action, "register_after_apply") {
-		t.Fatalf("add facet action missing register_after_apply field: %#v", action.InputFields)
-	}
-	action.InputValues["facets"] = "notes, scripts"
-
-	result, err := ExecutePortalAction(context.Background(), client, "corr_test", action, true)
-	if err != nil {
-		t.Fatalf("ExecutePortalAction(add facet) returned error: %v", err)
-	}
-	if result.Status != ActionLifecycleSucceeded ||
-		!strings.Contains(result.Summary, "planned") ||
-		!hasActionField(result.Fields, "Project", "portal-project") ||
-		!hasActionField(result.Fields, "Requested", "notes, scripts") ||
-		!hasActionField(result.Fields, "Added", "notes") ||
-		!hasActionField(result.Fields, "Already Enabled", "scripts") ||
-		!hasActionField(result.Fields, "Dry Run", "true") ||
-		!hasActionField(result.Fields, "Registration", "skipped_dry_run") {
-		t.Fatalf("unexpected add facet result: %#v", result)
-	}
-	if client.addProjectFacetsInput.ProjectRef != "portal-project" ||
-		client.addProjectFacetsInput.ProjectRoot != "/tmp/portal-project" ||
-		strings.Join(client.addProjectFacetsInput.Facets, ",") != "notes,scripts" ||
-		!client.addProjectFacetsInput.DryRun {
-		t.Fatalf("unexpected add facet input: %#v", client.addProjectFacetsInput)
-	}
-	if client.registerBackendInput.ProjectRef != "" || client.registerBackendInput.ProjectRoot != "" {
-		t.Fatalf("dry-run add facet should not register contract: %#v", client.registerBackendInput)
-	}
-}
-
-func TestProjectAddFacetActionAppliesAndRegistersBackendContract(t *testing.T) {
-	client := newFakePortalClient()
-	detail := fakeProjectRegistrationDetail()
-	action := NewProjectAddFacetAction(detail, ScreenProjects)
-	action.InputValues["facets"] = "notes"
-	action.InputValues["dry_run"] = "false"
-	action.InputValues["force"] = "true"
-
-	result, err := ExecutePortalAction(context.Background(), client, "corr_test", action, true)
-	if err != nil {
-		t.Fatalf("ExecutePortalAction(add facet apply) returned error: %v", err)
-	}
-	if result.Status != ActionLifecycleSucceeded ||
-		!strings.Contains(result.Summary, "registered") ||
-		!hasActionField(result.Fields, "Dry Run", "false") ||
-		!hasActionField(result.Fields, "Registration", "registered") ||
-		!hasActionField(result.Fields, "Revision", "1") ||
-		!hasActionField(result.Fields, "Registered Root", "/tmp/portal-project") {
-		t.Fatalf("unexpected add facet apply result: %#v", result)
-	}
-	if !client.addProjectFacetsInput.Force || client.addProjectFacetsInput.DryRun {
-		t.Fatalf("unexpected add facet apply input: %#v", client.addProjectFacetsInput)
-	}
-	if client.registerBackendInput.ProjectRef != "portal-project" ||
-		client.registerBackendInput.ProjectRoot != "/tmp/portal-project" {
-		t.Fatalf("add facet apply should register generated contract, got %#v", client.registerBackendInput)
-	}
-}
-
-func TestProjectLayoutMigrationActionIsLegacyOnlyAndExecutesBackend(t *testing.T) {
-	client := newFakePortalClient()
-	detail := fakeProjectRegistrationDetail()
-	root := "/home/loomadmin/loom-box/Projects/portal-project"
-	legacyAnalysis := &projectdoctor.BackendAnalysisResult{Analysis: projectcontracts.Analysis{Loaded: &projectcontracts.LoadedProject{
-		RootPath:     root,
-		ContractPath: filepath.Join(root, projectcontracts.LegacyRootContractPath),
-		Layout:       projectcontracts.ProjectLayoutLegacy,
-	}}}
-	action := NewProjectMigrateLayoutAction(detail, legacyAnalysis, ScreenProjects)
-	if action.State != ActionAvailable || action.Executor.Kind != PortalExecutorProjectMigrateLayout || action.Interaction() != ActionInteractionFormRun {
-		t.Fatalf("legacy migration should be an available form action: %#v", action)
-	}
-	if action.InputValues["dry_run"] != "true" {
-		t.Fatalf("migration should default to dry-run: %#v", action.InputValues)
-	}
-
-	result, err := ExecutePortalAction(context.Background(), client, "corr_test", action, true)
-	if err != nil {
-		t.Fatalf("ExecutePortalAction(migration dry-run) returned error: %v", err)
-	}
-	if result.Status != ActionLifecycleSucceeded || !strings.Contains(result.Summary, "planned") || !hasActionField(result.Fields, "Layout", "legacy") || !hasActionField(result.Fields, "Dry Run", "true") {
-		t.Fatalf("unexpected migration dry-run result: %#v", result)
-	}
-	if client.layoutMigrationInput.ProjectRef != "portal-project" || client.layoutMigrationInput.ProjectRoot != root || client.layoutMigrationInput.Apply || client.layoutMigrationInput.Yes {
-		t.Fatalf("unexpected migration dry-run input: %#v", client.layoutMigrationInput)
-	}
-
-	action.InputValues["dry_run"] = "false"
-	result, err = ExecutePortalAction(context.Background(), client, "corr_test", action, true)
-	if err != nil {
-		t.Fatalf("ExecutePortalAction(migration apply) returned error: %v", err)
-	}
-	if result.Status != ActionLifecycleSucceeded || !strings.Contains(result.Summary, "migrated") || !hasActionField(result.Fields, "Layout", "legacy -> canonical") || !hasActionField(result.Fields, "Record", ".loom/state/layout-migrations/test.json") {
-		t.Fatalf("unexpected migration apply result: %#v", result)
-	}
-	if !client.layoutMigrationInput.Apply || !client.layoutMigrationInput.Yes {
-		t.Fatalf("migration apply must send explicit apply and confirmation: %#v", client.layoutMigrationInput)
-	}
-
-	canonicalAnalysis := &projectdoctor.BackendAnalysisResult{Analysis: projectcontracts.Analysis{Loaded: &projectcontracts.LoadedProject{
-		RootPath:     root,
-		ContractPath: filepath.Join(root, filepath.FromSlash(projectcontracts.CanonicalRootContractPath)),
-		Layout:       projectcontracts.ProjectLayoutCanonical,
-	}}}
-	if canonical := NewProjectMigrateLayoutAction(detail, canonicalAnalysis, ScreenProjects); !canonical.Disabled() {
-		t.Fatalf("canonical project should not expose migration: %#v", canonical)
-	}
-	detail.Project.Project.Status = "archived"
-	if archived := NewProjectMigrateLayoutAction(detail, legacyAnalysis, ScreenProjects); !archived.Disabled() || !strings.Contains(strings.ToLower(archived.DisabledReason), "archived") {
-		t.Fatalf("archived project migration should be disabled: %#v", archived)
-	}
-}
-
-func TestProjectStructureShowsLegacyLayoutAndMigrationAction(t *testing.T) {
+func TestProjectStructureShowsTheOriginalLegacyLayout(t *testing.T) {
 	result := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenProjects, Snapshot{})
 	state := result.State
 	state.Data.Projects.Explorer.Level = ProjectExplorerStructure
@@ -1474,14 +1304,14 @@ func TestProjectStructureShowsLegacyLayoutAndMigrationAction(t *testing.T) {
 	}}}
 
 	output := RenderScreenWithState(RenderInput{Mode: testMode(), Screen: ScreenProjects, State: state, Width: 120, Height: 40})
-	for _, want := range []string{"layout: legacy", "contract: " + filepath.Join(root, projectcontracts.LegacyRootContractPath), "compatibility: migration available in Structure actions", "Migrate Project Layout"} {
+	for _, want := range []string{"layout: legacy", "contract: " + filepath.Join(root, projectcontracts.LegacyRootContractPath)} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("legacy project structure missing %q:\n%s", want, output)
 		}
 	}
 }
 
-func TestProjectValidateAndRegisterBackendActionsExecute(t *testing.T) {
+func TestProjectValidateAndRefuseRegistration(t *testing.T) {
 	client := newFakePortalClient()
 	detail := fakeProjectRegistrationDetail()
 
@@ -1508,13 +1338,8 @@ func TestProjectValidateAndRegisterBackendActionsExecute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecutePortalAction(register backend) returned error: %v", err)
 	}
-	if registerResult.Status != ActionLifecycleSucceeded ||
-		!strings.Contains(registerResult.Summary, "updated") ||
-		!hasActionField(registerResult.Fields, "Strict", "true") ||
-		client.registerBackendInput.ProjectRef != "portal-project" ||
-		client.registerBackendInput.ProjectRoot != "/tmp/portal-project" ||
-		!client.registerBackendInput.Strict {
-		t.Fatalf("unexpected backend registration result/input: %#v / %#v", registerResult, client.registerBackendInput)
+	if registerResult.Status != ActionLifecycleFailed || client.registerBackendInput.ProjectRef != "" {
+		t.Fatalf("retired registration reached the backend: %#v / %#v", registerResult, client.registerBackendInput)
 	}
 }
 
@@ -1555,35 +1380,7 @@ func TestProjectDiffActionUsesBackendWhenLocalRootUnreadable(t *testing.T) {
 	}
 }
 
-func TestProjectArchiveActionExecutesBackendDryRun(t *testing.T) {
-	client := newFakePortalClient()
-	detail := fakeProjectRegistrationDetail()
-	action := newLegacyProjectArchiveAction(detail, ScreenProjects)
-	if action.State != ActionAvailable || action.Executor.Kind != PortalExecutorProjectArchive || action.Interaction() != ActionInteractionFormRun {
-		t.Fatalf("archive action should be an available backend form action: %#v", action)
-	}
-	action.InputValues["skip_storage_archive"] = "true"
-	action.InputValues["target_path"] = "main/Archive/Projects/portal-project"
-	action.InputValues["reason"] = "portal test"
-
-	result, err := ExecutePortalAction(context.Background(), client, "corr_test", action, true)
-	if err != nil {
-		t.Fatalf("ExecutePortalAction(archive) returned error: %v", err)
-	}
-	if result.Status != ActionLifecycleSucceeded ||
-		!strings.Contains(result.Summary, "planned") ||
-		!hasActionField(result.Fields, "Dry Run", "true") ||
-		!hasActionField(result.Fields, "Storage Archive Skipped", "true") ||
-		client.projectArchiveRef != "portal-project" ||
-		!client.projectArchiveInput.DryRun ||
-		!client.projectArchiveInput.SkipStorageArchive ||
-		client.projectArchiveInput.TargetPath != "main/Archive/Projects/portal-project" ||
-		client.projectArchiveInput.Reason != "portal test" {
-		t.Fatalf("unexpected project archive result/input: %#v / %#v", result, client.projectArchiveInput)
-	}
-}
-
-func TestProjectArchiveInspectAndRestorePlanActionsExecute(t *testing.T) {
+func TestProjectArchiveInspectActionExecutes(t *testing.T) {
 	client := newFakePortalClient()
 	detail := fakeProjectRegistrationDetail()
 	detail.Project.Project.Status = "archived"
@@ -1604,23 +1401,6 @@ func TestProjectArchiveInspectAndRestorePlanActionsExecute(t *testing.T) {
 		t.Fatalf("unexpected archive inspect result/ref: %#v / %s", inspectResult, client.projectArchiveInspectRef)
 	}
 
-	restore := NewProjectRestoreReactivateAction(detail, ScreenProjects)
-	if restore.State != ActionAvailable || restore.Executor.Kind != PortalExecutorProjectArchiveRestore || restore.Interaction() != ActionInteractionFormRun {
-		t.Fatalf("restore plan should be an available backend form action: %#v", restore)
-	}
-	restore.InputValues["to_node"] = "macbook"
-	restoreResult, err := ExecutePortalAction(context.Background(), client, "corr_test", restore, true)
-	if err != nil {
-		t.Fatalf("ExecutePortalAction(archive restore plan) returned error: %v", err)
-	}
-	if restoreResult.Status != ActionLifecycleSucceeded ||
-		client.projectArchiveRestoreRef != "portal-project" ||
-		client.projectArchiveRestoreInput.ToNode != "macbook" ||
-		!client.projectArchiveRestoreInput.DryRun ||
-		!hasActionField(restoreResult.Fields, "Dry Run", "true") ||
-		!hasActionField(restoreResult.Fields, "Step storage", "would_restore") {
-		t.Fatalf("unexpected archive restore plan result/input: %#v / %#v", restoreResult, client.projectArchiveRestoreInput)
-	}
 }
 
 func TestProjectActivationActionDisabledWithoutRegistration(t *testing.T) {
@@ -2284,195 +2064,7 @@ func TestActionInventoryClassifiesGuidedBoxActions(t *testing.T) {
 	result := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenBox, Snapshot{}, SnapshotOptions{BoxResolved: &resolved})
 	inventory := ActionInventoryForScreen(result.State)
 	assertInventoryInteraction(t, inventory, "box.status.inspect", ActionInteractionDirectInspect)
-	assertInventoryInteraction(t, inventory, "box.project.scaffold", ActionInteractionFormRun)
 	assertInventoryInteraction(t, inventory, "box.watch_policy.apply", ActionInteractionFormRun)
-}
-
-func TestProjectsScreenUsesTargetAwareCreateProjectFormWhenBoxIsLoaded(t *testing.T) {
-	root := t.TempDir() + "/LOOM Box"
-	resolved := box.Resolved{RootPath: root, PathSource: "test", Profile: box.ProfileWorkspace, ProfileSource: "test", OwnerNode: "macbook", NodeRole: "workspace"}
-	if _, err := box.Init(box.InitInput{Resolved: resolved}); err != nil {
-		t.Fatalf("box init failed: %v", err)
-	}
-	client := newFakePortalClient()
-	client.noProjects = true
-	result := LoadScreen(context.Background(), client, "corr_test", ScreenProjects, Snapshot{}, SnapshotOptions{BoxResolved: &resolved})
-	action, ok := findPortalAction(ScreenAvailableActions(result.State), "project.scaffold.backend")
-	if !ok {
-		t.Fatalf("projects screen missing main create-project action")
-	}
-	if action.Interaction() != ActionInteractionFormRun || action.Executor.Kind != PortalExecutorProjectScaffoldBackend {
-		t.Fatalf("create-project action not wired as backend form scaffold: %#v", action)
-	}
-	for _, field := range []string{"project_name", "target_node", "preset", "facets", "dry_run", "register_after_create"} {
-		if !hasPortalActionInputField(action, field) {
-			t.Fatalf("create-project action missing input field %q: %#v", field, action.InputFields)
-		}
-	}
-	targetField, ok := portalActionInputField(action, "target_node")
-	if !ok || targetField.Kind != ActionFieldSelect || !containsString(targetField.Options, "main") || !containsString(targetField.Options, "macbook") {
-		t.Fatalf("create-project target node should be a select with main and local options: %#v", targetField)
-	}
-	if _, ok := findPortalAction(ScreenAvailableActions(result.State), "box.project.scaffold"); ok {
-		t.Fatalf("projects screen should not expose local Box project scaffold action")
-	}
-}
-
-func TestProjectsScreenCanCreateProjectThroughSelectedNode(t *testing.T) {
-	client := newFakePortalClient()
-	result := LoadScreen(context.Background(), client, "corr_test", ScreenProjects, Snapshot{}, SnapshotOptions{})
-	action, ok := findPortalAction(ScreenAvailableActions(result.State), "project.scaffold.backend")
-	if !ok {
-		t.Fatalf("projects screen missing backend project scaffold action")
-	}
-	if action.Label != "Create Project" || action.TargetLabel != "select node" {
-		t.Fatalf("create-project action should read as a target-aware project flow: %#v", action)
-	}
-	if action.Interaction() != ActionInteractionFormRun || action.Executor.Kind != PortalExecutorProjectScaffoldBackend {
-		t.Fatalf("backend create-project action not wired as form scaffold: %#v", action)
-	}
-	action.InputValues["project_name"] = "Remote Main Project"
-	action.InputValues["target_node"] = "main"
-	action.InputValues["preset"] = projectcontracts.PresetAutomation
-	action.InputValues["facets"] = "notes,scripts"
-	outcome, err := ExecutePortalAction(context.Background(), client, "corr_test", action, true)
-	if err != nil {
-		t.Fatalf("execute backend scaffold returned error: %v", err)
-	}
-	if outcome.Status != ActionLifecycleSucceeded ||
-		!strings.Contains(outcome.Summary, "created and registered on main under loom-box/Projects") ||
-		!hasActionField(outcome.Fields, "Target Node", "main") ||
-		!hasActionField(outcome.Fields, "Capability Prefix", "main@remote-main-project") ||
-		!hasActionField(outcome.Fields, "Project Path", "/home/loomadmin/loom-box/Projects/remote-main-project") ||
-		!hasActionField(outcome.Fields, "Preset", projectcontracts.PresetAutomation) ||
-		!hasActionField(outcome.Fields, "Facets", "notes, scripts") ||
-		!hasActionField(outcome.Fields, "Registration", "registered") ||
-		!hasActionField(outcome.Fields, "Revision", "1") ||
-		!hasActionField(outcome.Fields, "Registered Root", "/home/loomadmin/loom-box/Projects/remote-main-project") ||
-		!hasActionFieldLabel(outcome.Fields, "Next Steps") {
-		t.Fatalf("unexpected backend scaffold outcome: %#v", outcome)
-	}
-	if client.scaffoldProjectInput.Directory != "" {
-		t.Fatalf("backend scaffold action should let backend resolve Box directory, got %q", client.scaffoldProjectInput.Directory)
-	}
-	if client.scaffoldProjectInput.Preset != projectcontracts.PresetAutomation || client.scaffoldProjectInput.OwnerNode != "main" {
-		t.Fatalf("unexpected backend scaffold input: %#v", client.scaffoldProjectInput)
-	}
-	if got := strings.Join(client.scaffoldProjectInput.Facets, ","); got != "notes,scripts" {
-		t.Fatalf("unexpected backend scaffold facets: %#v", client.scaffoldProjectInput.Facets)
-	}
-	if client.registerBackendInput.ProjectRef != "remote-main-project" ||
-		client.registerBackendInput.ProjectRoot != "/home/loomadmin/loom-box/Projects/remote-main-project" {
-		t.Fatalf("backend scaffold should register generated contract, got %#v", client.registerBackendInput)
-	}
-}
-
-func TestProjectsScreenCanCreateLocalBoxProjectFromSameAction(t *testing.T) {
-	root := t.TempDir() + "/LOOM Box"
-	resolved := box.Resolved{RootPath: root, PathSource: "test", Profile: box.ProfileWorkspace, ProfileSource: "test", OwnerNode: "macbook", NodeRole: "workspace"}
-	if _, err := box.Init(box.InitInput{Resolved: resolved}); err != nil {
-		t.Fatalf("box init failed: %v", err)
-	}
-	client := newFakePortalClient()
-	result := LoadScreen(context.Background(), client, "corr_test", ScreenProjects, Snapshot{}, SnapshotOptions{BoxResolved: &resolved})
-	action, ok := findPortalAction(ScreenAvailableActions(result.State), "project.scaffold.backend")
-	if !ok {
-		t.Fatalf("projects screen missing create-project action")
-	}
-	action.InputValues["project_name"] = "Local Mac Project"
-	action.InputValues["target_node"] = "macbook"
-	action.InputValues["preset"] = projectcontracts.PresetResearch
-	action.InputValues["facets"] = "notes,backup_policy"
-	outcome, err := ExecutePortalAction(context.Background(), client, "corr_test", action, true)
-	if err != nil {
-		t.Fatalf("execute local scaffold returned error: %v", err)
-	}
-	if outcome.Status != ActionLifecycleSucceeded ||
-		!strings.Contains(outcome.Summary, "macbook under loom-box/Projects") ||
-		!hasActionField(outcome.Fields, "Target Node", "macbook") ||
-		!hasActionField(outcome.Fields, "Capability Prefix", "macbook@local-mac-project") ||
-		!hasActionField(outcome.Fields, "Project Path", filepath.Join(root, "Projects", "local-mac-project")) {
-		t.Fatalf("unexpected local scaffold outcome: %#v", outcome)
-	}
-	if _, err := os.Stat(filepath.Join(root, "Projects", "local-mac-project", filepath.FromSlash(projectcontracts.CanonicalRootContractPath))); err != nil {
-		t.Fatalf("local project scaffold was not written: %v", err)
-	}
-	if client.scaffoldProjectInput.Name != "" {
-		t.Fatalf("local node scaffold should not call backend scaffold: %#v", client.scaffoldProjectInput)
-	}
-	if client.registerBackendInput.ProjectRef != "" || client.registerBackendInput.ProjectRoot != "" {
-		t.Fatalf("local node scaffold should not register through backend: %#v", client.registerBackendInput)
-	}
-}
-
-func TestProjectsScreenDryRunCreateDoesNotRegisterProject(t *testing.T) {
-	client := newFakePortalClient()
-	result := LoadScreen(context.Background(), client, "corr_test", ScreenProjects, Snapshot{}, SnapshotOptions{})
-	action, ok := findPortalAction(ScreenAvailableActions(result.State), "project.scaffold.backend")
-	if !ok {
-		t.Fatalf("projects screen missing backend project scaffold action")
-	}
-	action.InputValues["project_name"] = "Dry Run Main Project"
-	action.InputValues["target_node"] = "main"
-	action.InputValues["dry_run"] = "true"
-	outcome, err := ExecutePortalAction(context.Background(), client, "corr_test", action, true)
-	if err != nil {
-		t.Fatalf("execute dry-run backend scaffold returned error: %v", err)
-	}
-	if outcome.Status != ActionLifecycleSucceeded ||
-		!strings.Contains(outcome.Summary, "planned on main under loom-box/Projects") ||
-		!hasActionField(outcome.Fields, "Registration", "skipped_dry_run") {
-		t.Fatalf("unexpected dry-run backend scaffold outcome: %#v", outcome)
-	}
-	if client.registerBackendInput.ProjectRef != "" || client.registerBackendInput.ProjectRoot != "" {
-		t.Fatalf("dry-run scaffold should not register through backend: %#v", client.registerBackendInput)
-	}
-}
-
-func TestProjectScaffoldCleanupPortalAction(t *testing.T) {
-	dir := t.TempDir()
-	scaffold, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
-		Name:      "Portal Cleanup",
-		OwnerNode: "main",
-		Directory: dir,
-		Facets:    []string{"scripts"},
-	})
-	if err != nil {
-		t.Fatalf("scaffold project: %v", err)
-	}
-	detail := projects.ProjectRegistrationDetail{
-		Project: projects.ProjectDetail{Project: projects.Project{
-			ProjectID: "proj_portal_cleanup",
-			Slug:      scaffold.Slug,
-			Name:      scaffold.Name,
-			Status:    "active",
-		}},
-		Registration: &projects.ProjectContractRegistration{ProjectRoot: scaffold.ProjectRoot},
-	}
-	action := NewProjectScaffoldCleanupAction(detail, ScreenProjects)
-	action.InputValues["dry_run"] = "true"
-	outcome, err := ExecutePortalAction(context.Background(), newFakePortalClient(), "corr_test", action, true)
-	if err != nil {
-		t.Fatalf("execute cleanup dry-run returned error: %v", err)
-	}
-	if outcome.Status != ActionLifecycleSucceeded || !hasActionField(outcome.Fields, "Dry Run", "true") || !hasActionField(outcome.Fields, "Planned Remove", "1") {
-		t.Fatalf("unexpected cleanup dry-run outcome: %#v", outcome)
-	}
-	if _, err := os.Stat(filepath.Join(scaffold.ProjectRoot, "scripts", "hello_world")); err != nil {
-		t.Fatalf("dry-run should leave scaffold package in place: %v", err)
-	}
-
-	action.InputValues["dry_run"] = "false"
-	outcome, err = ExecutePortalAction(context.Background(), newFakePortalClient(), "corr_test", action, true)
-	if err != nil {
-		t.Fatalf("execute cleanup returned error: %v", err)
-	}
-	if outcome.Status != ActionLifecycleSucceeded || !hasActionField(outcome.Fields, "Removed", "1") {
-		t.Fatalf("unexpected cleanup outcome: %#v", outcome)
-	}
-	if _, err := os.Stat(filepath.Join(scaffold.ProjectRoot, "scripts", "hello_world")); !os.IsNotExist(err) {
-		t.Fatalf("expected scaffold package to be removed, stat err=%v", err)
-	}
 }
 
 func TestRenderPortalActionPanels(t *testing.T) {
@@ -2668,55 +2260,10 @@ func TestPortalSearchIsCategorizedAndHidesRawEntries(t *testing.T) {
 	}
 }
 
-func TestPortalSearchUsesScopedLiveRecords(t *testing.T) {
-	result := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenCapabilities, Snapshot{})
-	if result.Err != nil {
-		t.Fatalf("LoadScreen returned unexpected error: %v", result.Err)
-	}
-
-	defaultResults := SearchPortal(actions.DefaultRegistry(), result.State, "read system", 20)
-	for _, result := range defaultResults {
-		if result.Category == "capability" {
-			t.Fatalf("default search should not return capability records: %#v", defaultResults)
-		}
-	}
-
-	results := SearchPortal(actions.DefaultRegistry(), result.State, "#capabilities main@system.status", 20)
-	foundCapability := false
-	for _, result := range results {
-		if result.Category == "capability" && result.Title == "main@system.status.read" && result.Action.Executor.Kind == PortalExecutorCapabilityInspect {
-			foundCapability = true
-			break
-		}
-	}
-	if !foundCapability {
-		t.Fatalf("live capability record missing from search: %#v", results)
-	}
-
-	results = SearchPortal(actions.DefaultRegistry(), result.State, "#capabilities main@", 20)
-	foundProvider := false
-	for _, result := range results {
-		if result.Category == "provider" && result.Title == "main@system" && result.Action.Executor.Kind == PortalExecutorProviderInspect {
-			foundProvider = true
-			break
-		}
-	}
-	if !foundProvider {
-		t.Fatalf("live provider scoped result missing from search: %#v", results)
-	}
-
-	output := RenderPortalSearch(testMode(), "#capabilities main@", results)
-	for _, want := range []string{"Capability Search", "[provider]", "main@system"} {
-		if !strings.Contains(output, want) {
-			t.Fatalf("dynamic search output missing %q:\n%s", want, output)
-		}
-	}
-}
-
 func TestPortalScopedSearchSuggestsScopesBeforeSpace(t *testing.T) {
 	state := ScreenStateFromSnapshot(ScreenHome, fakeSnapshot())
 	results := SearchPortal(actions.DefaultRegistry(), state, "#", 20)
-	for _, want := range []string{"#doctor", "#capabilities", "#storage", "#database", "#workers", "#automation", "#jobs", "#nodes"} {
+	for _, want := range []string{"#doctor", "#projects", "#storage", "#database", "#workers", "#automation", "#jobs", "#nodes"} {
 		found := false
 		for _, result := range results {
 			if result.Category == "scope" && result.Title == want {
@@ -2736,16 +2283,6 @@ func TestPortalScopedSearchSuggestsScopesBeforeSpace(t *testing.T) {
 		}
 	}
 
-	results = SearchPortal(actions.DefaultRegistry(), state, "#capa", 20)
-	if len(results) != 1 || results[0].Title != "#capabilities" {
-		t.Fatalf("#capa results = %#v, want only #capabilities", results)
-	}
-
-	results = SearchPortal(actions.DefaultRegistry(), state, "#capability", 20)
-	if len(results) != 1 || results[0].Title != "#capabilities" {
-		t.Fatalf("#capability results = %#v, want #capabilities scope suggestion until space", results)
-	}
-
 	results = SearchPortal(actions.DefaultRegistry(), state, "#arch", 20)
 	if len(results) != 1 || results[0].Title != "#storage" || !strings.Contains(results[0].Description, "archives") {
 		t.Fatalf("#arch results = %#v, want #storage alias with archive filter hint", results)
@@ -2758,18 +2295,18 @@ func TestPortalScopedSearchSuggestsScopesBeforeSpace(t *testing.T) {
 }
 
 func TestCommandModeParserAliasesAndClassifier(t *testing.T) {
-	parsed := ParseCommandInput(`$ loom inspect capability "main@system.status.read"`)
+	parsed := ParseCommandInput(`$ loom inspect worker "main.worker_selfcheck"`)
 	if parsed.Error != "" {
 		t.Fatalf("parse error = %s", parsed.Error)
 	}
-	if got := strings.Join(parsed.CanonicalTokens, " "); got != "capability inspect main@system.status.read" {
+	if got := strings.Join(parsed.CanonicalTokens, " "); got != "worker inspect main.worker_selfcheck" {
 		t.Fatalf("canonical = %q", got)
 	}
-	if parsed.AliasApplied != "inspect capability" {
+	if parsed.AliasApplied != "inspect worker" {
 		t.Fatalf("alias = %q", parsed.AliasApplied)
 	}
 
-	jsonParsed := ParseCommandInput(`$ capability call main@system.status.read '{"include":true}'`)
+	jsonParsed := ParseCommandInput(`$ communication enqueue example '{"include":true}'`)
 	if jsonParsed.Error != "" {
 		t.Fatalf("quoted JSON parse error = %s", jsonParsed.Error)
 	}
@@ -2798,36 +2335,36 @@ func TestCommandModeParserAliasesAndClassifier(t *testing.T) {
 func TestRenderCommandPalettePreviewAndCompletions(t *testing.T) {
 	state := CommandModeState{
 		Active:  true,
-		Input:   "$ list capabilities",
-		Preview: BuildCommandPreview("$ list capabilities"),
+		Input:   "$ list workers",
+		Preview: BuildCommandPreview("$ list workers"),
 		Suggestions: []CommandSuggestion{{
-			Label:      "capabilities",
+			Label:      "workers",
 			Kind:       "command",
-			InsertText: "capabilities",
+			InsertText: "workers",
 		}},
 		CompletionOpen: true,
 	}
 	output := RenderCommandPalette(testMode(), state, 100, 40)
-	for _, want := range []string{"LOOM Command", "Canonical: loom capabilities list", "Classification: inspect", "Completions", "capabilities"} {
+	for _, want := range []string{"LOOM Command", "Canonical: loom workers list", "Classification: inspect", "Completions", "workers"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("command palette missing %q:\n%s", want, output)
 		}
 	}
 
-	if got := applyCommandSuggestion("$ cap", CommandSuggestion{InsertText: "capabilities", ReplacementStart: 0, ReplacementEnd: len("$ cap")}); got != "$ capabilities" {
+	if got := applyCommandSuggestion("$ wor", CommandSuggestion{InsertText: "workers", ReplacementStart: 0, ReplacementEnd: len("$ wor")}); got != "$ workers" {
 		t.Fatalf("alias/full replacement should preserve command prefix, got %q", got)
 	}
 }
 
 func TestCommandCompletionSubcommandsAndLiveRefs(t *testing.T) {
-	capabilitySuggestions := CompleteCommand(context.Background(), newFakePortalClient(), "corr_test", "$ cap", len("$ cap"))
-	if !hasCommandSuggestion(capabilitySuggestions, "capabilities") {
-		t.Fatalf("missing capabilities root suggestion: %#v", capabilitySuggestions)
+	workerSuggestions := CompleteCommand(context.Background(), newFakePortalClient(), "corr_test", "$ wor", len("$ wor"))
+	if !hasCommandSuggestion(workerSuggestions, "workers") {
+		t.Fatalf("missing workers root suggestion: %#v", workerSuggestions)
 	}
 
-	subcommands := CompleteCommand(context.Background(), newFakePortalClient(), "corr_test", "$ capabilities ", len("$ capabilities "))
-	if !hasCommandSuggestion(subcommands, "list") || !hasCommandSuggestion(subcommands, "search") {
-		t.Fatalf("missing capabilities subcommands: %#v", subcommands)
+	subcommands := CompleteCommand(context.Background(), newFakePortalClient(), "corr_test", "$ workers ", len("$ workers "))
+	if !hasCommandSuggestion(subcommands, "list") {
+		t.Fatalf("missing workers subcommands: %#v", subcommands)
 	}
 
 	flags := CompleteCommand(context.Background(), newFakePortalClient(), "corr_test", "$ worker run main.worker_selfcheck --", len("$ worker run main.worker_selfcheck --"))
@@ -2835,9 +2372,41 @@ func TestCommandCompletionSubcommandsAndLiveRefs(t *testing.T) {
 		t.Fatalf("missing worker run flags: %#v", flags)
 	}
 
-	liveRefs := CompleteCommand(context.Background(), newFakePortalClient(), "corr_test", "$ capability inspect main@", len("$ capability inspect main@"))
-	if !hasCommandSuggestion(liveRefs, "main@system.status.read") {
-		t.Fatalf("missing live capability ref: %#v", liveRefs)
+	liveRefs := CompleteCommand(context.Background(), newFakePortalClient(), "corr_test", "$ worker inspect main.", len("$ worker inspect main."))
+	if !hasCommandSuggestion(liveRefs, "main.worker_selfcheck") {
+		t.Fatalf("missing live worker ref: %#v", liveRefs)
+	}
+}
+
+func TestJobHistoryPortalCompletion(t *testing.T) {
+	client := newFakePortalClient()
+	client.workersOverride = []workers.WorkerListItem{
+		{WorkerKind: workers.KindJobRunner, WorkerKey: "main.job_runner"},
+		{WorkerKind: workers.KindJobSweeper, WorkerKey: "main.job_sweeper"},
+	}
+	for _, test := range []struct {
+		input     string
+		want, old []string
+	}{
+		{"$ job ", []string{"inspect", "logs", "outputs", "events"}, []string{"cancel", "retry"}},
+		{"$ jobs ", []string{"list", "queue", "failures", "status"}, []string{"run"}},
+		{"$ job logs job_", []string{"job_recent"}, nil},
+		{"$ worker inspect main.job_", []string{"main.job_runner", "main.job_sweeper"}, nil},
+		{"$ worker run main.job_", []string{"main.job_sweeper"}, []string{"main.job_runner"}},
+	} {
+		t.Run(test.input, func(t *testing.T) {
+			suggestions := CompleteCommand(t.Context(), client, "corr_test", test.input, len(test.input))
+			for _, name := range test.want {
+				if !hasCommandSuggestion(suggestions, name) {
+					t.Errorf("missing %q: %#v", name, suggestions)
+				}
+			}
+			for _, name := range test.old {
+				if hasCommandSuggestion(suggestions, name) {
+					t.Errorf("completion offers retired action %q: %#v", name, suggestions)
+				}
+			}
+		})
 	}
 }
 
@@ -2916,14 +2485,14 @@ func TestRunExitAfterRenderCommandHooks(t *testing.T) {
 		CommandRunner:       fakeCommandRunner{},
 		CorrelationID:       "corr_test",
 		Out:                 &out,
-		CommandPreviewInput: "$ list capabilities",
+		CommandPreviewInput: "$ list workers",
 		ExitAfterRender:     true,
 		Registry:            actions.DefaultRegistry(),
 	})
 	if err != nil {
 		t.Fatalf("command preview hook returned error: %v", err)
 	}
-	if !strings.Contains(out.String(), "Command Preview") || !strings.Contains(out.String(), "loom capabilities list") {
+	if !strings.Contains(out.String(), "Command Preview") || !strings.Contains(out.String(), "loom workers list") {
 		t.Fatalf("preview output missing command details:\n%s", out.String())
 	}
 
@@ -2952,14 +2521,14 @@ func TestRunExitAfterRenderCommandHooks(t *testing.T) {
 		CommandRunner:        fakeCommandRunner{},
 		CorrelationID:        "corr_test",
 		Out:                  &out,
-		CommandCompleteInput: "$ cap",
+		CommandCompleteInput: "$ wor",
 		ExitAfterRender:      true,
 		Registry:             actions.DefaultRegistry(),
 	})
 	if err != nil {
 		t.Fatalf("command complete hook returned error: %v", err)
 	}
-	if !strings.Contains(out.String(), "Completions") || !strings.Contains(out.String(), "capabilities") {
+	if !strings.Contains(out.String(), "Completions") || !strings.Contains(out.String(), "workers") {
 		t.Fatalf("completion output missing suggestions:\n%s", out.String())
 	}
 
@@ -2970,14 +2539,14 @@ func TestRunExitAfterRenderCommandHooks(t *testing.T) {
 		CommandRunner:   fakeCommandRunner{},
 		CorrelationID:   "corr_test",
 		Out:             &out,
-		SearchQuery:     "$ list capabilities",
+		SearchQuery:     "$ list workers",
 		ExitAfterRender: true,
 		Registry:        actions.DefaultRegistry(),
 	})
 	if err != nil {
 		t.Fatalf("command search hook returned error: %v", err)
 	}
-	if !strings.Contains(out.String(), "LOOM Command") || !strings.Contains(out.String(), "Canonical: loom capabilities list") {
+	if !strings.Contains(out.String(), "LOOM Command") || !strings.Contains(out.String(), "Canonical: loom workers list") {
 		t.Fatalf("command search output missing command palette:\n%s", out.String())
 	}
 }
@@ -3125,22 +2694,8 @@ func TestSlice07DomainRowsExposePortalActions(t *testing.T) {
 			screen: ScreenAutomations,
 			want: []string{
 				"automation.schedule.schedule_test.inspect",
-				"automation.schedule.schedule_test.fire_now",
-				"automation.schedule.schedule_test.pause",
 				"automation.direct_endpoint.direct_event_endpoint_test.inspect",
-				"automation.direct_endpoint.direct_event_endpoint_test.test",
 				"automation.invocation.invocation_recent.inspect",
-			},
-		},
-		{
-			name:   "capabilities",
-			screen: ScreenCapabilities,
-			want: []string{
-				"capability.provider.provider_test.inspect",
-				"capability.provider.provider_test.health",
-				"capability.endpoint.capability_endpoint_test.inspect",
-				"capability.endpoint.capability_endpoint_test.usage_docs",
-				"capability.endpoint.main_system_status_read.call",
 			},
 		},
 		{
@@ -3150,8 +2705,8 @@ func TestSlice07DomainRowsExposePortalActions(t *testing.T) {
 				"job.job_recent.inspect",
 				"job.job_recent.logs",
 				"job.job_recent.outputs",
-				"job.job_queued.cancel",
-				"job.job_failed.retry",
+				"job.job_queued.inspect",
+				"job.job_failed.attention.acknowledge",
 			},
 		},
 		{
@@ -3223,7 +2778,6 @@ func TestArchivedProjectQuarantineSuppressesAutomationActions(t *testing.T) {
 	}
 
 	actions := ScreenActions(state)
-	assertNoPortalActionExecutors(t, actions, PortalExecutorScheduleFireNow, PortalExecutorSchedulePause, PortalExecutorScheduleResume)
 	for _, forbidden := range []string{"Fire Schedule Now", "Pause Schedule", "Resume Schedule", "Test Direct Event Endpoint"} {
 		if hasPortalActionLabel(actions, forbidden) {
 			t.Fatalf("archived automation actions exposed %q in %#v", forbidden, portalActionLabels(actions))
@@ -3325,8 +2879,8 @@ func TestStaleProjectRefsSuppressAutomationActions(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing active schedule in %#v", selectableRecordRefs(items))
 	}
-	if !hasPortalActionLabel(activeSchedule.RelatedActions, "Fire Schedule Now") {
-		t.Fatalf("active schedule lost runtime actions: %#v", portalActionLabels(activeSchedule.RelatedActions))
+	if len(activeSchedule.RelatedActions) != 0 {
+		t.Fatalf("historical schedule exposed runtime actions: %#v", portalActionLabels(activeSchedule.RelatedActions))
 	}
 	staleEndpoint, ok := findRecordItem(items, "direct_event_endpoint", "endpoint_stale")
 	if !ok {
@@ -3339,122 +2893,59 @@ func TestStaleProjectRefsSuppressAutomationActions(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing active endpoint in %#v", selectableRecordRefs(items))
 	}
-	if !hasPortalActionLabel(activeEndpoint.RelatedActions, "Test Direct Event Endpoint") {
-		t.Fatalf("active endpoint lost test action: %#v", portalActionLabels(activeEndpoint.RelatedActions))
+	if activeEndpoint.PrimaryAction == nil || activeEndpoint.PrimaryAction.Label != "Inspect Direct Event Endpoint" || len(activeEndpoint.RelatedActions) != 0 {
+		t.Fatalf("historical endpoint should offer inspection only: %+v", activeEndpoint)
 	}
 }
 
-func TestArchivedProjectQuarantineSuppressesCapabilityInvokeActions(t *testing.T) {
-	project := fakeArchivedPortalProject()
-	state := NewScreenState(ScreenCapabilities)
-	state.Data.Capabilities = CapabilitiesData{
-		ArchivedProjects: []projects.Project{project},
-		Explorer: CapabilityExplorerState{
-			Level:            CapabilityExplorerCapabilities,
-			SelectedScope:    "main",
-			SelectedProvider: "main@portal-project",
-			ExpandedRef:      "main@portal-project.curl_url",
-		},
-		Providers: []capabilities.ProviderListItem{{
-			Provider: capabilities.Provider{
-				ProviderID:     "provider_archived",
-				ProviderKey:    "portal-project",
-				CompactAddress: "main@portal-project",
-				DisplayName:    "Portal Project",
-				ScopeID:        project.ProjectScopeID,
-				Status:         capabilities.ProviderStatusActive,
-			},
-		}},
-		Capabilities: []capabilities.CapabilityListItem{{
-			CapabilityEndpoint: capabilities.CapabilityEndpoint{
-				CapabilityEndpointID:        "capability_archived",
-				ProviderID:                  "provider_archived",
-				CompactAddress:              "main@portal-project.curl_url",
-				EndpointName:                "curl_url",
-				Form:                        capabilities.CapabilityFormCommand,
-				RiskLevel:                   capabilities.RiskLevelLow,
-				ExecutionAuthorizationLevel: 2,
-				Status:                      capabilities.EndpointStatusActive,
-			},
-			ProviderAddress: "main@portal-project",
-			ProviderKey:     "portal-project",
-			ProviderHealth:  capabilities.HealthStatusOK,
-			ClassName:       "curl_url",
-			DisplayName:     "Curl URL",
-		}},
-	}
-
-	actions := ScreenActions(state)
-	assertNoPortalActionExecutors(t, actions, PortalExecutorCapabilityCall)
-	if hasPortalActionLabel(actions, "Invoke Capability") {
-		t.Fatalf("archived capability actions exposed invoke in %#v", portalActionLabels(actions))
-	}
-	if !hasPortalActionLabel(actions, "Inspect Capability") || !hasPortalActionLabel(actions, "View Usage Docs") {
-		t.Fatalf("archived capability should keep inspect/docs actions: %#v", portalActionLabels(actions))
-	}
-	for _, item := range ScreenRecordItems(state) {
-		for _, action := range item.RelatedActions {
-			if action.Executor.Kind == PortalExecutorCapabilityCall || action.Label == "Invoke Capability" {
-				t.Fatalf("archived capability record exposed invoke action: %#v", action)
-			}
-		}
-	}
-}
-
-func TestArchivedProjectQuarantineSuppressesJobRunActions(t *testing.T) {
-	project := fakeArchivedPortalProject()
-	scopeID := project.ProjectScopeID
-	targetKind := "project"
-	state := NewScreenState(ScreenJobs)
+func TestPortalJobsKeepHistoryAndDropExecutionActions(t *testing.T) {
+	runner := workers.WorkerListItem{WorkerKind: workers.KindJobRunner, WorkerKey: "main.job_runner", Enabled: true}
+	sweeper := workers.WorkerListItem{WorkerKind: workers.KindJobSweeper, WorkerKey: "main.job_sweeper", Enabled: true}
+	workerRows := []workers.WorkerListItem{runner, sweeper}
+	state := NewScreenState(ScreenJobs).ToggleRawDetails()
 	state.Data.Jobs = JobsData{
-		ArchivedProjects: []projects.Project{project},
-		Jobs: []jobs.Job{{
-			JobID:      "job_archived_running",
-			JobType:    "script",
-			Status:     jobs.StatusRunning,
-			ScopeID:    &scopeID,
-			TargetKind: &targetKind,
-			TargetID:   &project.ProjectID,
-		}},
-		QueuedJobs: []jobs.Job{{
-			JobID:      "job_archived_queued",
-			JobType:    "script",
-			Status:     jobs.StatusQueued,
-			ScopeID:    &scopeID,
-			TargetKind: &targetKind,
-			TargetID:   &project.ProjectID,
-		}},
-		FailedJobs: []jobs.Job{{
-			JobID:        "job_archived_failed",
-			JobType:      "script",
-			Status:       jobs.StatusFailed,
-			ScopeID:      &scopeID,
-			TargetKind:   &targetKind,
-			TargetID:     &project.ProjectID,
-			AttemptCount: 1,
-			MaxAttempts:  2,
-		}},
+		Jobs:       []jobs.Job{{JobID: "job_recent", JobType: jobs.TypeScriptRun, Status: jobs.StatusCompleted}},
+		QueuedJobs: []jobs.Job{{JobID: "job_queued", JobType: jobs.TypeScriptRun, Status: jobs.StatusQueued}},
+		FailedJobs: []jobs.Job{{JobID: "job_failed", JobType: jobs.TypeWorkflowRun, Status: jobs.StatusFailed}},
+		Workers:    workerRows,
 	}
 
-	actions := ScreenActions(state)
-	for _, action := range actions {
-		switch action.Executor.Kind {
-		case PortalExecutorJobRetry, PortalExecutorJobCancel:
-			if strings.Contains(action.TargetRef, "job_archived") {
-				t.Fatalf("archived job action exposed %s for %s", action.Executor.Kind, action.TargetRef)
+	for _, record := range []struct{ kind, ref string }{
+		{"job", "job_recent"}, {"queued_job", "job_queued"}, {"failed_job", "job_failed"},
+	} {
+		item, ok := findRecordItem(ScreenRecordItems(state), record.kind, record.ref)
+		if !ok || item.PrimaryAction == nil || item.PrimaryAction.Executor.Kind != PortalExecutorJobInspect {
+			t.Fatalf("missing history inspection for %s: %#v", record.ref, item)
+		}
+		for _, kind := range []string{PortalExecutorJobLogsInspect, PortalExecutorJobOutputsInspect} {
+			if action := findRelatedAction(item, kind); action.ID == "" {
+				t.Errorf("job %s is missing %s: %#v", record.ref, kind, item.RelatedActions)
 			}
 		}
+		assertNoPortalActionExecutors(t, item.RelatedActions, "job.retry", "job.cancel")
 	}
-	for _, item := range ScreenRecordItems(state) {
-		for _, action := range item.RelatedActions {
-			switch action.Executor.Kind {
-			case PortalExecutorJobRetry, PortalExecutorJobCancel:
-				t.Fatalf("archived job record %s exposed related action %#v", item.RecordRef, action)
+
+	background := NewScreenState(ScreenBackground)
+	background.Data.Background.Workers = workerRows
+	for _, screen := range []ScreenState{state, background} {
+		available := ScreenActions(screen)
+		assertNoPortalActionExecutors(t, available, "job.retry", "job.cancel")
+		for _, action := range available {
+			if action.Executor.Kind == PortalExecutorWorkerRunOnce && action.Executor.Target == runner.WorkerKey {
+				t.Errorf("%s offers retired runner: %#v", screen.Screen, action)
 			}
 		}
+		if !hasPortalActionLabel(available, "Run Job Sweeper Once") {
+			t.Errorf("%s is missing the sweeper: %#v", screen.Screen, portalActionLabels(available))
+		}
 	}
-	if !hasPortalActionLabel(actions, "Inspect Job Logs") || !hasPortalActionLabel(actions, "Inspect Job Outputs") {
-		t.Fatalf("archived jobs should keep inspect logs/outputs actions: %#v", portalActionLabels(actions))
+	item, ok := findRecordItem(ScreenRecordItems(background), "worker", runner.WorkerKey)
+	if !ok || item.PrimaryAction == nil || item.PrimaryAction.Executor.Kind != PortalExecutorWorkerInspect || findRelatedAction(item, PortalExecutorWorkerRunsInspect).ID == "" {
+		t.Fatalf("missing inspection for retired runner: %#v", item)
+	}
+	assertNoPortalActionExecutors(t, item.RelatedActions, PortalExecutorWorkerRunOnce)
+	if _, ok := actions.DefaultRegistry().Get("worker.job_runner.run_once"); ok {
+		t.Fatal("the global action registry still offers the retired runner")
 	}
 }
 
@@ -3547,88 +3038,11 @@ func TestExecutePortalActionRunsAutomationDomainActions(t *testing.T) {
 		t.Fatalf("schedule inspect mismatch: ref=%s result=%#v", client.scheduleRef, inspect)
 	}
 
-	fire, err := ExecutePortalAction(context.Background(), client, "corr_test", NewScheduleFireNowAction(schedule, ScreenAutomations), true)
-	if err != nil {
-		t.Fatalf("schedule fire returned error: %v", err)
-	}
-	if client.fireScheduleRef != "schedule_test" || resultFieldValue(fire, "Fire") != "schedule_fire_portal" {
-		t.Fatalf("schedule fire mismatch: ref=%s result=%#v", client.fireScheduleRef, fire)
-	}
-	if !client.fireScheduleInput.DispatchNow {
-		t.Fatal("schedule fire portal action did not request immediate dispatch")
-	}
-
-	pause, err := ExecutePortalAction(context.Background(), client, "corr_test", NewSchedulePauseAction(schedule, ScreenAutomations), true)
-	if err != nil {
-		t.Fatalf("schedule pause returned error: %v", err)
-	}
-	if client.pauseScheduleRef != "schedule_test" || resultFieldValue(pause, "Status") != automation.ScheduleStatusPaused {
-		t.Fatalf("schedule pause mismatch: ref=%s result=%#v", client.pauseScheduleRef, pause)
-	}
-
-	resumeAction := NewScheduleResumeAction(automation.Schedule{ScheduleID: "schedule_test", Status: automation.ScheduleStatusPaused}, ScreenAutomations)
-	resume, err := ExecutePortalAction(context.Background(), client, "corr_test", resumeAction, true)
-	if err != nil {
-		t.Fatalf("schedule resume returned error: %v", err)
-	}
-	if client.resumeScheduleRef != "schedule_test" || resultFieldValue(resume, "Status") != automation.ScheduleStatusActive {
-		t.Fatalf("schedule resume mismatch: ref=%s result=%#v", client.resumeScheduleRef, resume)
-	}
-}
-
-func TestExecutePortalActionRunsCapabilityDomainActions(t *testing.T) {
-	client := newFakePortalClient()
-	capability := capabilities.CapabilityListItem{
-		CapabilityEndpoint: capabilities.CapabilityEndpoint{
-			CapabilityEndpointID:        "capability_endpoint_test",
-			CompactAddress:              "main@system.status.read",
-			Form:                        "query",
-			RiskLevel:                   "low",
-			ExecutionAuthorizationLevel: 1,
-			Status:                      "active",
-		},
-		DisplayName: "Read System Status",
-	}
-	provider := capabilities.ProviderListItem{Provider: capabilities.Provider{ProviderID: "provider_test", ProviderKey: "system", CompactAddress: "main@system", DisplayName: "System", Status: "active"}}
-
-	health, err := ExecutePortalAction(context.Background(), client, "corr_test", NewProviderHealthAction(provider, ScreenCapabilities), true)
-	if err != nil {
-		t.Fatalf("provider health returned error: %v", err)
-	}
-	if client.providerHealthRef != "provider_test" || resultFieldValue(health, "Health") != "healthy" {
-		t.Fatalf("provider health mismatch: ref=%s result=%#v", client.providerHealthRef, health)
-	}
-
-	docs, err := ExecutePortalAction(context.Background(), client, "corr_test", NewCapabilityUsageDocsAction(capability, ScreenCapabilities), true)
-	if err != nil {
-		t.Fatalf("usage docs returned error: %v", err)
-	}
-	if client.usageDocsRef != "capability_endpoint_test" || resultFieldValue(docs, "Documents") != "1" {
-		t.Fatalf("usage docs mismatch: ref=%s result=%#v", client.usageDocsRef, docs)
-	}
-
-	callAction := NewCapabilityCallAction(capability, ScreenCapabilities)
-	callAction.InputValues["input_json"] = `{"format":"short"}`
-	call, err := ExecutePortalAction(context.Background(), client, "corr_test", callAction, true)
-	if err != nil {
-		t.Fatalf("capability call returned error: %v", err)
-	}
-	if client.callCapability.Target != "main@system.status.read" || resultFieldValue(call, "Capability Call") != "capability_call_portal" {
-		t.Fatalf("capability call mismatch: input=%#v result=%#v", client.callCapability, call)
-	}
-
-	unsafe := capability
-	unsafe.CapabilityEndpoint.RiskLevel = "destructive"
-	unsafeAction := NewCapabilityCallAction(unsafe, ScreenCapabilities)
-	if !unsafeAction.Disabled() || !strings.Contains(unsafeAction.DisabledReason, "risk") {
-		t.Fatalf("unsafe capability call should be disabled: %#v", unsafeAction)
-	}
 }
 
 func TestExecutePortalActionRunsJobAndNodeDomainActions(t *testing.T) {
 	client := newFakePortalClient()
 	failedJob := jobs.Job{JobID: "job_failed", JobType: "script", Status: jobs.StatusFailed, AttemptCount: 1, MaxAttempts: 2}
-	queuedJob := jobs.Job{JobID: "job_queued", JobType: "script", Status: jobs.StatusQueued}
 	node := nodes.Node{NodeID: "node_main", NodeKey: "main", Status: "active"}
 
 	jobDetail, err := ExecutePortalAction(context.Background(), client, "corr_test", NewJobInspectAction(failedJob, ScreenJobs), true)
@@ -3647,13 +3061,6 @@ func TestExecutePortalActionRunsJobAndNodeDomainActions(t *testing.T) {
 		t.Fatalf("job logs mismatch: ref=%s result=%#v", client.jobLogsRef, logs)
 	}
 
-	retry, err := ExecutePortalAction(context.Background(), client, "corr_test", NewJobRetryAction(failedJob, ScreenJobs), true)
-	if err != nil {
-		t.Fatalf("job retry returned error: %v", err)
-	}
-	if client.jobRetryRef != "job_failed" || resultFieldValue(retry, "Status") != jobs.StatusQueued {
-		t.Fatalf("job retry mismatch: ref=%s result=%#v", client.jobRetryRef, retry)
-	}
 	acknowledge, err := ExecutePortalAction(context.Background(), client, "corr_test", NewJobAcknowledgeAttentionAction(failedJob, ScreenJobs), true)
 	if err != nil {
 		t.Fatalf("job attention acknowledge returned error: %v", err)
@@ -3668,19 +3075,6 @@ func TestExecutePortalActionRunsJobAndNodeDomainActions(t *testing.T) {
 	if client.jobArchiveRef != "job_failed" || resultFieldValue(archive, "Attention") != jobs.FailureAttentionStatusArchived {
 		t.Fatalf("job attention archive mismatch: ref=%s result=%#v", client.jobArchiveRef, archive)
 	}
-	exhaustedRetry := NewJobRetryAction(jobs.Job{JobID: "job_exhausted", JobType: "script", Status: jobs.StatusFailed, AttemptCount: 1, MaxAttempts: 1}, ScreenJobs)
-	if !exhaustedRetry.Disabled() || !strings.Contains(exhaustedRetry.DisabledReason, "exhausted") {
-		t.Fatalf("exhausted job retry should be disabled: %#v", exhaustedRetry)
-	}
-
-	cancel, err := ExecutePortalAction(context.Background(), client, "corr_test", NewJobCancelAction(queuedJob, ScreenJobs), true)
-	if err != nil {
-		t.Fatalf("job cancel returned error: %v", err)
-	}
-	if client.jobCancelRef != "job_queued" || resultFieldValue(cancel, "Status") != jobs.StatusCancelled {
-		t.Fatalf("job cancel mismatch: ref=%s result=%#v", client.jobCancelRef, cancel)
-	}
-
 	health, err := ExecutePortalAction(context.Background(), client, "corr_test", NewNodeHealthAction(node, ScreenNodes), true)
 	if err != nil {
 		t.Fatalf("node health returned error: %v", err)
@@ -3701,7 +3095,7 @@ func TestModelPreviewEnterAllowsSensitiveConfirmation(t *testing.T) {
 	})
 	model.actionPanel = ActionPanelState{
 		Lifecycle: ActionLifecyclePreview,
-		Action:    NewJobCancelAction(jobs.Job{JobID: "job_queued", Status: jobs.StatusQueued}, ScreenJobs),
+		Action:    NewJobAcknowledgeAttentionAction(jobs.Job{JobID: "job_failed", Status: jobs.StatusFailed}, ScreenJobs),
 	}
 
 	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -3895,9 +3289,9 @@ func TestModelSearchAllowsVimLettersInQueries(t *testing.T) {
 func TestModelScopedSearchAllowsSpaceAndScopeSelection(t *testing.T) {
 	model := NewModel(testMode(), fakeSnapshot(), actions.DefaultRegistry(), ScreenHome)
 	model = updateModelWithRunes(t, model, "/")
-	model = updateModelWithRunes(t, model, "#capability")
+	model = updateModelWithRunes(t, model, "#worker")
 	results := model.searchResults()
-	if len(results) == 0 || results[0].Title != "#capabilities" {
+	if len(results) == 0 || results[0].Title != "#workers" {
 		t.Fatalf("scope suggestion missing: %#v", results)
 	}
 	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -3905,20 +3299,20 @@ func TestModelScopedSearchAllowsSpaceAndScopeSelection(t *testing.T) {
 	if cmd != nil {
 		t.Fatal("selecting a search scope should not execute or navigate")
 	}
-	if model.searchText != "#capabilities " {
+	if model.searchText != "#workers " {
 		t.Fatalf("search text after scope enter = %q", model.searchText)
 	}
 
 	model = NewModel(testMode(), fakeSnapshot(), actions.DefaultRegistry(), ScreenHome)
 	model = updateModelWithRunes(t, model, "/")
-	model = updateModelWithRunes(t, model, "#capability")
+	model = updateModelWithRunes(t, model, "#worker")
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
 	model = updated.(Model)
-	if model.searchText != "#capability " {
+	if model.searchText != "#worker " {
 		t.Fatalf("search text after space = %q, want scope plus space", model.searchText)
 	}
-	model = updateModelWithRunes(t, model, "main@system")
-	if input := ParsePortalSearchInput(model.searchText); !input.ScopeComplete || input.Scope != "capabilities" || input.Query != "main@system" {
+	model = updateModelWithRunes(t, model, "main.worker_selfcheck")
+	if input := ParsePortalSearchInput(model.searchText); !input.ScopeComplete || input.Scope != "workers" || input.Query != "main.worker_selfcheck" {
 		t.Fatalf("parsed scoped search = %#v", input)
 	}
 }
@@ -3990,14 +3384,14 @@ func TestModelSearchNavigationLoadsLiveScreenData(t *testing.T) {
 	})
 
 	model = updateModelWithRunes(t, model, "/")
-	model = updateModelWithRunes(t, model, "capabilities")
+	model = updateModelWithRunes(t, model, "services")
 	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(Model)
 	if cmd == nil {
 		t.Fatal("opening a screen from search should load live screen data")
 	}
-	if model.screen != ScreenCapabilities {
-		t.Fatalf("screen = %s, want %s", model.screen, ScreenCapabilities)
+	if model.screen != ScreenServices {
+		t.Fatalf("screen = %s, want %s", model.screen, ScreenServices)
 	}
 	if got := model.currentScreenState().Status; got != ScreenLoadLoading {
 		t.Fatalf("screen status = %s, want loading", got)
@@ -4011,14 +3405,11 @@ func TestModelSearchNavigationLoadsLiveScreenData(t *testing.T) {
 	updated, _ = model.Update(loaded)
 	model = updated.(Model)
 	state := model.currentScreenState()
-	if got := len(state.Data.Capabilities.Capabilities); got != 1 {
-		t.Fatalf("loaded capabilities = %d, want 1", got)
+	if got := len(state.Data.Services.Services); got != 1 {
+		t.Fatalf("loaded services = %d, want 1", got)
 	}
-	if got := len(state.Data.Capabilities.Providers); got != 1 {
-		t.Fatalf("loaded providers = %d, want 1", got)
-	}
-	if strings.Contains(model.View(), "No capabilities returned by the backend.") {
-		t.Fatalf("loaded capabilities screen rendered empty state:\n%s", model.View())
+	if strings.Contains(model.View(), "No registered services") {
+		t.Fatalf("loaded services screen rendered empty state:\n%s", model.View())
 	}
 }
 
@@ -4030,7 +3421,7 @@ func TestModelInitialNonHomeScreenLoadsLiveData(t *testing.T) {
 		CorrelationID:   "corr_test",
 		Snapshot:        fakeSnapshot(),
 		Registry:        actions.DefaultRegistry(),
-		StartScreen:     ScreenCapabilities,
+		StartScreen:     ScreenServices,
 		NoBootAnimation: true,
 	})
 	if got := model.currentScreenState().Status; got != ScreenLoadLoading {
@@ -4047,8 +3438,8 @@ func TestModelInitialNonHomeScreenLoadsLiveData(t *testing.T) {
 	}
 	updated, _ := model.Update(loaded)
 	model = updated.(Model)
-	if got := len(model.currentScreenState().Data.Capabilities.Capabilities); got != 1 {
-		t.Fatalf("loaded capabilities = %d, want 1", got)
+	if got := len(model.currentScreenState().Data.Services.Services); got != 1 {
+		t.Fatalf("loaded services = %d, want 1", got)
 	}
 }
 
@@ -4253,8 +3644,8 @@ func TestOperationalActionGroupsDeclutterDefaultSurfaces(t *testing.T) {
 		{
 			name:       "automations",
 			screen:     ScreenAutomations,
-			wantGroups: []string{"Run...", "Controls...", "Check...", "Logs..."},
-			hidden:     []string{"Fire Schedule Now", "Inspect Direct Event Raw Payload"},
+			wantGroups: []string{"Check...", "Logs..."},
+			hidden:     []string{"Run...", "Controls...", "Fire Schedule Now", "Inspect Direct Event Raw Payload"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4299,11 +3690,6 @@ func TestOperationalActionGroupsExpandToOriginalActions(t *testing.T) {
 		t.Fatalf("jobs retry group action = %#v", action)
 	}
 
-	automationState := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenAutomations, Snapshot{}).State
-	automationState.ExpandedActionGroup = operationalActionGroupRef(ScreenAutomations, "controls")
-	if action := findGroupedSelectableAction(automationState, "automation.schedule.schedule_test.fire_now"); action.Executor.Kind != PortalExecutorScheduleFireNow {
-		t.Fatalf("automation controls group action = %#v", action)
-	}
 }
 
 func TestPortalActionSectionsRenderOnActionHeavySurfaces(t *testing.T) {
@@ -4312,13 +3698,12 @@ func TestPortalActionSectionsRenderOnActionHeavySurfaces(t *testing.T) {
 		want   []string
 	}{
 		{ScreenStorage, []string{"Protection", "Cloud", "Mac Mount", "Archives And Recovery"}},
-		{ScreenBox, []string{"Box Setup", "Watch Policy", "Projects"}},
+		{ScreenBox, []string{"Box Setup", "Watch Policy"}},
 		{ScreenDatabase, []string{"Search And Indexing", "Objects", "Deletion Requests", "Sync Diagnostics", "Workers", "Raw Diagnostics"}},
 		{ScreenNodes, []string{"Node Health", "Watched Roots", "Sync", "Private Backups", "Deletion Requests", "Diagnostics"}},
 		{ScreenNotes, []string{"Inspect", "Policies"}},
-		{ScreenProjects, []string{"Lifecycle"}},
 		{ScreenJobs, []string{"Run Workers", "Search Indexing", "Repair", "Inspect", "Logs And Outputs"}},
-		{ScreenAutomations, []string{"Run Workers", "Controls", "Inspect", "Logs And Payloads"}},
+		{ScreenAutomations, []string{"Inspect", "Logs And Payloads"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.screen, func(t *testing.T) {
@@ -4416,44 +3801,26 @@ func TestScreenAvailableActionsUseLiveWorkerRecords(t *testing.T) {
 	}
 }
 
-func TestOperatorStaticActionsHideFromDefaultTopButRemainReachable(t *testing.T) {
-	state := NewScreenState(ScreenAutomations)
-
-	if _, ok := findPortalAction(ScreenAvailableActions(state), "worker.automation_scheduler.run_once"); !ok {
-		t.Fatal("static automation worker shortcut should remain in available actions")
-	}
-	if _, ok := findPortalAction(ScreenActions(state), "worker.automation_scheduler.run_once"); !ok {
-		t.Fatal("static automation worker shortcut should remain in screen action registry")
-	}
-	if _, ok := findPortalAction(screenTopAvailableActionsForRecords(state, ScreenRecordItems(state)), "worker.automation_scheduler.run_once"); ok {
-		t.Fatal("static automation worker shortcut should not render in the default top action block")
-	}
-	for _, item := range ScreenSelectableItems(state) {
-		if item.Kind == SelectableKindAction && item.ActionID == "worker.automation_scheduler.run_once" {
-			t.Fatalf("static automation worker shortcut should not be a default selectable top action: %#v", item)
+func TestRetiredDirectEventPortalActions(t *testing.T) {
+	state := LoadScreen(t.Context(), newFakePortalClient(), "corr_test", ScreenAutomations, Snapshot{}).State
+	for _, current := range []ScreenState{state, state.ToggleRawDetails()} {
+		inventory := ActionInventoryForScreen(current)
+		for _, id := range []string{
+			"worker.automation_dispatcher.run_once",
+			"worker.direct_event_ingest.run_once",
+			"automation.direct_endpoint.direct_event_endpoint_test.test",
+		} {
+			if inventoryHasAction(inventory, id) {
+				t.Errorf("retired action %q still in inventory", id)
+			}
 		}
-	}
-
-	state.RawDetails = true
-	if _, ok := findPortalAction(screenTopAvailableActionsForRecords(state, ScreenRecordItems(state)), "worker.automation_scheduler.run_once"); !ok {
-		t.Fatal("raw/details mode should expose static automation worker shortcut in top actions")
-	}
-	foundRawSelectable := false
-	for _, item := range ScreenSelectableItems(state) {
-		if item.Kind == SelectableKindAction && item.ActionID == "worker.automation_scheduler.run_once" {
-			foundRawSelectable = true
-			break
-		}
-	}
-	if !foundRawSelectable {
-		t.Fatal("raw/details mode should make static automation worker shortcut selectable")
 	}
 }
 
 func TestPortalActionPresentationClassifiesStaticAndLiveWorkerRuns(t *testing.T) {
-	staticItems := StaticScreenActionItems(ScreenAutomations)
+	staticItems := StaticScreenActionItems(ScreenBackground)
 	if len(staticItems) == 0 {
-		t.Fatal("expected static automation worker shortcuts")
+		t.Fatal("expected static selfcheck shortcuts")
 	}
 	staticAction, ok := PortalActionFromSelectableItem(staticItems[0])
 	if !ok {
@@ -4806,109 +4173,6 @@ func TestLoadScreenHomeStillUsesBootSnapshot(t *testing.T) {
 	}
 }
 
-func TestLoadScreenCapabilitiesLoadsBackendData(t *testing.T) {
-	result := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenCapabilities, Snapshot{})
-	if result.Err != nil {
-		t.Fatalf("LoadScreen returned unexpected error: %v", result.Err)
-	}
-	if result.State.Status != ScreenLoadLoaded {
-		t.Fatalf("capabilities status = %s, want loaded; partials=%#v", result.State.Status, result.State.PartialErrors)
-	}
-	if got := len(result.State.Data.Capabilities.Providers); got != 1 {
-		t.Fatalf("providers = %d, want 1", got)
-	}
-	if got := len(result.State.Data.Capabilities.Capabilities); got != 1 {
-		t.Fatalf("capabilities = %d, want 1", got)
-	}
-}
-
-func TestRenderCapabilitiesUsesLiveBackendData(t *testing.T) {
-	result := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenCapabilities, Snapshot{})
-	output := RenderScreenWithState(RenderInput{
-		Mode:     testMode(),
-		Registry: actions.DefaultRegistry(),
-		Screen:   ScreenCapabilities,
-		State:    result.State,
-	})
-	for _, want := range []string{"Tools By Task", "Diagnostics", "risk=low", "auth=1", "Capability Explorer", "Capabilities", "main", "1 providers, 1 capabilities", "Provider Advertisements"} {
-		if !strings.Contains(output, want) {
-			t.Fatalf("capability output missing %q:\n%s", want, output)
-		}
-	}
-	if strings.Index(output, "Tools By Task") > strings.Index(output, "Capability Explorer") {
-		t.Fatalf("capability output should show task summary before provider explorer:\n%s", output)
-	}
-	if strings.Contains(output, "Capability forms are preview-only") {
-		t.Fatalf("capabilities screen still renders placeholder:\n%s", output)
-	}
-}
-
-func TestCapabilitiesHideNonActionableProviderAdvertisementsByDefault(t *testing.T) {
-	state := NewScreenState(ScreenCapabilities)
-	state.Status = ScreenLoadLoaded
-	state.Data.Capabilities = CapabilitiesData{
-		Advertisements: []capabilities.ProviderAdvertisement{{
-			ProviderAdvertisementID: "provider_advertisement_accepted",
-			OriginNodeID:            "node_workspace",
-			Status:                  "accepted",
-			ReceivedAt:              time.Now().UTC(),
-		}},
-		Explorer: defaultCapabilityExplorerState(),
-	}
-	output := RenderScreenWithState(RenderInput{Mode: testMode(), Screen: ScreenCapabilities, State: state, Registry: actions.DefaultRegistry()})
-	if strings.Contains(output, "Provider Advertisements") || strings.Contains(output, "provider_advertisement_accepted") {
-		t.Fatalf("capabilities default render should hide non-actionable provider advertisements:\n%s", output)
-	}
-	details := RenderScreenWithState(RenderInput{Mode: testMode(), Screen: ScreenCapabilities, State: state.ToggleRawDetails(), Registry: actions.DefaultRegistry()})
-	if !strings.Contains(details, "Provider Advertisements") || !strings.Contains(details, "provider_advertisement_accepted") {
-		t.Fatalf("capabilities raw details should expose provider advertisements:\n%s", details)
-	}
-}
-
-func TestRenderCapabilitiesDoesNotUseStaticRegistryAsData(t *testing.T) {
-	state := NewScreenState(ScreenCapabilities)
-	state.Status = ScreenLoadLoaded
-	state.LoadedAt = time.Now().UTC()
-	state.Data.Capabilities = CapabilitiesData{}
-
-	output := RenderScreenWithState(RenderInput{
-		Mode:     testMode(),
-		Registry: actions.DefaultRegistry(),
-		Screen:   ScreenCapabilities,
-		State:    state,
-	})
-	if strings.Contains(output, "Capabilities And Providers -> loom capabilities list") {
-		t.Fatalf("capabilities screen rendered static registry action as data:\n%s", output)
-	}
-	for _, want := range []string{"No providers returned by the backend.", "No capabilities returned by the backend."} {
-		if !strings.Contains(output, want) {
-			t.Fatalf("capability empty state missing %q:\n%s", want, output)
-		}
-	}
-}
-
-func TestCapabilitiesPartialErrorStillRendersProviders(t *testing.T) {
-	client := newFakePortalClient()
-	client.capabilitiesErr = errors.New("capability list unavailable")
-
-	result := LoadScreen(context.Background(), client, "corr_test", ScreenCapabilities, Snapshot{})
-	if result.State.Status != ScreenLoadPartial {
-		t.Fatalf("capabilities status = %s, want partial", result.State.Status)
-	}
-	if !hasPartialSource(result.State.PartialErrors, "capabilities") {
-		t.Fatalf("missing capabilities partial: %#v", result.State.PartialErrors)
-	}
-	output := RenderScreenWithState(RenderInput{
-		Mode:     testMode(),
-		Registry: actions.DefaultRegistry(),
-		Screen:   ScreenCapabilities,
-		State:    result.State,
-	})
-	if !strings.Contains(output, "main") || !strings.Contains(output, "capability list unavailable") {
-		t.Fatalf("partial capability output did not keep provider scope and error:\n%s", output)
-	}
-}
-
 func TestBackgroundScreenShowsWorkerRuns(t *testing.T) {
 	result := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenBackground, Snapshot{})
 	output := RenderScreenWithState(RenderInput{
@@ -4952,7 +4216,7 @@ func TestBackgroundScreenLoadsAndRendersMaintenanceSurfaces(t *testing.T) {
 		t.Fatalf("background status = %s, want loaded; partials=%#v", result.State.Status, result.State.PartialErrors)
 	}
 	data := result.State.Data.Background
-	if data.DBStatus.Status == "" || data.BackupStatus.Status == "" || len(data.BackupOperations) != 1 || data.ObjectStoreStatus.Status == "" || data.UpdateStatus.Active == nil {
+	if data.DatabaseOverview == nil || data.BackupStatus.Status == "" || len(data.BackupOperations) != 1 || data.ObjectStoreStatus.Status == "" || data.UpdateStatus.Active == nil {
 		t.Fatalf("maintenance data missing: %#v", data)
 	}
 	output := RenderScreenWithState(RenderInput{
@@ -5003,23 +4267,25 @@ func TestLoadNodesScreenLoadsLiveSummaries(t *testing.T) {
 
 func TestRenderAutomationJobsNodesUseLiveFields(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		screen  string
-		want    []string
-		notWant []string
-		rawWant []string
+		name       string
+		screen     string
+		want       []string
+		notWant    []string
+		rawWant    []string
+		rawExclude []string
 	}{
 		{
-			name:    "automations",
-			screen:  ScreenAutomations,
-			want:    []string{"Automations", "Run...", "Controls...", "Automation Failures", "Doctor owns 2 automation issue", "Daily Backup", "Recent Schedules", "Direct Events"},
-			notWant: []string{"Integrations", "schedule_fire_test", "direct_event_recent", "invocation_recent"},
-			rawWant: []string{"Integrations", "Gmail", "Recent Schedule Fires", "schedule_fire_test", "Recent Direct Events", "direct_event_recent", "Recent Invocations", "invocation_recent"},
+			name:       "automations",
+			screen:     ScreenAutomations,
+			want:       []string{"Automations", "Automation Failures", "Doctor owns 2 automation issue", "Daily Backup", "Recent Schedules", "Direct Events"},
+			notWant:    []string{"Integrations", "schedule_fire_test", "direct_event_recent", "invocation_recent"},
+			rawExclude: []string{"auth_level="},
+			rawWant:    []string{"Integrations", "Gmail", "Recent Schedule Fires", "schedule_fire_test", "Recent Direct Events", "direct_event_recent", "Recent Invocations", "invocation_recent"},
 		},
 		{
 			name:    "jobs",
 			screen:  ScreenJobs,
-			want:    []string{"Run...", "Repair...", "Check...", "Logs...", "Job Queue", "Jobs Attention", "Doctor owns 2 jobs/indexing issue", "Running Jobs", "job_recent", "Queued Jobs", "job_queued", "Runner Health", jobs.DefaultRunnerKey, "Indexing"},
+			want:    []string{"Run...", "Repair...", "Check...", "Logs...", "Job Queue", "Jobs Attention", "Doctor owns 2 jobs/indexing issue", "Running Jobs", "job_recent", "Queued Jobs", "job_queued", "Runner Health", "main-local-runner", "Indexing"},
 			notWant: []string{"Failed Jobs", "job_failed", "Index Failures", "index_status_test", "Index Queue", "index_queue_test", "Recent Index Statuses", "index_status_recent"},
 			rawWant: []string{"Failed Jobs", "job_failed", "Index Failures", "index_status_test", "Index Queue", "index_queue_test", "Recent Index Statuses", "index_status_recent"},
 		},
@@ -5056,6 +4322,11 @@ func TestRenderAutomationJobsNodesUseLiveFields(t *testing.T) {
 				State:    result.State.ToggleRawDetails(),
 				Height:   80,
 			})
+			for _, text := range tc.rawExclude {
+				if strings.Contains(rawOutput, text) {
+					t.Fatalf("%s raw output included %q:\n%s", tc.name, text, rawOutput)
+				}
+			}
 			for _, want := range tc.rawWant {
 				if !strings.Contains(rawOutput, want) {
 					t.Fatalf("%s raw output missing %q:\n%s", tc.name, want, rawOutput)
@@ -5148,7 +4419,7 @@ func TestDeclutteredOperationalSelectablesAreRendered(t *testing.T) {
 func TestDeclutteredActionInventoryKeepsGroupedAndRawActions(t *testing.T) {
 	jobsState := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenJobs, Snapshot{}).State
 	jobsInventory := ActionInventoryForScreen(jobsState)
-	for _, want := range []string{"job.job_failed.retry", "index.retry_failed"} {
+	for _, want := range []string{"job.job_failed.attention.acknowledge", "index.retry_failed"} {
 		if !inventoryHasAction(jobsInventory, want) {
 			t.Fatalf("jobs default inventory missing grouped action %s: %#v", want, jobsInventory)
 		}
@@ -5159,12 +4430,6 @@ func TestDeclutteredActionInventoryKeepsGroupedAndRawActions(t *testing.T) {
 	}
 
 	automationState := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenAutomations, Snapshot{}).State
-	automationInventory := ActionInventoryForScreen(automationState)
-	for _, want := range []string{"automation.schedule.schedule_test.fire_now", "automation.direct_endpoint.direct_event_endpoint_test.test"} {
-		if !inventoryHasAction(automationInventory, want) {
-			t.Fatalf("automation default inventory missing grouped action %s: %#v", want, automationInventory)
-		}
-	}
 	automationRawInventory := ActionInventoryForScreen(automationState.ToggleRawDetails())
 	if !inventoryHasAction(automationRawInventory, "automation.direct_event.direct_event_recent.raw_payload") {
 		t.Fatalf("automation raw inventory missing direct-event payload action: %#v", automationRawInventory)
@@ -5181,9 +4446,6 @@ func TestScreenSpecificPartialSources(t *testing.T) {
 		{ScreenBackground, "maintenance_backup_status"},
 		{ScreenBackground, "maintenance_backup_list"},
 		{ScreenBackground, "maintenance_object_store"},
-		{ScreenCapabilities, "providers"},
-		{ScreenCapabilities, "capabilities"},
-		{ScreenCapabilities, "provider_advertisements"},
 		{ScreenAutomations, "automations"},
 		{ScreenAutomations, "integrations"},
 		{ScreenAutomations, "schedule_fires"},
@@ -5218,106 +4480,6 @@ func TestScreenSpecificPartialSources(t *testing.T) {
 	}
 }
 
-func TestModelCapabilitiesSelectionUsesLiveRows(t *testing.T) {
-	result := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenCapabilities, Snapshot{})
-	model := NewModelWithOptions(ModelOptions{
-		Mode:        testMode(),
-		Snapshot:    fakeSnapshot(),
-		Registry:    actions.DefaultRegistry(),
-		StartScreen: ScreenCapabilities,
-	})
-	model.setScreenState(ScreenCapabilities, result.State)
-
-	if got := model.currentSelectableCount(); got != 1 {
-		t.Fatalf("capability selectable count = %d, want 1", got)
-	}
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	model = updated.(Model)
-	if got := model.currentScreenState().Data.Capabilities.Explorer.Level; got != CapabilityExplorerProviders {
-		t.Fatalf("explorer level = %s, want providers", got)
-	}
-	if got := model.currentSelectableCount(); got != 1 {
-		t.Fatalf("provider-level selectable count = %d, want 1", got)
-	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
-	model = updated.(Model)
-	if got := model.currentSelectableCount(); got != 3 {
-		t.Fatalf("expanded provider-level selectable count = %d, want 3", got)
-	}
-	if output := model.View(); !strings.Contains(output, "Inspect Provider") || !strings.Contains(output, "Provider Health") || !strings.Contains(output, "main@system") || strings.Contains(output, "Available Actions") {
-		t.Fatalf("expanded provider actions not rendered inline:\n%s", output)
-	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
-	model = updated.(Model)
-	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	model = updated.(Model)
-	if cmd != nil {
-		t.Fatal("provider inline action preview should not execute immediately")
-	}
-	if model.actionPanel.Action.Executor.Kind != PortalExecutorProviderInspect {
-		t.Fatalf("provider inline action executor = %s", model.actionPanel.Action.Executor.Kind)
-	}
-	model.actionPanel = ActionPanelState{}
-	state := model.currentScreenState()
-	state.SelectedIndex = 0
-	model.setScreenState(ScreenCapabilities, state)
-
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	model = updated.(Model)
-	if got := model.currentScreenState().Data.Capabilities.Explorer.Level; got != CapabilityExplorerCapabilities {
-		t.Fatalf("explorer level = %s, want capabilities", got)
-	}
-	if got := model.currentSelectableCount(); got != 1 {
-		t.Fatalf("capability-level selectable count = %d, want 1", got)
-	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
-	model = updated.(Model)
-	if got := model.currentSelectableCount(); got != 4 {
-		t.Fatalf("expanded capability-level selectable count = %d, want 4", got)
-	}
-	if output := model.View(); !strings.Contains(output, "Inspect Capability") || !strings.Contains(output, "View Usage Docs") || !strings.Contains(output, "Invoke Capability") || !strings.Contains(output, "main@system.status.read") || strings.Contains(output, "Available Actions") {
-		t.Fatalf("expanded capability actions not rendered inline:\n%s", output)
-	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
-	model = updated.(Model)
-	if got := model.currentScreenState().SelectedIndex; got != 1 {
-		t.Fatalf("selected index = %d, want 1", got)
-	}
-	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	model = updated.(Model)
-	if cmd != nil {
-		t.Fatal("capability inline action preview should not execute immediately")
-	}
-	if model.actionPanel.Action.Executor.Kind != PortalExecutorCapabilityInspect {
-		t.Fatalf("capability inline action executor = %s", model.actionPanel.Action.Executor.Kind)
-	}
-	model.actionPanel = ActionPanelState{}
-
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-	model = updated.(Model)
-	if got := model.currentScreenState().Data.Capabilities.Explorer.Level; got != CapabilityExplorerCapabilities {
-		t.Fatalf("explorer level after closing actions = %s, want capabilities", got)
-	}
-	if got := model.currentSelectableCount(); got != 1 {
-		t.Fatalf("capability selectable count after closing actions = %d, want 1", got)
-	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-	model = updated.(Model)
-	if got := model.currentScreenState().Data.Capabilities.Explorer.Level; got != CapabilityExplorerProviders {
-		t.Fatalf("explorer level after back = %s, want providers", got)
-	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	model = updated.(Model)
-	if got := model.currentScreenState().Data.Capabilities.Explorer.Level; got != CapabilityExplorerNodes {
-		t.Fatalf("explorer level after escape = %s, want nodes", got)
-	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	model = updated.(Model)
-	if model.screen != ScreenHome {
-		t.Fatalf("screen after escape from capability root = %s, want home", model.screen)
-	}
-}
-
 func TestModelEscapeReturnsNonHomeScreensToHome(t *testing.T) {
 	model := NewModelWithOptions(ModelOptions{
 		Mode:            testMode(),
@@ -5330,61 +4492,6 @@ func TestModelEscapeReturnsNonHomeScreensToHome(t *testing.T) {
 	model = updated.(Model)
 	if model.screen != ScreenHome {
 		t.Fatalf("screen after escape = %s, want home", model.screen)
-	}
-}
-
-func TestCapabilitiesExplorerKeepsSelectionVisibleInShortTerminal(t *testing.T) {
-	data := CapabilitiesData{Explorer: defaultCapabilityExplorerState()}
-	for idx := 0; idx < 30; idx++ {
-		scope := fmt.Sprintf("node%02d", idx)
-		providerAddress := scope + "@system"
-		data.Providers = append(data.Providers, capabilities.ProviderListItem{
-			Provider: capabilities.Provider{
-				ProviderID:     fmt.Sprintf("provider_%02d", idx),
-				ProviderKey:    "system",
-				CompactAddress: providerAddress,
-				DisplayName:    providerAddress,
-				ProviderType:   "system",
-				Status:         "active",
-			},
-			HealthStatus: "healthy",
-		})
-		data.Capabilities = append(data.Capabilities, capabilities.CapabilityListItem{
-			CapabilityEndpoint: capabilities.CapabilityEndpoint{
-				CapabilityEndpointID: fmt.Sprintf("endpoint_%02d", idx),
-				CompactAddress:       providerAddress + ".status.read",
-				EndpointName:         "status.read",
-				Status:               "active",
-			},
-			ProviderAddress: providerAddress,
-			DisplayName:     "Status Read",
-			Description:     "Read status.",
-		})
-	}
-	state := NewScreenState(ScreenCapabilities)
-	state.Status = ScreenLoadLoaded
-	state.Data.Capabilities = data
-	state.SelectedIndex = 20
-
-	mode := testMode()
-	mode.Interactive = true
-	mode.PortalAllowed = true
-	mode.TTY.Width = 100
-	mode.TTY.Height = 24
-	model := NewModelWithOptions(ModelOptions{
-		Mode:            mode,
-		Snapshot:        fakeSnapshot(),
-		Registry:        actions.DefaultRegistry(),
-		StartScreen:     ScreenCapabilities,
-		NoBootAnimation: true,
-	})
-	model.setScreenState(ScreenCapabilities, state)
-	output := model.View()
-	if got := len(strings.Split(output, "\n")); got > 24 {
-		t.Fatalf("view lines = %d, want <= 24:\n%s", got, output)
-	}
-	if !strings.Contains(output, "Capabilities And Providers") || !strings.Contains(output, "> node20") {
-		t.Fatalf("short capability view did not preserve title and selected row:\n%s", output)
 	}
 }
 
@@ -5564,7 +4671,7 @@ func (fakeCommandRunner) Preview(_ context.Context, request CommandRequest) (Com
 
 func (fakeCommandRunner) Complete(_ context.Context, request CommandCompletionRequest) ([]CommandSuggestion, error) {
 	return []CommandSuggestion{
-		{Label: "capabilities", Kind: "command", Description: "List capabilities", InsertText: "capabilities", ReplacementStart: 2, ReplacementEnd: len(request.Input), CanonicalPreview: "loom capabilities list"},
+		{Label: "workers", Kind: "command", Description: "List workers", InsertText: "workers", ReplacementStart: 2, ReplacementEnd: len(request.Input), CanonicalPreview: "loom workers list"},
 		{Label: "main.indexer_text", Kind: "worker", Description: "Text indexer", InsertText: "main.indexer_text", ReplacementStart: 2, ReplacementEnd: len(request.Input), CanonicalPreview: "loom worker run main.indexer_text --once"},
 	}, nil
 }
@@ -5629,7 +4736,7 @@ func TestBoxPortalScreenRendersMissingAndInitializedState(t *testing.T) {
 		t.Fatalf("initialized Box data not live: state=%q watch=%t", loaded.State.Data.Box.Status.State, loaded.State.Data.Box.WatchStatusAvailable)
 	}
 	output := RenderScreenWithState(RenderInput{Mode: testMode(), Screen: ScreenBox, State: loaded.State, Width: 120, Height: 40})
-	for _, want := range []string{"Box Status", "LOOM Lane", "Folders And Policies", "Watch Policy", "Notes", "Documents", "Lane", "Create Project In Box"} {
+	for _, want := range []string{"Box Status", "LOOM Lane", "Folders And Policies", "Watch Policy", "Notes", "Documents", "Lane"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("initialized Box render missing %q:\n%s", want, output)
 		}
@@ -5715,12 +4822,8 @@ func TestBoxPortalSearchAndActions(t *testing.T) {
 	if got := strings.Join(initAction.RawCommand, " "); !strings.Contains(got, "loom box init") || !strings.Contains(got, root) {
 		t.Fatalf("unexpected box init raw command: %s", got)
 	}
-	projectAction, ok := findPortalAction(actions, "box.project.scaffold")
-	if !ok {
-		t.Fatalf("box.project.scaffold action missing")
-	}
-	if projectAction.Executor.Kind != PortalExecutorBoxProjectScaffold || projectAction.TargetRef != filepath.Join(root, "Projects") {
-		t.Fatalf("unexpected project scaffold action: %#v", projectAction)
+	if action, ok := findPortalAction(actions, "box.project.scaffold"); ok {
+		t.Fatalf("retired Box scaffold action exposed: %#v", action)
 	}
 	watchAction, ok := findPortalAction(actions, "box.watch_policy.apply")
 	if !ok {
@@ -6407,98 +5510,79 @@ func fakeSnapshot() Snapshot {
 }
 
 type fakePortalClient struct {
-	snapshotCallsMu            sync.Mutex
-	snapshotCalls              []string
-	healthErr                  error
-	statusErr                  error
-	optionalErr                error
-	workerRunsErr              error
-	capabilitiesErr            error
-	runErr                     error
-	indexExplainErr            error
-	runWorkerRef               string
-	runInput                   workers.RunOnceInput
-	inspectWorkerRef           string
-	retryIndexID               string
-	retryFailedInput           search.IndexRetryFailedInput
-	rebuildObjectRef           string
-	backupRunInput             maintenance.BackupRunInput
-	backupVerifyRef            string
-	objectScanInput            maintenance.ObjectStoreScanInput
-	objectInspectRef           string
-	objectVersionsRef          string
-	searchInput                search.SearchInput
-	scheduleRef                string
-	scheduleFireRef            string
-	fireScheduleRef            string
-	fireScheduleInput          automation.FireScheduleInput
-	pauseScheduleRef           string
-	resumeScheduleRef          string
-	directEndpointRef          string
-	directEventRef             string
-	directRawRef               string
-	invocationRef              string
-	invocationFilter           automation.InvocationFilter
-	invocationFailureFilter    automation.InvocationFilter
-	providerRef                string
-	serviceRef                 string
-	providerHealthRef          string
-	providerAdRef              string
-	capabilityRef              string
-	usageDocsRef               string
-	callCapability             routing.CapabilityCallInput
-	capabilityCallRef          string
-	jobInspectRef              string
-	jobLogsRef                 string
-	jobOutputsRef              string
-	jobCancelRef               string
-	jobRetryRef                string
-	jobAcknowledgeRef          string
-	jobArchiveRef              string
-	notesOverviewInput         knowledge.NotesOverviewInput
-	notesSearchInput           knowledge.NotesSearchInput
-	notesEmbeddingStatus       knowledge.EmbeddingStatus
-	notesEmbeddingsEnable      bool
-	notesEmbeddingsDisable     bool
-	syncStatusFilter           loomsync.ListFilter
-	deletionRequestRef         string
-	deletionRequestAction      string
-	nodeInspectRef             string
-	nodeHealthRef              string
-	projectRef                 string
-	scaffoldProjectInput       projectcontracts.ScaffoldOptions
-	addProjectFacetsInput      projectcontracts.AddProjectFacetsOptions
-	layoutMigrationInput       projectcontracts.LayoutMigrationOptions
-	backendAnalysisInput       projectcontracts.BackendAnalysisInput
-	backendAnalysisOverride    *projectdoctor.BackendAnalysisResult
-	registerBackendInput       projects.RegisterProjectContractFromBackendInput
-	activateProject            projects.ActivateProjectInput
-	deactivateProject          projects.DeactivateProjectInput
-	projectArchiveRef          string
-	projectArchiveInput        storagearchive.ProjectArchiveInput
-	projectArchiveInspectRef   string
-	projectArchiveRestoreRef   string
-	projectArchiveRestoreInput storagearchive.ProjectArchiveRestoreInput
-	storageInspectRef          string
-	storageResolvePath         string
-	storageSafeInput           storageretention.SafeToDeleteInput
-	storageFetchInput          storageretention.FetchInput
-	storageRestoreInput        storageretention.RestoreInput
-	storageArchiveInput        storagearchive.ArchiveInput
-	cloudStatusLiveInput       cloudstorage.CloudStatusLiveInput
-	cloudStatusLiveCalls       int
-	cloudStatusLiveReport      *cloudstorage.StatusReport
-	workersOverride            []workers.WorkerListItem
-	noProjects                 bool
-	runtimeBindingsErr         error
-	runtimeBindingRef          string
-	protectedFolders           backupcontracts.ProtectedFolderListResult
-	protectedFolderErr         error
-	protectedPreflight         backupcontracts.PreflightRecord
-	protectedCreateInput       backupcontracts.CreateRequest
-	protectedPreflightInput    backupcontracts.PreflightCreateRequest
-	protectedAction            string
-	protectedActionKey         string
+	snapshotCallsMu          sync.Mutex
+	snapshotCalls            []string
+	healthErr                error
+	statusErr                error
+	optionalErr              error
+	workerRunsErr            error
+	runErr                   error
+	indexExplainErr          error
+	runWorkerRef             string
+	runInput                 workers.RunOnceInput
+	inspectWorkerRef         string
+	retryIndexID             string
+	retryFailedInput         search.IndexRetryFailedInput
+	rebuildObjectRef         string
+	backupRunInput           maintenance.BackupRunInput
+	backupVerifyRef          string
+	objectScanInput          maintenance.ObjectStoreScanInput
+	objectInspectRef         string
+	objectVersionsRef        string
+	searchInput              search.SearchInput
+	scheduleRef              string
+	scheduleFireRef          string
+	directEndpointRef        string
+	directEventRef           string
+	directRawRef             string
+	invocationRef            string
+	invocationFilter         automation.InvocationFilter
+	invocationFailureFilter  automation.InvocationFilter
+	serviceRef               string
+	jobInspectRef            string
+	jobLogsRef               string
+	jobOutputsRef            string
+	jobAcknowledgeRef        string
+	jobArchiveRef            string
+	notesOverviewInput       knowledge.NotesOverviewInput
+	notesSearchInput         knowledge.NotesSearchInput
+	notesEmbeddingStatus     knowledge.EmbeddingStatus
+	notesEmbeddingsEnable    bool
+	notesEmbeddingsDisable   bool
+	syncStatusFilter         loomsync.ListFilter
+	deletionRequestRef       string
+	deletionRequestAction    string
+	nodeInspectRef           string
+	nodeHealthRef            string
+	projectRef               string
+	scaffoldProjectInput     projectcontracts.ScaffoldOptions
+	addProjectFacetsInput    projectcontracts.AddProjectFacetsOptions
+	layoutMigrationInput     projectcontracts.LayoutMigrationOptions
+	backendAnalysisInput     projectcontracts.BackendAnalysisInput
+	backendAnalysisOverride  *projectdoctor.BackendAnalysisResult
+	registerBackendInput     projects.RegisterProjectContractFromBackendInput
+	activateProject          projects.ActivateProjectInput
+	deactivateProject        projects.DeactivateProjectInput
+	projectArchiveInspectRef string
+	storageInspectRef        string
+	storageResolvePath       string
+	storageSafeInput         storageretention.SafeToDeleteInput
+	storageFetchInput        storageretention.FetchInput
+	storageRestoreInput      storageretention.RestoreInput
+	storageArchiveInput      storagearchive.ArchiveInput
+	cloudStatusLiveInput     cloudstorage.CloudStatusLiveInput
+	cloudStatusLiveCalls     int
+	cloudStatusLiveReport    *cloudstorage.StatusReport
+	workersOverride          []workers.WorkerListItem
+	noProjects               bool
+	schedulesErr             error
+	protectedFolders         backupcontracts.ProtectedFolderListResult
+	protectedFolderErr       error
+	protectedPreflight       backupcontracts.PreflightRecord
+	protectedCreateInput     backupcontracts.CreateRequest
+	protectedPreflightInput  backupcontracts.PreflightCreateRequest
+	protectedAction          string
+	protectedActionKey       string
 }
 
 func newFakePortalClient() *fakePortalClient {
@@ -7060,26 +6144,13 @@ func (c *fakePortalClient) ListMaintenanceFindings(context.Context, string, main
 	}}), nil
 }
 
-func (c *fakePortalClient) MaintenanceDBStatus(context.Context, string) (response.Envelope[maintenance.DBStatus], error) {
+func (c *fakePortalClient) MaintenanceDatabaseOverview(context.Context, string) (response.Envelope[maintenance.DatabaseOverview], error) {
 	if c.optionalErr != nil {
-		return response.Envelope[maintenance.DBStatus]{}, c.optionalErr
+		return response.Envelope[maintenance.DatabaseOverview]{}, c.optionalErr
 	}
-	return response.Success("corr_test", maintenance.DBStatus{
-		Status:          maintenance.OverallOK,
-		MigrationStatus: "ok",
-		CurrentVersion:  25,
-		LatestVersion:   25,
-		Warnings:        []string{"events.events is over 1 GiB; run `loom maintenance retention dry-run --json` before any cleanup decision"},
-		Retention: maintenance.DatabaseRetention{
-			Candidates: map[string]int64{"events.events": 100},
-			Plans: []maintenance.DatabaseRetentionPlan{{
-				Table:          "events.events",
-				CandidateClass: "routine_success_events",
-				CandidateRows:  100,
-				KeepRule:       "keep audit/security/failure events",
-				FutureAction:   "future rollup plus reviewed deletion of routine success events only",
-			}},
-		},
+	return response.Success("corr_test", maintenance.DatabaseOverview{
+		Pressure: maintenance.OverallWarning,
+		Warnings: []string{"events.events has warning size pressure."},
 	}), nil
 }
 
@@ -7191,6 +6262,9 @@ func (c *fakePortalClient) ListAutomations(context.Context, string, automation.A
 }
 
 func (c *fakePortalClient) ListSchedules(context.Context, string, automation.ScheduleFilter) (response.Envelope[[]automation.Schedule], error) {
+	if c.schedulesErr != nil {
+		return response.Envelope[[]automation.Schedule]{}, c.schedulesErr
+	}
 	c.recordSnapshotCall("schedule_list")
 	if c.optionalErr != nil {
 		return response.Envelope[[]automation.Schedule]{}, c.optionalErr
@@ -7225,43 +6299,6 @@ func (c *fakePortalClient) GetSchedule(_ context.Context, _ string, ref string) 
 			TargetProfileJSON: jsonRaw(`{"capability_ref":"main@system.status.read"}`),
 		},
 		Automation: automation.Automation{AutomationID: "automation_test", AutomationKey: "daily_backup", DisplayName: "Daily Backup", Status: automation.AutomationStatusActive},
-	}), nil
-}
-
-func (c *fakePortalClient) FireScheduleNow(_ context.Context, _ string, ref string, input automation.FireScheduleInput) (response.Envelope[automation.FireScheduleResult], error) {
-	c.fireScheduleRef = ref
-	c.fireScheduleInput = input
-	if c.optionalErr != nil {
-		return response.Envelope[automation.FireScheduleResult]{}, c.optionalErr
-	}
-	fire := automation.ScheduleFire{ScheduleFireID: "schedule_fire_portal", ScheduleID: firstNonEmpty(ref, "schedule_test"), AutomationID: "automation_test", ScheduledFor: time.Now().UTC(), Status: automation.FireStatusInvocationCreated}
-	invocation := automation.Invocation{InvocationID: "invocation_portal", AutomationID: "automation_test", Status: automation.InvocationStatusPending, TargetCapability: "main@system.status.read"}
-	return response.Success("corr_test", automation.FireScheduleResult{
-		Schedule:   automation.Schedule{ScheduleID: firstNonEmpty(ref, "schedule_test"), ScheduleKey: "daily_backup", DisplayName: "Daily Backup", Status: automation.ScheduleStatusActive},
-		Fire:       fire,
-		Invocation: invocation,
-	}), nil
-}
-
-func (c *fakePortalClient) PauseSchedule(_ context.Context, _ string, ref string, input automation.UpdateScheduleStatusInput) (response.Envelope[automation.ScheduleDetail], error) {
-	c.pauseScheduleRef = ref
-	if c.optionalErr != nil {
-		return response.Envelope[automation.ScheduleDetail]{}, c.optionalErr
-	}
-	return response.Success("corr_test", automation.ScheduleDetail{
-		Schedule:   automation.Schedule{ScheduleID: firstNonEmpty(ref, "schedule_test"), ScheduleKey: "daily_backup", DisplayName: "Daily Backup", Status: automation.ScheduleStatusPaused},
-		Automation: automation.Automation{AutomationID: "automation_test", AutomationKey: "daily_backup", DisplayName: "Daily Backup"},
-	}), nil
-}
-
-func (c *fakePortalClient) ResumeSchedule(_ context.Context, _ string, ref string, input automation.UpdateScheduleStatusInput) (response.Envelope[automation.ScheduleDetail], error) {
-	c.resumeScheduleRef = ref
-	if c.optionalErr != nil {
-		return response.Envelope[automation.ScheduleDetail]{}, c.optionalErr
-	}
-	return response.Success("corr_test", automation.ScheduleDetail{
-		Schedule:   automation.Schedule{ScheduleID: firstNonEmpty(ref, "schedule_test"), ScheduleKey: "daily_backup", DisplayName: "Daily Backup", Status: automation.ScheduleStatusActive},
-		Automation: automation.Automation{AutomationID: "automation_test", AutomationKey: "daily_backup", DisplayName: "Daily Backup"},
 	}), nil
 }
 
@@ -7515,22 +6552,6 @@ func (c *fakePortalClient) GetJobOutputs(_ context.Context, _ string, ref string
 	return response.Success("corr_test", []jobs.JobOutput{{JobOutputID: "job_output_test", JobID: firstNonEmpty(ref, "job_recent"), OutputKey: "result", OutputType: "json", Status: "ready", ValueJSON: jsonRaw(`{"ok":true}`)}}), nil
 }
 
-func (c *fakePortalClient) CancelJob(_ context.Context, _ string, input jobs.CancelJobInput) (response.Envelope[jobs.Job], error) {
-	c.jobCancelRef = input.JobRef
-	if c.optionalErr != nil {
-		return response.Envelope[jobs.Job]{}, c.optionalErr
-	}
-	return response.Success("corr_test", jobs.Job{JobID: input.JobRef, JobType: "script", Status: jobs.StatusCancelled, AttemptCount: 1, MaxAttempts: 2}), nil
-}
-
-func (c *fakePortalClient) RetryJob(_ context.Context, _ string, input jobs.RetryJobInput) (response.Envelope[jobs.Job], error) {
-	c.jobRetryRef = input.JobRef
-	if c.optionalErr != nil {
-		return response.Envelope[jobs.Job]{}, c.optionalErr
-	}
-	return response.Success("corr_test", jobs.Job{JobID: input.JobRef, JobType: "script", Status: jobs.StatusQueued, AttemptCount: 1, MaxAttempts: 2}), nil
-}
-
 func (c *fakePortalClient) AcknowledgeJobAttention(_ context.Context, _ string, input jobs.JobAttentionInput) (response.Envelope[jobs.Job], error) {
 	c.jobAcknowledgeRef = input.JobRef
 	if c.optionalErr != nil {
@@ -7558,7 +6579,7 @@ func (c *fakePortalClient) ListRunners(context.Context, string, jobs.RunnerFilte
 	if c.optionalErr != nil {
 		return response.Envelope[[]jobs.Runner]{}, c.optionalErr
 	}
-	return response.Success("corr_test", []jobs.Runner{{RunnerID: "runner_test", RunnerKey: jobs.DefaultRunnerKey, Status: "idle"}}), nil
+	return response.Success("corr_test", []jobs.Runner{{RunnerID: "runner_test", RunnerKey: "main-local-runner", Status: "idle"}}), nil
 }
 
 func (c *fakePortalClient) GetKnowledgeNotesOverview(_ context.Context, _ string, input knowledge.NotesOverviewInput) (response.Envelope[knowledge.NotesOverview], error) {
@@ -8243,28 +7264,6 @@ func (c *fakePortalClient) DeactivateProject(_ context.Context, _ string, ref st
 	}), nil
 }
 
-func (c *fakePortalClient) ArchiveProject(_ context.Context, _ string, ref string, input storagearchive.ProjectArchiveInput) (response.Envelope[storagearchive.ProjectArchiveResult], error) {
-	c.projectArchiveRef = ref
-	c.projectArchiveInput = input
-	if c.optionalErr != nil {
-		return response.Envelope[storagearchive.ProjectArchiveResult]{}, c.optionalErr
-	}
-	return response.Success("corr_test", storagearchive.ProjectArchiveResult{
-		Project: fakeProjectRegistrationDetail(),
-		RuntimeManifest: storagearchive.ProjectRuntimeArchiveManifest{
-			ProjectRuntimeArchiveID: "project_runtime_archive_portal",
-			ProjectSlug:             ref,
-			SourceRef:               firstNonEmpty(input.SourceRef, "/home/loomadmin/loom-box/Projects/"+ref),
-			TargetPath:              firstNonEmpty(input.TargetPath, "main/Archive/Projects/"+ref),
-			SuccessorPolicy:         storagearchive.ProjectRuntimeSuccessorPolicy{Status: "none"},
-		},
-		RuntimeManifestPath:   "/home/loomadmin/loom-box/Archive/Projects/" + ref + "/runtime.json",
-		DryRun:                input.DryRun,
-		StorageArchiveSkipped: input.SkipStorageArchive,
-		SafeToDelete:          input.SkipStorageArchive,
-	}), nil
-}
-
 func (c *fakePortalClient) InspectProjectArchive(_ context.Context, _ string, ref string) (response.Envelope[storagearchive.ProjectArchiveInspectResult], error) {
 	c.projectArchiveInspectRef = ref
 	if c.optionalErr != nil {
@@ -8283,23 +7282,6 @@ func (c *fakePortalClient) InspectProjectArchive(_ context.Context, _ string, re
 			Scripts:                 []storagearchive.ProjectRuntimeSurface{{Key: "main", Status: "disabled"}},
 			WatchedRoots:            []storagearchive.ProjectRuntimeWatchedRoot{{Key: "project", Status: "disabled"}},
 		},
-	}), nil
-}
-
-func (c *fakePortalClient) PlanProjectArchiveRestore(_ context.Context, _ string, ref string, input storagearchive.ProjectArchiveRestoreInput) (response.Envelope[storagearchive.ProjectArchiveRestorePlan], error) {
-	c.projectArchiveRestoreRef = ref
-	c.projectArchiveRestoreInput = input
-	if c.optionalErr != nil {
-		return response.Envelope[storagearchive.ProjectArchiveRestorePlan]{}, c.optionalErr
-	}
-	return response.Success("corr_test", storagearchive.ProjectArchiveRestorePlan{
-		Project:      fakeProjectRegistrationDetail(),
-		ArchiveState: fakeProjectArchiveState(ref),
-		Steps: []storagearchive.ProjectArchivePlanStep{
-			{Key: "storage", Kind: "restore", Status: "would_restore", Summary: "Restore files."},
-			{Key: "runtime", Kind: "restore", Status: "not_migrated", Summary: "Runtime migration is separate."},
-		},
-		DryRun: true,
 	}), nil
 }
 
@@ -8626,24 +7608,6 @@ func (c *fakePortalClient) ListWatchedRootFindings(context.Context, string, main
 	}}), nil
 }
 
-func (c *fakePortalClient) ListProviders(context.Context, string, capabilities.ProviderFilter) (response.Envelope[[]capabilities.ProviderListItem], error) {
-	if c.optionalErr != nil {
-		return response.Envelope[[]capabilities.ProviderListItem]{}, c.optionalErr
-	}
-	return response.Success("corr_test", []capabilities.ProviderListItem{{
-		Provider: capabilities.Provider{
-			ProviderID:     "provider_test",
-			ProviderKey:    "system",
-			CompactAddress: "main@system",
-			DisplayName:    "System",
-			ProviderType:   capabilities.ProviderTypeSystem,
-			Status:         "active",
-		},
-		HealthStatus:       "healthy",
-		AvailabilityStatus: "available",
-	}}), nil
-}
-
 func (c *fakePortalClient) ListServices(_ context.Context, _ string, filter serviceregistry.ServiceFilter) (response.Envelope[[]serviceregistry.ServiceListItem], error) {
 	if c.optionalErr != nil {
 		return response.Envelope[[]serviceregistry.ServiceListItem]{}, c.optionalErr
@@ -8680,182 +7644,4 @@ func (c *fakePortalClient) GetService(_ context.Context, _ string, ref string) (
 			{CapabilityEndpointID: "service_logs", EndpointName: "service.logs", CompactAddress: "main@portal-service.service.logs", Status: capabilities.EndpointStatusActive},
 		},
 	}), nil
-}
-
-func (c *fakePortalClient) GetProvider(_ context.Context, _ string, ref string) (response.Envelope[capabilities.ProviderInspection], error) {
-	c.providerRef = ref
-	if c.optionalErr != nil {
-		return response.Envelope[capabilities.ProviderInspection]{}, c.optionalErr
-	}
-	return response.Success("corr_test", capabilities.ProviderInspection{
-		Provider:       capabilities.Provider{ProviderID: firstNonEmpty(ref, "provider_test"), ProviderKey: "system", CompactAddress: "main@system", DisplayName: "System", ProviderType: capabilities.ProviderTypeSystem, Status: "active"},
-		Health:         &capabilities.ProviderHealth{ProviderID: firstNonEmpty(ref, "provider_test"), HealthStatus: "healthy", AvailabilityStatus: "available", Message: "ok"},
-		Endpoints:      []capabilities.CapabilityEndpoint{{CapabilityEndpointID: "capability_endpoint_test", CompactAddress: "main@system.status.read", Status: "active"}},
-		UsageDocuments: []capabilities.UsageDocument{{CapabilityUsageDocumentID: "usage_doc_test", Title: "Status usage", BodyFormat: "markdown", ReviewStatus: "approved"}},
-	}), nil
-}
-
-func (c *fakePortalClient) GetProviderHealth(_ context.Context, _ string, ref string) (response.Envelope[capabilities.ProviderHealth], error) {
-	c.providerHealthRef = ref
-	if c.optionalErr != nil {
-		return response.Envelope[capabilities.ProviderHealth]{}, c.optionalErr
-	}
-	now := time.Now().UTC()
-	return response.Success("corr_test", capabilities.ProviderHealth{ProviderID: firstNonEmpty(ref, "provider_test"), HealthStatus: "healthy", AvailabilityStatus: "available", LastCheckedAt: &now, LastOKAt: &now, Message: "ok"}), nil
-}
-
-func (c *fakePortalClient) ListProviderAdvertisements(context.Context, string, capabilities.ProviderAdvertisementFilter) (response.Envelope[[]capabilities.ProviderAdvertisement], error) {
-	if c.optionalErr != nil {
-		return response.Envelope[[]capabilities.ProviderAdvertisement]{}, c.optionalErr
-	}
-	return response.Success("corr_test", []capabilities.ProviderAdvertisement{{ProviderAdvertisementID: "provider_advertisement_test", OriginNodeID: "node_workspace", Status: "pending"}}), nil
-}
-
-func (c *fakePortalClient) GetProviderAdvertisement(_ context.Context, _ string, ref string) (response.Envelope[capabilities.ProviderAdvertisementInspection], error) {
-	c.providerAdRef = ref
-	if c.optionalErr != nil {
-		return response.Envelope[capabilities.ProviderAdvertisementInspection]{}, c.optionalErr
-	}
-	return response.Success("corr_test", capabilities.ProviderAdvertisementInspection{
-		Advertisement: capabilities.ProviderAdvertisement{ProviderAdvertisementID: firstNonEmpty(ref, "provider_advertisement_test"), OriginNodeID: "node_workspace", Status: "pending", ReceivedAt: time.Now().UTC()},
-		Endpoints:     []capabilities.CapabilityEndpoint{{CapabilityEndpointID: "capability_endpoint_test", CompactAddress: "workspace@provider.action", Status: "active"}},
-	}), nil
-}
-
-func (c *fakePortalClient) ListCapabilities(context.Context, string, capabilities.CapabilityFilter) (response.Envelope[[]capabilities.CapabilityListItem], error) {
-	if c.capabilitiesErr != nil {
-		return response.Envelope[[]capabilities.CapabilityListItem]{}, c.capabilitiesErr
-	}
-	if c.optionalErr != nil {
-		return response.Envelope[[]capabilities.CapabilityListItem]{}, c.optionalErr
-	}
-	return response.Success("corr_test", []capabilities.CapabilityListItem{{
-		CapabilityEndpoint: capabilities.CapabilityEndpoint{
-			CapabilityEndpointID:        "capability_endpoint_test",
-			CompactAddress:              "main@system.status.read",
-			EndpointName:                "status.read",
-			Form:                        "query",
-			RiskLevel:                   "low",
-			ExecutionAuthorizationLevel: 1,
-			Status:                      "active",
-		},
-		ProviderAddress: "main@system",
-		ProviderKey:     "system",
-		ProviderHealth:  "healthy",
-		ClassName:       "status.read",
-		DisplayName:     "Read System Status",
-		Description:     "Read current system status.",
-	}}), nil
-}
-
-func (c *fakePortalClient) GetCapability(_ context.Context, _ string, ref string) (response.Envelope[capabilities.CapabilityInspection], error) {
-	c.capabilityRef = ref
-	if c.optionalErr != nil {
-		return response.Envelope[capabilities.CapabilityInspection]{}, c.optionalErr
-	}
-	version := capabilities.EndpointVersion{CapabilityEndpointVersionID: "capability_version_test", VersionLabel: "v1", Status: "active"}
-	return response.Success("corr_test", capabilities.CapabilityInspection{
-		Endpoint:       capabilities.CapabilityEndpoint{CapabilityEndpointID: firstNonEmpty(ref, "capability_endpoint_test"), CompactAddress: "main@system.status.read", EndpointName: "status.read", Form: "query", RiskLevel: "low", ExecutionAuthorizationLevel: 1, Status: "active", InputSchemaJSON: jsonRaw(`{"type":"object"}`), OutputSchemaJSON: jsonRaw(`{"type":"object"}`)},
-		Class:          capabilities.CapabilityClass{CapabilityClassID: "capability_class_test", Name: "status.read", DisplayName: "Read System Status"},
-		Provider:       capabilities.Provider{ProviderID: "provider_test", ProviderKey: "system", CompactAddress: "main@system", DisplayName: "System", Status: "active"},
-		ProviderHealth: &capabilities.ProviderHealth{ProviderID: "provider_test", HealthStatus: "healthy"},
-		ActiveVersion:  &version,
-		UsageDocuments: []capabilities.UsageDocument{{CapabilityUsageDocumentID: "usage_doc_test", Title: "Status usage", BodyFormat: "markdown", ReviewStatus: "approved"}},
-	}), nil
-}
-
-func (c *fakePortalClient) GetCapabilityUsageDocs(_ context.Context, _ string, ref string) (response.Envelope[[]capabilities.UsageDocument], error) {
-	c.usageDocsRef = ref
-	if c.optionalErr != nil {
-		return response.Envelope[[]capabilities.UsageDocument]{}, c.optionalErr
-	}
-	return response.Success("corr_test", []capabilities.UsageDocument{{
-		CapabilityUsageDocumentID: "usage_doc_test",
-		TargetKind:                "capability",
-		TargetID:                  firstNonEmpty(ref, "capability_endpoint_test"),
-		Title:                     "Status usage",
-		BodyFormat:                "markdown",
-		Body:                      "Call this capability to read current system status.",
-		ReviewStatus:              "approved",
-	}}), nil
-}
-
-func (c *fakePortalClient) SearchCapabilities(context.Context, string, capabilities.CapabilitySearchInput) (response.Envelope[[]capabilities.CapabilityCandidate], error) {
-	if c.optionalErr != nil {
-		return response.Envelope[[]capabilities.CapabilityCandidate]{}, c.optionalErr
-	}
-	return response.Success("corr_test", []capabilities.CapabilityCandidate{{
-		CapabilityEndpointID: "capability_endpoint_test",
-		CompactAddress:       "main@system.status.read",
-		ProviderAddress:      "main@system",
-		ProviderHealth:       "healthy",
-		DisplayName:          "Read System Status",
-		Form:                 "query",
-		RiskLevel:            "low",
-		Score:                1,
-	}}), nil
-}
-
-func (c *fakePortalClient) ListRuntimeBindings(context.Context, string, capabilities.RuntimeBindingFilter) (response.Envelope[[]capabilities.RuntimeBindingInspection], error) {
-	if c.runtimeBindingsErr != nil {
-		return response.Envelope[[]capabilities.RuntimeBindingInspection]{}, c.runtimeBindingsErr
-	}
-	if c.optionalErr != nil {
-		return response.Envelope[[]capabilities.RuntimeBindingInspection]{}, c.optionalErr
-	}
-	return response.Success("corr_test", []capabilities.RuntimeBindingInspection{fakeRuntimeBindingInspection("runtime_binding_test")}), nil
-}
-
-func (c *fakePortalClient) GetRuntimeBinding(_ context.Context, _ string, ref string) (response.Envelope[capabilities.RuntimeBindingInspection], error) {
-	c.runtimeBindingRef = ref
-	if c.optionalErr != nil {
-		return response.Envelope[capabilities.RuntimeBindingInspection]{}, c.optionalErr
-	}
-	return response.Success("corr_test", fakeRuntimeBindingInspection(firstNonEmpty(ref, "runtime_binding_test"))), nil
-}
-
-func fakeRuntimeBindingInspection(ref string) capabilities.RuntimeBindingInspection {
-	return capabilities.RuntimeBindingInspection{
-		Binding:         capabilities.EndpointRuntimeBinding{RuntimeBindingID: ref, RuntimeKind: capabilities.RuntimeKindCommand, Status: capabilities.RuntimeBindingStatusActive},
-		EndpointVersion: capabilities.EndpointVersion{CapabilityEndpointVersionID: "capability_version_test", VersionLabel: "v1", Status: "active"},
-		Endpoint:        capabilities.CapabilityEndpoint{CapabilityEndpointID: "capability_endpoint_test", CompactAddress: "main@system.status.read", Status: "active"},
-		Provider:        capabilities.Provider{ProviderID: "provider_test", CompactAddress: "main@system", ProviderKey: "system"},
-		Class:           capabilities.CapabilityClass{CapabilityClassID: "capability_class_test", Name: "status.read", DisplayName: "Read System Status"},
-	}
-}
-
-func (c *fakePortalClient) CallCapability(_ context.Context, _ string, input routing.CapabilityCallInput) (response.Envelope[routing.CapabilityCallOutcome], error) {
-	c.callCapability = input
-	if c.optionalErr != nil {
-		return response.Envelope[routing.CapabilityCallOutcome]{}, c.optionalErr
-	}
-	call := routing.CapabilityCall{
-		CapabilityCallID:     "capability_call_portal",
-		RouteID:              "route_portal",
-		ProviderID:           "provider_test",
-		CapabilityEndpointID: "capability_endpoint_test",
-		Operation:            input.Target,
-		ExecutionMode:        routing.ExecutionModeImmediate,
-		Status:               routing.CapabilityCallStatusCompleted,
-	}
-	return response.Success("corr_test", routing.CapabilityCallOutcome{
-		CapabilityCall: call,
-		Route:          routing.Route{RouteID: "route_portal", Status: routing.RouteStatusCompleted},
-		Status:         routing.CapabilityCallStatusCompleted,
-	}), nil
-}
-
-func (c *fakePortalClient) ListCapabilityCalls(context.Context, string, routing.CapabilityCallFilter) (response.Envelope[[]routing.CapabilityCall], error) {
-	if c.optionalErr != nil {
-		return response.Envelope[[]routing.CapabilityCall]{}, c.optionalErr
-	}
-	return response.Success("corr_test", []routing.CapabilityCall{{CapabilityCallID: "capability_call_recent", Status: routing.CapabilityCallStatusCompleted}}), nil
-}
-
-func (c *fakePortalClient) GetCapabilityCall(_ context.Context, _ string, ref string) (response.Envelope[routing.CapabilityCall], error) {
-	c.capabilityCallRef = ref
-	if c.optionalErr != nil {
-		return response.Envelope[routing.CapabilityCall]{}, c.optionalErr
-	}
-	return response.Success("corr_test", routing.CapabilityCall{CapabilityCallID: firstNonEmpty(ref, "capability_call_recent"), RouteID: "route_recent", ProviderID: "provider_test", CapabilityEndpointID: "capability_endpoint_test", Operation: "main@system.status.read", ExecutionMode: routing.ExecutionModeImmediate, Status: routing.CapabilityCallStatusCompleted}), nil
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/communication"
 	"loom.local/loom/internal/config"
 	"loom.local/loom/internal/ids"
@@ -45,7 +46,10 @@ type notesArchivePostgresFixture struct {
 func notesArchiveTestFixture(t *testing.T) *notesArchivePostgresFixture {
 	t.Helper()
 	s, roots := boxSyncedFixture(t)
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	workspaceRoots := storagearchive.TrustedWorkspaceRoots{BoxRoot: filepath.Join(base, "box"), StorageRoot: filepath.Join(base, "storage")}
 	for _, path := range []string{filepath.Join(workspaceRoots.BoxRoot, "Topics", "topic-one"), filepath.Join(workspaceRoots.BoxRoot, "Topics", "neighbour"), filepath.Join(workspaceRoots.StorageRoot, "archive", "topics")} {
 		if err := os.MkdirAll(path, 0o700); err != nil {
@@ -386,17 +390,11 @@ func testNotesArchiveProjectCompletion(t *testing.T, material bool, observe func
 	testNotesArchiveProjectCompletionMode(t, material, false, observe)
 }
 
-// declaration mode changes only the project source fixture; legacy defaults and
-// all existing archive/restore/custody assertions remain shared.
 func testNotesArchiveProjectCompletionMode(t *testing.T, material, declaration bool, observe func(*notesArchivePostgresFixture, KnowledgeObject, SourceLifecycle)) {
-	testNotesArchiveProjectCompletionBoundMode(t, material, declaration, false, observe)
+	testNotesArchiveProjectCompletionPrepared(t, material, declaration, nil, observe)
 }
 
-func testNotesArchiveProjectCompletionBoundMode(t *testing.T, material, declaration, bound bool, observe func(*notesArchivePostgresFixture, KnowledgeObject, SourceLifecycle)) {
-	testNotesArchiveProjectCompletionPrepared(t, material, declaration, bound, nil, observe)
-}
-
-func testNotesArchiveProjectCompletionPrepared(t *testing.T, material, declaration, bound bool, prepare func(*notesArchivePostgresFixture, SourceRoot), observe func(*notesArchivePostgresFixture, KnowledgeObject, SourceLifecycle)) {
+func testNotesArchiveProjectCompletionPrepared(t *testing.T, material, declaration bool, prepare func(*notesArchivePostgresFixture, SourceRoot), observe func(*notesArchivePostgresFixture, KnowledgeObject, SourceLifecycle)) {
 	f := notesArchiveTestFixture(t)
 	mainID := ids.NewNodeID()
 	if _, err := f.s.store.db.Exec(`INSERT INTO nodes.nodes(node_id,node_key,display_name,node_kind,node_role,runtime_class,status)
@@ -425,16 +423,16 @@ func testNotesArchiveProjectCompletionPrepared(t *testing.T, material, declarati
 	if err := os.WriteFile(filepath.Join(active, ".loom", "contracts", "notes.yaml"), []byte(notesContract), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	input, err := projectregistration.BuildInput(projectcontracts.Analyze(active), "notes-archive-acceptance")
-	if err != nil {
-		t.Fatal(err)
-	}
 	req := requestctx.Context{ActorID: f.actor, ActorKey: f.actor, OriginNodeID: *f.root.NodeID, OriginNodeKey: f.root.NodeKey, CorrelationID: "corr_notes_custody_project", FreshnessMode: "live_required", Source: "disposable-acceptance"}
 	project := projects.NewService(f.s.store.db)
 	nodeRoot := t.TempDir()
-	if bound {
+	if declaration {
 		setupBoundPhysicalDeclaration(t, f, req, active, nodeRoot)
 	} else {
+		input, err := projectregistration.BuildInput(projectcontracts.Analyze(active), "notes-archive-acceptance")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := project.RegisterProjectContract(t.Context(), req, input); err != nil {
 			t.Fatal(err)
 		}
@@ -454,7 +452,7 @@ func testNotesArchiveProjectCompletionPrepared(t *testing.T, material, declarati
 	registration := detail.WatchedRootRegistrations[0]
 	nodeStore := noderuntime.NewStore(nodeRoot)
 	for _, item := range detail.WatchedRootRegistrations {
-		if bound {
+		if declaration {
 			if item.SafeRootKey == "project" {
 				t.Fatal("physical fixture did not exercise the bound adapter")
 			}
@@ -466,23 +464,21 @@ func testNotesArchiveProjectCompletionPrepared(t *testing.T, material, declarati
 			t.Fatal(err)
 		}
 	}
-	if material {
-		credential, err := nodes.NewService(f.s.store.db).IssueNodeCredential(t.Context(), req, nodes.IssueNodeCredentialInput{NodeRef: mainID, Reason: "disposable Notes material owner report"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, item := range detail.WatchedRootRegistrations {
-			if _, err := watchedroots.NewService(f.s.store.db).Report(t.Context(), watchedroots.ReportInput{NodeRef: mainID, CredentialToken: credential.CredentialToken, RootKey: item.BackendRootKey, ConfigHash: item.ConfigHash, ConfigJSON: item.ConfigJSON, Status: watchedroots.StatusHealthy}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := project.CorrelateProjectWatchedRootReports(t.Context(), projectID); err != nil {
+	credential, err := nodes.NewService(f.s.store.db).IssueNodeCredential(t.Context(), req, nodes.IssueNodeCredentialInput{NodeRef: mainID, Reason: "disposable Notes archive owner report"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range detail.WatchedRootRegistrations {
+		if _, err := watchedroots.NewService(f.s.store.db).Report(t.Context(), watchedroots.ReportInput{NodeRef: mainID, CredentialToken: credential.CredentialToken, RootKey: item.BackendRootKey, ConfigHash: item.ConfigHash, ConfigJSON: item.ConfigJSON, Status: watchedroots.StatusHealthy}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if err := project.CorrelateProjectWatchedRootReports(t.Context(), projectID); err != nil {
+		t.Fatal(err)
+	}
 	service := storagearchive.NewProjectRuntimeService(storagearchive.ProjectRuntimeDeps{Projects: project, RepositoryState: project,
 		WorkspaceMove: &f.p.Workspace, WorkspaceRoots: f.p.Workspace.Roots,
-		Activation: projectactivation.NewService(projectactivation.Deps{Projects: project}),
+		Activation: projectactivation.NewService(projectactivation.Deps{Projects: project, Capabilities: capabilities.NewService(f.s.store.db)}),
 		RuntimeQuiescence: notesArchiveLocalQuiescence{node: nodeagent.ProjectArchiveQuiescenceService{
 			Config: nodeagent.Config{NodeKey: "main"}, Store: nodeagent.Store{DataDir: nodeRoot}}}})
 	_, req.ScopeID, req.ScopeKey, err = service.ProjectPhysicalScope(t.Context(), projectID)
@@ -600,6 +596,18 @@ func testNotesArchiveProjectCompletionPrepared(t *testing.T, material, declarati
 	var count int
 	if err := f.s.store.db.QueryRow(`SELECT count(*) FROM knowledge.notes_custody_transitions WHERE project_event_id IS NOT NULL`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("project event binding: %d %v", count, err)
+	}
+	var archiveBindings, restoreBindings int
+	if err := f.s.store.db.QueryRowContext(t.Context(), `SELECT
+	 count(*) FILTER (WHERE e.event_type='project.archived' AND e.payload->>'archive_operation_id'=$3),
+	 count(*) FILTER (WHERE e.event_type='project.restored' AND e.payload->>'restore_operation_id'=$4)
+	 FROM knowledge.notes_custody_transitions t
+	 JOIN knowledge.notes_custody_projection_receipts p
+	   ON p.workspace_lifecycle_event_id=t.workspace_lifecycle_event_id AND p.project_event_id=t.project_event_id
+	 JOIN events.events e ON e.event_id=t.project_event_id AND e.target_id=$2
+	 WHERE t.knowledge_object_id=$1`, objects[0].KnowledgeObjectID, projectID, review.Workspace.OperationID, restore.Workspace.OperationID).
+		Scan(&archiveBindings, &restoreBindings); err != nil || archiveBindings != 1 || restoreBindings != 1 {
+		t.Fatalf("custody receipts lost exact project completion evidence: archive=%d restore=%d: %v", archiveBindings, restoreBindings, err)
 	}
 	var writerStatus, cachedRootStatus string
 	wantCached := "active"

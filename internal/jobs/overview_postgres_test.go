@@ -1,28 +1,17 @@
 package jobs
 
 import (
-	"database/sql"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"loom.local/loom/internal/testpg"
 )
 
-// Use only a transaction-local table on the configured test connection. No
-// migrations, bootstrap, real jobs or project state are needed for these reads.
+// Store fixture jobs in a transaction-local table in the isolated database.
 func TestOverviewPredicatesPostgres(t *testing.T) {
-	url := os.Getenv("LOOM_TEST_DB_URL")
-	if url == "" {
-		t.Skip("LOOM_TEST_DB_URL is unset")
-	}
-	db, err := sql.Open("pgx", url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db, _ := testpg.New(t)
 	tx, err := db.BeginTx(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +20,8 @@ func TestOverviewPredicatesPostgres(t *testing.T) {
 	if _, err := tx.ExecContext(t.Context(), `CREATE TEMP TABLE overview_jobs (
 		job_id text, job_type text DEFAULT 'script_run', status text,
 		failure_attention_status text, manual_action_required boolean,
-		scope_id text, created_at timestamptz, updated_at timestamptz,
+		scope_id text, target_kind text, target_id text, failure_code text,
+		created_at timestamptz, updated_at timestamptz,
 		queued_at timestamptz, started_at timestamptz, completed_at timestamptz,
 		failed_at timestamptz, cancelled_at timestamptz
 	) ON COMMIT DROP`); err != nil {
@@ -137,7 +127,7 @@ func TestOverviewPredicatesPostgres(t *testing.T) {
 					var items []OverviewItem
 					for rows.Next() {
 						var item OverviewItem
-						if err := rows.Scan(&item.JobID, &item.JobType, &item.Status, &item.CreatedAt, &item.UpdatedAt, &item.QueuedAt, &item.StartedAt, &item.CompletedAt, &item.FailedAt, &item.CancelledAt, &item.FailureAttentionStatus, &item.ManualActionRequired, &item.ScopeID); err != nil {
+						if err := rows.Scan(&item.JobID, &item.JobType, &item.Status, &item.CreatedAt, &item.UpdatedAt, &item.QueuedAt, &item.StartedAt, &item.CompletedAt, &item.FailedAt, &item.CancelledAt, &item.FailureAttentionStatus, &item.ManualActionRequired, &item.ScopeID, &item.DisplayName, &item.FailureCode); err != nil {
 							t.Fatal(err)
 						}
 						items = append(items, item)

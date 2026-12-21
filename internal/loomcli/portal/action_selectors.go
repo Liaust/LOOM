@@ -6,7 +6,6 @@ import (
 	"unicode"
 
 	"loom.local/loom/internal/box"
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/filepolicy"
 	"loom.local/loom/internal/jobs"
 	"loom.local/loom/internal/lane"
@@ -81,16 +80,9 @@ func StaticScreenActionItems(screen string) []SelectableItem {
 			"worker.selfcheck.run_once",
 			"worker.indexer_text.run_once",
 		}
-	case ScreenAutomations:
-		actionIDs = []string{
-			"worker.automation_scheduler.run_once",
-			"worker.automation_dispatcher.run_once",
-			"worker.direct_event_ingest.run_once",
-		}
 	case ScreenJobs:
 		actionIDs = []string{
 			"worker.indexer_text.run_once",
-			"worker.job_runner.run_once",
 			"worker.job_sweeper.run_once",
 		}
 	}
@@ -117,9 +109,6 @@ func StaticScreenActionItems(screen string) []SelectableItem {
 
 func ScreenSelectableItems(state ScreenState) []SelectableItem {
 	records := ScreenRecordItems(state)
-	if NormalizeScreen(state.Screen) == ScreenCapabilities {
-		return records
-	}
 	actions := screenTopAvailableActionsForRecords(state, records)
 	items := make([]SelectableItem, 0, len(records)+len(actions))
 	for _, action := range actions {
@@ -173,8 +162,6 @@ func ScreenRecordItems(state ScreenState) []SelectableItem {
 		items = notesSelectableItems(state)
 	case ScreenNodes:
 		items = nodesSelectableItems(state)
-	case ScreenCapabilities:
-		items = capabilitiesSelectableItems(state)
 	case ScreenDatabase:
 		items = databaseSelectableItems(state)
 	default:
@@ -198,9 +185,6 @@ func applyMainAvailabilityToSelectableItems(items []SelectableItem, availability
 }
 
 func screenActionOffset(state ScreenState) int {
-	if NormalizeScreen(state.Screen) == ScreenCapabilities {
-		return 0
-	}
 	records := ScreenRecordItems(state)
 	return len(screenTopAvailableActionsForRecords(state, records))
 }
@@ -430,12 +414,6 @@ func operationalActionSectionDefinitions(screen string) []portalActionSectionDef
 			{Key: "storage_notes", Label: "Storage And Notes"},
 			{Key: "health", Label: "Health"},
 		}
-	case ScreenServices:
-		return []portalActionSectionDefinition{
-			{Key: "lifecycle", Label: "Lifecycle"},
-			{Key: "inspect", Label: "Inspect"},
-			{Key: "diagnostics", Label: "Diagnostics"},
-		}
 	case ScreenAutomations:
 		return []portalActionSectionDefinition{
 			{Key: "run_workers", Label: "Run Workers"},
@@ -517,12 +495,6 @@ func operationalActionGroupDefinitions(screen string) []portalActionGroupDefinit
 		return []portalActionGroupDefinition{
 			{Key: "project_export", SectionKey: "exports", Label: "Export Project...", Description: "Create human, portable, or archival tar exports locally or download them from main."},
 		}
-	case ScreenServices:
-		return []portalActionGroupDefinition{
-			{Key: "service_lifecycle", SectionKey: "lifecycle", Label: "Lifecycle...", Description: "Start, stop, or restart an allowlisted service."},
-			{Key: "service_inspect", SectionKey: "inspect", Label: "Inspect...", Description: "Inspect service status and registration state."},
-			{Key: "service_diagnostics", SectionKey: "diagnostics", Label: "Diagnostics...", Description: "Read bounded, redacted service logs."},
-		}
 	case ScreenStorage:
 		return []portalActionGroupDefinition{
 			{Key: "protection_checks", SectionKey: "protection", Label: "Protection Checks...", Description: "Inspect safety, retention, and safe-delete checks."},
@@ -537,16 +509,14 @@ func operationalActionGroupDefinitions(screen string) []portalActionGroupDefinit
 		}
 	case ScreenJobs:
 		return []portalActionGroupDefinition{
-			{Key: "run", SectionKey: "run_workers", Label: "Run...", Description: "Run job and index workers."},
+			{Key: "run", SectionKey: "run_workers", Label: "Run...", Description: "Run indexing or job housekeeping."},
 			{Key: "indexing", SectionKey: "search_indexing", Label: "Indexing...", Description: "Inspect and explain search index work."},
-			{Key: "retry", SectionKey: "repair", Label: "Repair...", Description: "Retry, cancel, acknowledge, or archive job and index work."},
+			{Key: "retry", SectionKey: "repair", Label: "Repair...", Description: "Manage failed-job attention or repair index work."},
 			{Key: "check", SectionKey: "inspect", Label: "Check...", Description: "Inspect jobs, runners, and index state."},
 			{Key: "logs", SectionKey: "logs_outputs", Label: "Logs...", Description: "Inspect job logs, outputs, and worker run history."},
 		}
 	case ScreenAutomations:
 		return []portalActionGroupDefinition{
-			{Key: "run", SectionKey: "run_workers", Label: "Run...", Description: "Run automation workers."},
-			{Key: "controls", SectionKey: "controls", Label: "Controls...", Description: "Fire, pause, resume, or test automation inputs."},
 			{Key: "check", SectionKey: "inspect", Label: "Check...", Description: "Inspect schedules, endpoints, and automation records."},
 			{Key: "logs", SectionKey: "logs_payloads", Label: "Logs...", Description: "Inspect fires, events, invocations, and payloads."},
 		}
@@ -632,15 +602,6 @@ func operationalActionSectionForAction(screen string, action PortalAction) strin
 			return "health"
 		case PortalExecutorProjectInspect, PortalExecutorProjectArchiveInspect, PortalExecutorProjectArchiveRestore, PortalExecutorProjectScaffoldBackend, PortalExecutorProjectScaffoldCleanup, PortalExecutorProjectArchive:
 			return "lifecycle"
-		}
-	case ScreenServices:
-		switch serviceOperationFromAction(action) {
-		case "start", "stop", "restart":
-			return "lifecycle"
-		case "logs":
-			return "diagnostics"
-		default:
-			return "inspect"
 		}
 	case ScreenNotes:
 		if strings.HasPrefix(action.ID, "notes.pipeline.process.") {
@@ -736,15 +697,6 @@ func operationalActionGroupKeyForAction(screen string, action PortalAction) stri
 		case PortalExecutorProjectExportLocal, PortalExecutorProjectExportBackend:
 			return "project_export"
 		}
-	case ScreenServices:
-		switch serviceOperationFromAction(action) {
-		case "start", "stop", "restart":
-			return "service_lifecycle"
-		case "logs":
-			return "service_diagnostics"
-		default:
-			return "service_inspect"
-		}
 	case ScreenStorage:
 		switch action.Executor.Kind {
 		case PortalExecutorStorageSafeToDelete:
@@ -769,7 +721,7 @@ func operationalActionGroupKeyForAction(screen string, action PortalAction) stri
 			return "run"
 		case PortalExecutorIndexInspect, PortalExecutorIndexExplainObject:
 			return "indexing"
-		case PortalExecutorJobRetry, PortalExecutorJobCancel, PortalExecutorJobAttentionAcknowledge, PortalExecutorJobAttentionArchive, PortalExecutorIndexRetry, PortalExecutorIndexRetryFailed, PortalExecutorIndexRebuildObject:
+		case PortalExecutorJobAttentionAcknowledge, PortalExecutorJobAttentionArchive, PortalExecutorIndexRetry, PortalExecutorIndexRetryFailed, PortalExecutorIndexRebuildObject:
 			return "retry"
 		case PortalExecutorJobInspect, PortalExecutorWorkerInspect, PortalExecutorRecordInspect:
 			return "check"
@@ -780,7 +732,7 @@ func operationalActionGroupKeyForAction(screen string, action PortalAction) stri
 		switch action.Executor.Kind {
 		case PortalExecutorWorkerRunOnce:
 			return "run"
-		case PortalExecutorScheduleFireNow, PortalExecutorSchedulePause, PortalExecutorScheduleResume, PortalExecutorUnsupported:
+		case PortalExecutorUnsupported:
 			return "controls"
 		case PortalExecutorScheduleInspect, PortalExecutorDirectEndpointInspect, PortalExecutorRecordInspect, PortalExecutorWorkerInspect:
 			return "check"
@@ -964,13 +916,6 @@ func portalActionPresentationFor(action PortalAction) portalActionPresentation {
 		PortalExecutorDirectEventInspect,
 		PortalExecutorDirectEventRawPayload,
 		PortalExecutorInvocationInspect,
-		PortalExecutorProviderInspect,
-		PortalExecutorProviderHealth,
-		PortalExecutorProviderAdInspect,
-		PortalExecutorCapabilityInspect,
-		PortalExecutorCapabilityUsageDocs,
-		PortalExecutorCapabilityCallInspect,
-		PortalExecutorRuntimeBindingInspect,
 		PortalExecutorProjectInspect,
 		PortalExecutorProjectValidateLocal,
 		PortalExecutorProjectValidateBackend,
@@ -1005,10 +950,6 @@ func portalActionIsStaticWorkerShortcut(action PortalAction) bool {
 	switch action.ID {
 	case "worker.selfcheck.run_once",
 		"worker.indexer_text.run_once",
-		"worker.automation_scheduler.run_once",
-		"worker.automation_dispatcher.run_once",
-		"worker.direct_event_ingest.run_once",
-		"worker.job_runner.run_once",
 		"worker.job_sweeper.run_once":
 		return true
 	default:
@@ -1059,7 +1000,6 @@ func ScreenAvailableActionsForRecords(state ScreenState, records []SelectableIte
 		add(NewBoxWatchPlanAction(state.Data.Box.Status))
 		add(NewBoxWatchStatusAction(state.Data.Box.Status))
 		add(NewBoxWatchApplyAction(state.Data.Box.Status))
-		add(NewBoxProjectScaffoldAction(state.Data.Box.Status))
 	case ScreenStorage:
 		add(NewStorageRetentionStatusAction(state.Data.Storage.RetentionStatus))
 		add(NewMainDocumentsStatusAction(state.Data.Storage.MainDocumentsStatus))
@@ -1071,7 +1011,7 @@ func ScreenAvailableActionsForRecords(state ScreenState, records []SelectableIte
 	case ScreenBackground:
 		archivedProjects := archivedProjectIndexFromProjects(state.Data.Background.ArchivedProjects)
 		for _, worker := range state.Data.Background.Workers {
-			if archivedProjects.workerArchived(worker) {
+			if worker.WorkerKind == workers.KindJobRunner || archivedProjects.workerArchived(worker) {
 				continue
 			}
 			add(NewWorkerRunOnceAction(worker, ScreenBackground))
@@ -1100,7 +1040,7 @@ func ScreenAvailableActionsForRecords(state ScreenState, records []SelectableIte
 				continue
 			}
 			switch worker.WorkerKind {
-			case workers.KindIndexerText, workers.KindJobRunner, workers.KindJobSweeper:
+			case workers.KindIndexerText, workers.KindJobSweeper:
 				add(NewWorkerRunOnceAction(worker, ScreenJobs))
 			}
 		}
@@ -1182,7 +1122,7 @@ func boxSelectableItems(state ScreenState) []SelectableItem {
 		RecordRef:      status.RootPath,
 		RecordLabel:    "LOOM Box",
 		PrimaryAction:  actionPtr(NewBoxInspectAction(status)),
-		RelatedActions: []PortalAction{NewBoxInitAction(status), NewBoxWatchPlanAction(status), NewBoxWatchStatusAction(status), NewBoxProjectScaffoldAction(status)},
+		RelatedActions: []PortalAction{NewBoxInitAction(status), NewBoxWatchPlanAction(status), NewBoxWatchStatusAction(status)},
 	})
 	if portalHasWorkspaceLane(status) {
 		for _, pending := range status.Lane.Items {
@@ -1230,8 +1170,6 @@ func boxSelectableItems(state ScreenState) []SelectableItem {
 		inspect := NewBoxPathInspectAction("folder", area, status)
 		related := []PortalAction{}
 		switch area.Key {
-		case box.AreaProjects:
-			related = append(related, NewBoxProjectScaffoldAction(status))
 		case box.AreaNotes, box.AreaDocuments, box.AreaLaunchpad:
 			related = append(related, NewBoxWatchPlanAction(status), NewBoxWatchStatusAction(status))
 		}
@@ -1396,7 +1334,7 @@ func projectHomeSelectableItems(builder *projectSelectableBuilder) {
 func projectDetailSelectableItems(builder *projectSelectableBuilder) {
 	data := builder.data
 	builder.addRecord(projectSectionSelectableItem(data, ProjectExplorerStructure, "Structure", "Facets, contracts, validation, and registration plan."))
-	builder.addRecord(projectSectionSelectableItem(data, ProjectExplorerRuntime, "Runtime", "Capabilities, workflows, schedules, direct events, and bindings."))
+	builder.addRecord(projectSectionSelectableItem(data, ProjectExplorerRuntime, "Runtime", "Workflows, schedules, direct events, and services."))
 	storage := projectSectionSelectableItem(data, ProjectExplorerStorage, "Storage", "Watched roots, sync status, backup status, and findings.")
 	storage.RelatedActions = append(storage.RelatedActions, NewProjectExportActions(projectActionDetail(data), ScreenProjects)...)
 	builder.addRecord(storage)
@@ -1413,12 +1351,6 @@ func projectStructureSelectableItems(builder *projectSelectableBuilder) {
 		inspect := NewProjectFacetInspectAction(data.RegistrationDetail, facet, ScreenProjects)
 		ref := data.SelectedProjectRef + "." + facet.FacetKey
 		related := []PortalAction{}
-		if facet.Enabled && facet.Present {
-			related = append(related, NewProjectActivateAction(data.RegistrationDetail, facet.FacetKey, ScreenProjects))
-			if facet.FacetStatus == projects.ProjectFacetStatusActivated {
-				related = append(related, NewProjectDeactivateAction(data.RegistrationDetail, facet.FacetKey, ScreenProjects))
-			}
-		}
 		builder.addRecord(SelectableItem{
 			Kind:           SelectableKindRecord,
 			Label:          facet.FacetKey,
@@ -1438,8 +1370,6 @@ func projectRuntimeSelectableItems(builder *projectSelectableBuilder) {
 	for _, workflow := range data.Workflows {
 		inspect := NewProjectWorkflowInspectAction(data.RegistrationDetail, workflow, ScreenProjects)
 		related := []PortalAction{
-			NewProjectWorkflowCapabilityInspectAction(data.RegistrationDetail, workflow, ScreenProjects),
-			NewProjectWorkflowCapabilityCallAction(data.RegistrationDetail, workflow, ScreenProjects),
 			NewProjectWorkflowJobsAction(data.RegistrationDetail, workflow, ScreenProjects),
 		}
 		ref := data.SelectedProjectRef + ".workflow." + firstNonEmpty(workflow.WorkflowID, workflow.Name)
@@ -1454,54 +1384,6 @@ func projectRuntimeSelectableItems(builder *projectSelectableBuilder) {
 			RecordLabel:    label,
 			PrimaryAction:  actionPtr(inspect),
 			RelatedActions: related,
-		})
-	}
-	for _, provider := range data.Providers {
-		inspect := NewProviderInspectAction(provider, ScreenProjects)
-		ref := firstNonEmpty(provider.Provider.CompactAddress, provider.Provider.ProviderKey, provider.Provider.ProviderID)
-		builder.addRecord(SelectableItem{
-			Kind:           SelectableKindRecord,
-			Label:          providerLabel(provider),
-			Description:    firstNonEmpty(provider.Provider.ProviderType, provider.Provider.Description),
-			Screen:         ScreenProjects,
-			RecordKind:     "project_provider",
-			RecordRef:      ref,
-			RecordLabel:    providerLabel(provider),
-			PrimaryAction:  actionPtr(inspect),
-			RelatedActions: []PortalAction{NewProviderHealthAction(provider, ScreenProjects)},
-		})
-	}
-	for _, capability := range data.Capabilities {
-		inspect := NewCapabilityInspectAction(capability, ScreenProjects)
-		ref := firstNonEmpty(capability.CapabilityEndpoint.CompactAddress, capability.CapabilityEndpoint.CapabilityEndpointID)
-		related := []PortalAction{NewCapabilityUsageDocsAction(capability, ScreenProjects), NewCapabilityCallAction(capability, ScreenProjects)}
-		if binding, ok := projectRuntimeBindingForCapability(data, capability); ok {
-			related = append(related, NewRuntimeBindingInspectAction(binding, ScreenProjects))
-		}
-		builder.addRecord(SelectableItem{
-			Kind:           SelectableKindRecord,
-			Label:          ref,
-			Description:    firstNonEmpty(capability.DisplayName, capability.Description, capability.ClassName),
-			Screen:         ScreenProjects,
-			RecordKind:     "project_capability",
-			RecordRef:      ref,
-			RecordLabel:    ref,
-			PrimaryAction:  actionPtr(inspect),
-			RelatedActions: related,
-		})
-	}
-	for _, binding := range data.RuntimeBindings {
-		inspect := NewRuntimeBindingInspectAction(binding, ScreenProjects)
-		ref := binding.Binding.RuntimeBindingID
-		builder.addRecord(SelectableItem{
-			Kind:          SelectableKindRecord,
-			Label:         firstNonEmpty(binding.Endpoint.CompactAddress, ref),
-			Description:   firstNonEmpty(binding.Binding.RuntimeKind, binding.Binding.Status),
-			Screen:        ScreenProjects,
-			RecordKind:    "project_runtime_binding",
-			RecordRef:     ref,
-			RecordLabel:   firstNonEmpty(binding.Endpoint.CompactAddress, ref),
-			PrimaryAction: actionPtr(inspect),
 		})
 	}
 	for _, schedule := range data.Schedules {
@@ -1521,14 +1403,13 @@ func projectRuntimeSelectableItems(builder *projectSelectableBuilder) {
 		inspect := NewDirectEventEndpointInspectAction(endpoint, ScreenProjects)
 		ref := firstNonEmpty(endpoint.EndpointID, endpoint.EndpointSlug)
 		builder.addRecord(SelectableItem{
-			Kind:           SelectableKindRecord,
-			Label:          firstNonEmpty(endpoint.DisplayName, endpoint.EndpointSlug, endpoint.EndpointID),
-			Screen:         ScreenProjects,
-			RecordKind:     "project_direct_event_endpoint",
-			RecordRef:      ref,
-			RecordLabel:    firstNonEmpty(endpoint.DisplayName, endpoint.EndpointSlug, endpoint.EndpointID),
-			PrimaryAction:  actionPtr(inspect),
-			RelatedActions: []PortalAction{NewDirectEventEndpointTestAction(endpoint, ScreenProjects)},
+			Kind:          SelectableKindRecord,
+			Label:         firstNonEmpty(endpoint.DisplayName, endpoint.EndpointSlug, endpoint.EndpointID),
+			Screen:        ScreenProjects,
+			RecordKind:    "project_direct_event_endpoint",
+			RecordRef:     ref,
+			RecordLabel:   firstNonEmpty(endpoint.DisplayName, endpoint.EndpointSlug, endpoint.EndpointID),
+			PrimaryAction: actionPtr(inspect),
 		})
 	}
 	for _, event := range data.DirectEvents {
@@ -1581,7 +1462,7 @@ func projectTimelineSelectableItems(builder *projectSelectableBuilder) {
 	for _, job := range data.Jobs {
 		inspect := NewJobInspectAction(job, ScreenProjects)
 		ref := job.JobID
-		related := jobRelatedActions(job, ScreenProjects, false)
+		related := jobRelatedActions(job, ScreenProjects)
 		builder.addRecord(SelectableItem{
 			Kind:           SelectableKindRecord,
 			Label:          jobLabel(job),
@@ -1597,7 +1478,7 @@ func projectTimelineSelectableItems(builder *projectSelectableBuilder) {
 	for _, job := range data.FailedJobs {
 		inspect := NewJobInspectAction(job, ScreenProjects)
 		ref := job.JobID
-		related := jobRelatedActions(job, ScreenProjects, false)
+		related := jobRelatedActions(job, ScreenProjects)
 		builder.addRecord(SelectableItem{
 			Kind:           SelectableKindRecord,
 			Label:          jobLabel(job),
@@ -1608,20 +1489,6 @@ func projectTimelineSelectableItems(builder *projectSelectableBuilder) {
 			RecordLabel:    jobLabel(job),
 			PrimaryAction:  actionPtr(inspect),
 			RelatedActions: related,
-		})
-	}
-	for _, call := range data.CapabilityCalls {
-		inspect := NewCapabilityCallInspectAction(call, ScreenProjects)
-		ref := call.CapabilityCallID
-		builder.addRecord(SelectableItem{
-			Kind:          SelectableKindRecord,
-			Label:         firstNonEmpty(call.Operation, ref),
-			Description:   call.Status,
-			Screen:        ScreenProjects,
-			RecordKind:    "project_capability_call",
-			RecordRef:     ref,
-			RecordLabel:   firstNonEmpty(call.Operation, ref),
-			PrimaryAction: actionPtr(inspect),
 		})
 	}
 }
@@ -1751,17 +1618,6 @@ func projectInlineActionItem(action PortalAction, parentRef string) SelectableIt
 	}
 }
 
-func projectRuntimeBindingForCapability(data ProjectsData, capability capabilities.CapabilityListItem) (capabilities.RuntimeBindingInspection, bool) {
-	endpointID := capability.CapabilityEndpoint.CapabilityEndpointID
-	address := capability.CapabilityEndpoint.CompactAddress
-	for _, binding := range data.RuntimeBindings {
-		if binding.Endpoint.CapabilityEndpointID == endpointID || binding.Endpoint.CompactAddress == address {
-			return binding, true
-		}
-	}
-	return capabilities.RuntimeBindingInspection{}, false
-}
-
 func ScreenActions(state ScreenState) []PortalAction {
 	seen := map[string]bool{}
 	result := []PortalAction{}
@@ -1788,11 +1644,6 @@ func ScreenActions(state ScreenState) []PortalAction {
 	}
 	if NormalizeScreen(state.Screen) == ScreenProjects {
 		for _, action := range projectAllDomainActions(state.Data.Projects) {
-			add(action)
-		}
-	}
-	if NormalizeScreen(state.Screen) == ScreenCapabilities {
-		for _, action := range allCapabilityDomainActions(state.Data.Capabilities) {
 			add(action)
 		}
 	}
@@ -1823,7 +1674,7 @@ func projectActionsForCurrentView(data ProjectsData) []PortalAction {
 }
 
 func projectHomeActions(data ProjectsData) []PortalAction {
-	return []PortalAction{NewProjectScaffoldOnBackendAction(ScreenProjects, data.Box.Status)}
+	return nil
 }
 
 func projectDetailActions(data ProjectsData) []PortalAction {
@@ -1833,11 +1684,7 @@ func projectDetailActions(data ProjectsData) []PortalAction {
 		NewProjectInspectAction(project, ScreenProjects),
 		NewProjectAutomationHealthAction(detail, ScreenProjects),
 		NewProjectRegistrationPlanAction(detail, ScreenProjects),
-		NewProjectRegisterBackendAction(detail, ScreenProjects),
-		NewProjectAddFacetAction(detail, ScreenProjects),
 		NewProjectDoctorAction(detail, ScreenProjects),
-		NewProjectActivateAction(detail, "", ScreenProjects),
-		NewProjectArchiveAction(detail, ScreenProjects),
 	}
 	return actions
 }
@@ -1850,13 +1697,9 @@ func projectStructureActions(data ProjectsData) []PortalAction {
 	}
 	actions = appendProjectActionIfAvailable(actions, NewProjectValidateLocalAction(detail, ScreenProjects))
 	actions = append(actions,
-		NewProjectRegisterBackendAction(detail, ScreenProjects),
 		NewProjectRegistrationPlanAction(detail, ScreenProjects),
-		NewProjectAddFacetAction(detail, ScreenProjects),
-		NewProjectRegenerateMissingContractsAction(detail, ScreenProjects),
 		NewProjectDoctorAction(detail, ScreenProjects),
 	)
-	actions = appendProjectActionIfAvailable(actions, NewProjectMigrateLayoutAction(detail, data.BackendAnalysis, ScreenProjects))
 	return actions
 }
 
@@ -1864,11 +1707,6 @@ func projectRuntimeActions(data ProjectsData) []PortalAction {
 	detail := projectActionDetail(data)
 	return []PortalAction{
 		NewProjectAutomationHealthAction(detail, ScreenProjects),
-		NewProjectRegisterRuntimeAction(detail, ScreenProjects),
-		NewProjectValidateRuntimeAction(detail, ScreenProjects),
-		NewProjectDisableRuntimeAction(detail, ScreenProjects),
-		NewProjectActivateAction(detail, "scripts", ScreenProjects),
-		NewProjectActivateAction(detail, "workflows", ScreenProjects),
 	}
 }
 
@@ -1878,8 +1716,6 @@ func projectStorageActions(data ProjectsData) []PortalAction {
 		NewProjectWatchPlanAction(detail, ScreenProjects),
 		NewProjectSyncStatusAction(detail, ScreenProjects),
 		NewProjectBackupStatusAction(detail, ScreenProjects),
-		NewProjectActivateAction(detail, "watched_roots", ScreenProjects),
-		NewProjectArchiveAction(detail, ScreenProjects),
 	}
 }
 
@@ -1896,7 +1732,6 @@ func archivedProjectActions(data ProjectsData) []PortalAction {
 	actions := []PortalAction{
 		NewProjectRepositoryStatusAction(data.RepositoryStatus, ScreenProjects),
 		NewProjectInspectArchiveAction(detail, ScreenProjects),
-		NewProjectRestoreReactivateAction(detail, ScreenProjects),
 	}
 	for _, repository := range data.RepositoryStatus.Repositories {
 		actions = append(actions, NewProjectRepositoryInspectAction(data.SelectedProjectRef, data.RepositoryStatus.Source, repository, ScreenProjects))
@@ -1917,36 +1752,18 @@ func projectAllDomainActions(data ProjectsData) []PortalAction {
 		NewProjectRepositoryStatusAction(data.RepositoryStatus, ScreenProjects),
 		NewProjectAutomationHealthAction(detail, ScreenProjects),
 		NewProjectValidateBackendAction(detail, ScreenProjects),
-		NewProjectRegisterBackendAction(detail, ScreenProjects),
 		NewProjectRegistrationPlanAction(detail, ScreenProjects),
 		NewProjectDoctorAction(detail, ScreenProjects),
 		NewProjectDiffAction(detail, ScreenProjects),
-		NewProjectActivateAction(detail, "", ScreenProjects),
-		NewProjectActivateAction(detail, "all", ScreenProjects),
 		NewProjectWatchPlanAction(detail, ScreenProjects),
 		NewProjectSyncStatusAction(detail, ScreenProjects),
 		NewProjectBackupStatusAction(detail, ScreenProjects),
-		NewProjectAddFacetAction(detail, ScreenProjects),
-		NewProjectRegenerateMissingContractsAction(detail, ScreenProjects),
-		NewProjectRegisterRuntimeAction(detail, ScreenProjects),
-		NewProjectValidateRuntimeAction(detail, ScreenProjects),
-		NewProjectDisableRuntimeAction(detail, ScreenProjects),
-		NewProjectArchiveAction(detail, ScreenProjects),
 		NewProjectInspectArchiveAction(detail, ScreenProjects),
-		NewProjectRestoreReactivateAction(detail, ScreenProjects),
 	)
 	actions = append(actions, NewProjectExportActions(detail, ScreenProjects)...)
-	actions = appendProjectActionIfAvailable(actions, NewProjectMigrateLayoutAction(detail, data.BackendAnalysis, ScreenProjects))
 	actions = appendProjectActionIfAvailable(actions, NewProjectValidateLocalAction(detail, ScreenProjects))
-	actions = appendProjectActionIfAvailable(actions, NewProjectScaffoldCleanupAction(detail, ScreenProjects))
 	for _, facet := range detail.Facets {
 		actions = append(actions, NewProjectFacetInspectAction(detail, facet, ScreenProjects))
-		if facet.Enabled && facet.Present {
-			actions = append(actions, NewProjectActivateAction(detail, facet.FacetKey, ScreenProjects))
-			if facet.FacetStatus == projects.ProjectFacetStatusActivated {
-				actions = append(actions, NewProjectDeactivateAction(detail, facet.FacetKey, ScreenProjects))
-			}
-		}
 	}
 	for _, repository := range data.RepositoryStatus.Repositories {
 		actions = append(actions, NewProjectRepositoryInspectAction(data.SelectedProjectRef, data.RepositoryStatus.Source, repository, ScreenProjects))
@@ -1978,24 +1795,6 @@ func projectActionDetail(data ProjectsData) projects.ProjectRegistrationDetail {
 		}
 	}
 	return detail
-}
-
-func allCapabilityDomainActions(data CapabilitiesData) []PortalAction {
-	archivedProjects := archivedProjectIndexFromProjects(data.ArchivedProjects)
-	actions := []PortalAction{}
-	for _, provider := range data.Providers {
-		actions = append(actions, NewProviderInspectAction(provider, ScreenCapabilities), NewProviderHealthAction(provider, ScreenCapabilities))
-	}
-	for _, capability := range data.Capabilities {
-		actions = append(actions, NewCapabilityInspectAction(capability, ScreenCapabilities), NewCapabilityUsageDocsAction(capability, ScreenCapabilities))
-		if !archivedProjects.capabilityArchived(capability) {
-			actions = append(actions, NewCapabilityCallAction(capability, ScreenCapabilities))
-		}
-	}
-	for _, advertisement := range data.Advertisements {
-		actions = append(actions, NewProviderAdvertisementInspectAction(advertisement, ScreenCapabilities))
-	}
-	return actions
 }
 
 func SelectedPortalAction(state ScreenState) (PortalAction, bool) {
@@ -2038,7 +1837,7 @@ func backgroundSelectableItems(state ScreenState) []SelectableItem {
 	addWorker := func(worker workers.WorkerListItem) {
 		inspect := NewWorkerInspectAction(worker, ScreenBackground)
 		related := []PortalAction{NewWorkerRunsAction(worker, ScreenBackground)}
-		if !archivedProjects.workerArchived(worker) {
+		if worker.WorkerKind != workers.KindJobRunner && !archivedProjects.workerArchived(worker) {
 			related = append(related, NewWorkerRunOnceAction(worker, ScreenBackground))
 		}
 		addCandidate(SelectableItem{
@@ -2112,8 +1911,8 @@ func backgroundSelectableItems(state ScreenState) []SelectableItem {
 			PrimaryAction: actionPtr(inspect),
 		}, false)
 	}
-	if hasDBStatus(data.DBStatus) {
-		inspect := NewMaintenanceDBInspectAction(data.DBStatus)
+	if data.DatabaseOverview != nil {
+		inspect := NewMaintenanceDBInspectAction(*data.DatabaseOverview)
 		addCandidate(SelectableItem{
 			Kind:          SelectableKindRecord,
 			Label:         "Database Maintenance",
@@ -2142,7 +1941,6 @@ func backgroundSelectableItems(state ScreenState) []SelectableItem {
 
 func automationsSelectableItems(state ScreenState) []SelectableItem {
 	data := state.Data.Automations
-	archived := newArchivedAutomationContext(data)
 	allItems := []SelectableItem{}
 	visibleItems := []SelectableItem{}
 	add := func(kind, ref, label string, primary PortalAction, related []PortalAction, visible bool) {
@@ -2166,11 +1964,7 @@ func automationsSelectableItems(state ScreenState) []SelectableItem {
 	}
 	for _, schedule := range data.Schedules {
 		inspect := NewScheduleInspectAction(schedule, ScreenAutomations)
-		related := []PortalAction{}
-		if !archived.scheduleArchived(schedule) {
-			related = append(related, NewScheduleFireNowAction(schedule, ScreenAutomations), NewSchedulePauseAction(schedule, ScreenAutomations), NewScheduleResumeAction(schedule, ScreenAutomations))
-		}
-		add("schedule", schedule.ScheduleID, firstNonEmpty(schedule.DisplayName, schedule.ScheduleKey, schedule.ScheduleID), inspect, related, true)
+		add("schedule", schedule.ScheduleID, firstNonEmpty(schedule.DisplayName, schedule.ScheduleKey, schedule.ScheduleID), inspect, nil, true)
 	}
 	for _, integration := range data.Integrations {
 		inspect := NewIntegrationInspectAction(integration, ScreenAutomations)
@@ -2182,11 +1976,7 @@ func automationsSelectableItems(state ScreenState) []SelectableItem {
 	}
 	for _, endpoint := range data.DirectEventEndpoints {
 		inspect := NewDirectEventEndpointInspectAction(endpoint, ScreenAutomations)
-		related := []PortalAction{}
-		if !archived.directEndpointArchived(endpoint) {
-			related = append(related, NewDirectEventEndpointTestAction(endpoint, ScreenAutomations))
-		}
-		add("direct_event_endpoint", endpoint.EndpointID, firstNonEmpty(endpoint.DisplayName, endpoint.EndpointSlug, endpoint.EndpointID), inspect, related, true)
+		add("direct_event_endpoint", endpoint.EndpointID, firstNonEmpty(endpoint.DisplayName, endpoint.EndpointSlug, endpoint.EndpointID), inspect, nil, true)
 	}
 	for _, event := range data.DirectEvents {
 		inspect := NewDirectEventInspectAction(event, ScreenAutomations)
@@ -2201,7 +1991,6 @@ func automationsSelectableItems(state ScreenState) []SelectableItem {
 
 func jobsSelectableItems(state ScreenState) []SelectableItem {
 	data := state.Data.Jobs
-	archivedProjects := archivedProjectIndexFromProjects(data.ArchivedProjects)
 	allItems := []SelectableItem{}
 	visibleItems := []SelectableItem{}
 	addCandidate := func(item SelectableItem, visible bool) {
@@ -2214,7 +2003,7 @@ func jobsSelectableItems(state ScreenState) []SelectableItem {
 		inspect := NewJobInspectAction(job, ScreenJobs)
 		ref := job.JobID
 		label := firstNonEmpty(job.JobID, job.JobType)
-		related := jobRelatedActions(job, ScreenJobs, archivedProjects.jobArchived(job))
+		related := jobRelatedActions(job, ScreenJobs)
 		addCandidate(SelectableItem{Kind: SelectableKindRecord, Screen: ScreenJobs, RecordKind: kind, RecordRef: ref, Label: label, RecordLabel: label, PrimaryAction: actionPtr(inspect), RelatedActions: related}, visible)
 	}
 	for _, job := range data.FailedJobs {
@@ -2275,13 +2064,10 @@ func jobsSelectableItems(state ScreenState) []SelectableItem {
 	return withOperationalActionGroupsFromCandidates(state, visibleItems, allItems)
 }
 
-func jobRelatedActions(job jobs.Job, screen string, archivedContext bool) []PortalAction {
+func jobRelatedActions(job jobs.Job, screen string) []PortalAction {
 	related := []PortalAction{NewJobLogsInspectAction(job, screen), NewJobOutputsInspectAction(job, screen)}
 	if jobs.JobNeedsFailureAttention(job) {
 		related = append(related, NewJobAcknowledgeAttentionAction(job, screen), NewJobArchiveAttentionAction(job, screen))
-	}
-	if !archivedContext {
-		related = append(related, NewJobRetryAction(job, screen), NewJobCancelAction(job, screen))
 	}
 	return related
 }
@@ -2479,95 +2265,6 @@ func NewNodeFindingGroupInspectAction(data NodesData, group nodeFindingGroup) Po
 		"finding_id": firstNonEmpty(group.Prototype.WatchedRootFindingID, "-"),
 	}
 	return NewPortalRecordInspectAction("nodes", ScreenNodes, "watched_root_finding_group", group.Ref, firstNonEmpty(group.Summary, group.Kind, "Watched-root finding"), payload)
-}
-
-func capabilitiesSelectableItems(state ScreenState) []SelectableItem {
-	data := state.Data.Capabilities
-	explorer := normalizeCapabilityExplorerState(data)
-	archivedProjects := archivedProjectIndexFromProjects(data.ArchivedProjects)
-	items := []SelectableItem{}
-	row := 0
-	add := func(item SelectableItem) {
-		item.Screen = ScreenCapabilities
-		item.RowIndex = row
-		items = append(items, item)
-		row++
-	}
-
-	for _, explorerRow := range capabilityExplorerRows(data) {
-		switch explorerRow.Kind {
-		case CapabilityExplorerRowScope:
-			add(SelectableItem{
-				Kind:        SelectableKindRecord,
-				Label:       explorerRow.Label,
-				Description: explorerRow.Description,
-				RecordKind:  "capability_scope",
-				RecordRef:   explorerRow.Scope,
-				RecordLabel: explorerRow.Label,
-			})
-		case CapabilityExplorerRowProvider:
-			related := []PortalAction{}
-			if explorerRow.Provider != nil {
-				related = []PortalAction{NewProviderInspectAction(*explorerRow.Provider, ScreenCapabilities), NewProviderHealthAction(*explorerRow.Provider, ScreenCapabilities)}
-			}
-			ref := explorerRow.ProviderAddress
-			add(SelectableItem{
-				Kind:           SelectableKindRecord,
-				Label:          firstNonEmpty(ref, explorerRow.Label),
-				Description:    explorerRow.Description,
-				RecordKind:     "provider",
-				RecordRef:      ref,
-				RecordLabel:    firstNonEmpty(ref, explorerRow.Label),
-				RelatedActions: related,
-			})
-			if explorer.ExpandedRef == ref {
-				for _, action := range related {
-					add(capabilityInlineActionItem(action, ref))
-				}
-			}
-		case CapabilityExplorerRowCapability:
-			if explorerRow.Capability == nil {
-				continue
-			}
-			inspect := NewCapabilityInspectAction(*explorerRow.Capability, ScreenCapabilities)
-			ref := firstNonEmpty(explorerRow.Address, explorerRow.Capability.CapabilityEndpoint.CompactAddress, explorerRow.Capability.CapabilityEndpoint.CapabilityEndpointID)
-			related := []PortalAction{NewCapabilityUsageDocsAction(*explorerRow.Capability, ScreenCapabilities)}
-			if !archivedProjects.capabilityArchived(*explorerRow.Capability) {
-				related = append(related, NewCapabilityCallAction(*explorerRow.Capability, ScreenCapabilities))
-			}
-			add(SelectableItem{
-				Kind:           SelectableKindRecord,
-				Label:          firstNonEmpty(ref, explorerRow.Label),
-				Description:    explorerRow.Description,
-				RecordKind:     "capability",
-				RecordRef:      ref,
-				RecordLabel:    firstNonEmpty(ref, explorerRow.Label),
-				PrimaryAction:  actionPtr(inspect),
-				RelatedActions: related,
-			})
-			if explorer.ExpandedRef == ref {
-				for _, action := range append([]PortalAction{inspect}, related...) {
-					add(capabilityInlineActionItem(action, ref))
-				}
-			}
-		}
-	}
-
-	return items
-}
-
-func capabilityInlineActionItem(action PortalAction, address string) SelectableItem {
-	return SelectableItem{
-		Kind:           SelectableKindAction,
-		Label:          action.Label,
-		Description:    action.Description,
-		ActionID:       action.ID,
-		RecordKind:     "capability_inline_action",
-		RecordRef:      action.ID,
-		RecordLabel:    address,
-		PrimaryAction:  actionPtr(action),
-		DisabledReason: action.DisabledReason,
-	}
 }
 
 func NewWorkerInspectAction(worker workers.WorkerListItem, sourceScreen string) PortalAction {
@@ -2817,8 +2514,8 @@ func NewMaintenanceFindingInspectAction(finding maintenance.Finding) PortalActio
 	return action
 }
 
-func NewMaintenanceDBInspectAction(status maintenance.DBStatus) PortalAction {
-	action := maintenanceInspectAction("maintenance.db.inspect", "Inspect Database Maintenance", "Inspect migration and database maintenance state.", "maintenance_db", "maintenance.db", maintenanceDBPayload(status))
+func NewMaintenanceDBInspectAction(overview maintenance.DatabaseOverview) PortalAction {
+	action := maintenanceInspectAction("maintenance.db.inspect", "Inspect Database Maintenance", "Inspect selected Core table pressure and recorded migration evidence.", "maintenance_db", "maintenance.db", maintenanceDBPayload(overview))
 	return action
 }
 
@@ -2994,8 +2691,6 @@ func workerDisplayName(worker workers.WorkerListItem) string {
 		return "Job Runner"
 	case workers.KindJobSweeper:
 		return "Job Sweeper"
-	case workers.KindAutomationScheduler:
-		return "Automation Scheduler"
 	case workers.KindAutomationDispatcher:
 		return "Automation Dispatcher"
 	case workers.KindDirectEventIngest:
@@ -3039,17 +2734,23 @@ func maintenanceFindingPayload(finding maintenance.Finding) map[string]string {
 	}
 }
 
-func maintenanceDBPayload(status maintenance.DBStatus) map[string]string {
+func maintenanceDBPayload(overview maintenance.DatabaseOverview) map[string]string {
 	payload := map[string]string{
-		"status":            status.Status,
-		"migration_status":  status.MigrationStatus,
-		"current_version":   fmt.Sprintf("%d", status.CurrentVersion),
-		"latest_version":    fmt.Sprintf("%d", status.LatestVersion),
-		"pending":           fmt.Sprintf("%d", status.Pending),
-		"retention_dry_run": "loom maintenance retention dry-run --json",
+		"selected_table_pressure": overview.Pressure,
+		"inventory":               "partial Core table inventory",
+		"migration_status":        "unavailable",
+		"retention_details":       "deferred",
+		"detailed_report":         databaseDetailedReport,
+		"retention_dry_run":       databaseRetentionDryRun,
 	}
-	if len(status.Retention.Plans) > 0 {
-		payload["retention_plan_rows"] = fmt.Sprintf("%d", len(status.Retention.Plans))
+	if migration := overview.Migration; migration != nil {
+		payload["migration_status"] = migration.Status
+		payload["migration_checked_at"] = timeOrDash(migration.CheckedAt)
+		if migration.CurrentVersion != nil && migration.LatestVersion != nil && migration.Pending != nil {
+			payload["current_version"] = fmt.Sprintf("%d", *migration.CurrentVersion)
+			payload["latest_version"] = fmt.Sprintf("%d", *migration.LatestVersion)
+			payload["pending"] = fmt.Sprintf("%d", *migration.Pending)
+		}
 	}
 	return payload
 }
@@ -3136,10 +2837,6 @@ func objectLikeSource(status search.IndexStatus) string {
 	default:
 		return ""
 	}
-}
-
-func hasDBStatus(status maintenance.DBStatus) bool {
-	return status.Status != "" || status.MigrationStatus != "" || status.CurrentVersion != 0 || status.LatestVersion != 0
 }
 
 func hasBackupStatus(status maintenance.BackupStatus) bool {

@@ -19,6 +19,7 @@ import (
 	"loom.local/loom/internal/cloudstorage"
 	"loom.local/loom/internal/correlation"
 	loomerrors "loom.local/loom/internal/errors"
+	"loom.local/loom/internal/maintenance"
 	"loom.local/loom/internal/update"
 )
 
@@ -122,6 +123,28 @@ func newBackupRetentionCommand(opts *options) *cobra.Command {
 				protected, err := backupRetentionFilePins(cc.Config.DataDir, cohorts, pins, independent)
 				if err != nil {
 					return nil, err
+				}
+				readCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+				defer stop()
+				status, err := cc.Client.MaintenanceBackupStatus(readCtx, cc.CorrelationID)
+				if err != nil || !status.OK {
+					return nil, fmt.Errorf("backup activity is unavailable")
+				}
+				if active := status.Data.ProtectionActive; active != nil {
+					if *active || status.Data.LatestSuccessful == nil {
+						return nil, fmt.Errorf("backup is active or its committed package is unavailable")
+					}
+					uploads, err := cc.Client.ListMaintenanceBackups(readCtx, cc.CorrelationID, maintenance.OperationFilter{
+						Kind: maintenance.OperationKindCloudSnapshotUpload, Status: maintenance.OperationSucceeded, Limit: 1,
+					})
+					if err != nil || !uploads.OK || len(uploads.Data) != 1 {
+						return nil, fmt.Errorf("last committed cloud upload is unavailable")
+					}
+					return protected, pinRetentionOperations(protected, status.Data.LatestSuccessful.Operation, uploads.Data[0].Operation)
+				}
+				// Only the legacy scheduler advances worker checkpoints.
+				if status.Data.Worker == nil {
+					return nil, fmt.Errorf("backup scheduler is unavailable")
 				}
 				for _, key := range []string{"main.main_backup", "main.cloud_snapshot_upload"} {
 					readCtx, stop := context.WithTimeout(ctx, 10*time.Second)
@@ -335,6 +358,24 @@ func newBackupRetentionCommand(opts *options) *cobra.Command {
 	return parent
 }
 
+func pinRetentionOperations(pins map[string]string, local, cloud maintenance.Operation) error {
+	for _, entry := range []struct {
+		kind string
+		op   maintenance.Operation
+	}{{maintenance.OperationKindMainBackup, local}, {maintenance.OperationKindCloudSnapshotUpload, cloud}} {
+		var receipt struct {
+			Committed bool   `json:"committed"`
+			PackageID string `json:"operational_package_id"`
+		}
+		if entry.op.OperationKind != entry.kind || entry.op.Status != maintenance.OperationSucceeded ||
+			json.Unmarshal(entry.op.ResultJSON, &receipt) != nil || !receipt.Committed || receipt.PackageID == "" {
+			return fmt.Errorf("%s committed package identity is unavailable", entry.kind)
+		}
+		pins[receipt.PackageID] = entry.kind + " last successful operation"
+	}
+	return nil
+}
+
 func backupRetentionPublishSummary(cmd *cobra.Command, dataDir string, input backupstrategy.NotesRecoveryRetentionInput) {
 	if err := backupstrategy.PublishRecoveryInventorySummary(cmd.Context(), dataDir, input); err != nil {
 		fmt.Fprintln(cmd.ErrOrStderr(), "Saved recovery inventory summary could not be refreshed; payload outcome is unchanged")
@@ -357,8 +398,21 @@ func backupRetentionFilePins(dataDir, cohorts string, explicit []string, indepen
 	if err != nil {
 		return nil, fmt.Errorf("current update/rollback identity unavailable: %w", err)
 	}
-	if manifest.Status != "succeeded" && manifest.Status != "rolled_back" {
+	failed := manifest.Status == update.UpdateStatusFailed
+	if manifest.Status != update.UpdateStatusSucceeded && manifest.Status != update.UpdateStatusRolledBack && !failed {
 		return nil, fmt.Errorf("update is active or unresolved: %s", manifest.Status)
+	}
+	if failed {
+		// A terminal failure is not a successful deployment. Keep its exact
+		// rollback point, but do not hold every unrelated historical package.
+		if manifest.FinishedAt == nil || manifest.FinishedAt.IsZero() || manifest.BackupRef == "" || manifest.BackupPath == "" ||
+			manifest.Maintenance == nil || (manifest.Maintenance.Status != update.MaintenanceWindowStatusSkipped && manifest.Maintenance.Status != update.MaintenanceWindowStatusResumed) {
+			return nil, fmt.Errorf("failed update has unresolved rollback or maintenance evidence")
+		}
+		if filepath.Dir(manifest.BackupPath) != filepath.Join(dataDir, "backups", "operational") || !validOperationalRetentionID(filepath.Base(manifest.BackupPath)) {
+			return nil, fmt.Errorf("failed update rollback package is outside the configured operational root")
+		}
+		protected[filepath.Base(manifest.BackupPath)] = "failed update/rollback"
 	}
 	// A completed service-only rollback rebuilds code; it does not restore the
 	// pre-update database. Do not pin that dump forever after later backups.
@@ -394,6 +448,10 @@ func backupRetentionFilePins(dataDir, cohorts string, explicit []string, indepen
 		}
 	}
 	return protected, nil
+}
+
+func validOperationalRetentionID(id string) bool {
+	return strings.HasPrefix(id, "operational-") && filepath.Base(id) == id && !strings.ContainsAny(id, `/\\`)
 }
 
 func backupRetentionIndependentNotesCopies(ctx context.Context, dataDir, cohorts, configFile, cloudConfig string, recheck bool) (map[string]bool, error) {

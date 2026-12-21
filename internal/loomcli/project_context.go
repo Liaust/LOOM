@@ -94,7 +94,7 @@ type declarationNextAction struct {
 func addProjectContextCommand(parent *cobra.Command, opts *options) {
 	var node string
 	var verbose bool
-	cmd := &cobra.Command{Use: "context <project-ref-or-path>", Short: "Read project development context and technical status", Long: "Read project context from its verified owner. Ordinary edits do not require this command. The default performs one status read including bounded .project context. --verbose additionally reads matching plan source pointers; it does not refresh projections or apply work.", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "context <project-ref-or-path>", Short: "Read project development context and technical status", Long: "Read project context from its verified owner. Each invocation reads current bounded .project context. Run it again to refresh after editing a source file. --verbose also reads matching plan source pointers.", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 		defer cancel()
 		cid, client, err := declarationClient(cmd, opts)
@@ -105,7 +105,7 @@ func addProjectContextCommand(parent *cobra.Command, opts *options) {
 		if err != nil {
 			return err
 		}
-		env, err := client.GetProjectDeclarationStatus(ctx, cid, projectRef, node)
+		env, err := client.GetProjectDevelopmentContext(ctx, cid, projectRef, node)
 		if err != nil {
 			return renderDeclarationFailure(cmd, opts, cid, err, nil, args[0])
 		}
@@ -168,6 +168,9 @@ func conversationExcerptSafe(value string) bool {
 		return r != '\n' && r != '\t' && (unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp))
 	})
 }
+
+var projectContextLine = strings.NewReplacer("\r\n", " ", "\n", " ", "\t", " ")
+
 func (v projectContext) fits() bool {
 	b, err := json.Marshal(v)
 	// Reserve 1 KiB for the finite set of omission counters and the newline.
@@ -181,11 +184,6 @@ var declarationFactNames = []string{"Desired", "Queued", "Applied", "Processing"
 
 func newProjectContext(status pc.DeclarationStatus) projectContext {
 	v := projectContext{SchemaVersion: "loom.project.context.v1", Readiness: status.Readiness, SourceStatus: "not_requested", Causes: []contextCause{}, Omitted: map[string]int{}}
-	if pc.ValidProjectWorkState(status.WorkState) {
-		v.WorkState = status.WorkState
-	} else if status.WorkState != "" {
-		v.Omitted["work_state"]++
-	}
 	v.NextAction = declarationStatusNextAction(status)
 	v.DetailCommand = declarationInspectAction(status.Target, "", "").Command
 	v.ObservedAt = contextReadAt(status.ObservedAt)
@@ -247,6 +245,14 @@ func newProjectContext(status pc.DeclarationStatus) projectContext {
 		}
 	}
 	if d := status.Development; d != nil {
+		// Fresh source can include Markdown line breaks. Keep one terminal
+		// line per field and reject other control characters.
+		copy := *d
+		for _, field := range []*string{&copy.Purpose, &copy.CurrentFocus, &copy.Progress, &copy.Blockers, &copy.NextAction} {
+			*field = projectContextLine.Replace(*field)
+		}
+		d = &copy
+		status.Development = d
 		if declarationDisplayText(d.Posture, d.SourceDigest, d.Purpose, d.CurrentFocus, d.Progress, d.Blockers, d.NextAction, d.SnapshotRef) {
 			v.Development = &contextDevelopment{DeclarationDevelopmentContext: pc.DeclarationDevelopmentContext{Posture: d.Posture}, PurposeStatus: "unset"}
 			for _, field := range []string{"purpose", "current_focus", "progress", "blockers", "next_action"} {
@@ -533,9 +539,7 @@ func renderProjectContext(cmd *cobra.Command, opts *options, v projectContext) e
 		fmt.Sprintf("Desired: %s | Queued: %s | Applied: %s", v.Readiness.Desired.State, v.Readiness.Queued.State, v.Readiness.Applied.State),
 		fmt.Sprintf("Processing: %s | Healthy: %s | Protected: %s | Verified: %s", v.Readiness.Processing.State, v.Readiness.Healthy.State, v.Readiness.Protected.State, v.Readiness.Verified.State),
 	}
-	if v.WorkState != "" {
-		mandatory = append(mandatory, "Work state: "+v.WorkState+" (independent of runtime status)")
-	}
+
 	if v.SourceStatus != "not_requested" {
 		mandatory = append(mandatory, "Source detail: "+v.SourceStatus)
 	}

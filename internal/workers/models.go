@@ -20,7 +20,6 @@ const (
 	KindJobRunner            = "job_runner"
 	KindApplicationBuilder   = "application_builder"
 	KindJobSweeper           = "job_sweeper"
-	KindAutomationScheduler  = "automation_scheduler"
 	KindDirectEventIngest    = "direct_event_ingest"
 	KindAutomationDispatcher = "automation_dispatcher"
 	KindMainDocumentsImport  = "main_documents_import"

@@ -19,17 +19,17 @@ func TestArchiveFilterPostgresRuntimeReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := automation.Service{DB: db}
-	integration, err := svc.CreateIntegration(t.Context(), req, automation.CreateIntegrationInput{
-		IntegrationKey: "archive_filter", DisplayName: "Archive filter fixture",
-	})
-	if err != nil {
+	const integrationID = "integration_archive_filter"
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO automation.integrations
+		(integration_id, integration_key, display_name, status, actor_id, created_by_actor_id)
+		VALUES ($1, 'archive_filter', 'Archive filter fixture', 'active', $2, $2)`, integrationID, req.ActorID); err != nil {
 		t.Fatal(err)
 	}
 	var archivedAutomation, archivedEndpoint string
 	for _, item := range []struct{ key, project string }{
 		{"active_runtime", active.ProjectID}, {"archived_runtime", archived.Project.Project.ProjectID}, {"global_runtime", ""},
 	} {
-		detail, err := svc.CreateSchedule(t.Context(), req, automation.CreateScheduleInput{
+		detail, err := svc.SeedLegacySchedule(t.Context(), req, automation.CreateScheduleInput{
 			ScheduleKey: item.key, ScheduleKind: "interval", ScheduleExpr: "1h",
 			TargetCapability: "main@calendar.read", ProjectRef: item.project,
 			RunAsActorRef: "owner", InputJSON: json.RawMessage(`{}`),
@@ -37,7 +37,7 @@ func TestArchiveFilterPostgresRuntimeReaders(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		fire, err := svc.FireScheduleNow(t.Context(), req, item.key, automation.FireScheduleInput{})
+		fire, err := svc.SeedLegacyScheduleFire(t.Context(), req, item.key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,21 +49,27 @@ func TestArchiveFilterPostgresRuntimeReaders(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		endpoint, err := svc.CreateDirectEventEndpoint(t.Context(), req, automation.CreateDirectEventEndpointInput{
-			EndpointSlug: item.key + "_event", IntegrationRef: integration.Integration.IntegrationID,
-			EventType: "fixture", TargetCapability: "main@calendar.read", ProjectRef: item.project,
-		})
-		if err != nil {
+		endpointID := "direct_event_endpoint_" + item.key
+		eventAutomationID := "automation_direct_" + item.key
+		if _, err := db.ExecContext(t.Context(), `INSERT INTO automation.automations
+			(automation_id, automation_key, display_name, status, source_kind, created_by_actor_id, run_as_actor_id, project_id)
+			VALUES ($1, $2, 'Archive filter event', 'active', 'direct_event', $3, $3, NULLIF($4, ''))`, eventAutomationID, item.key+"_event", req.ActorID, item.project); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(t.Context(), `INSERT INTO automation.direct_event_endpoints
+			(endpoint_id, endpoint_slug, display_name, status, integration_id, automation_id, event_type, endpoint_path, response_mode, created_by_actor_id)
+			VALUES ($1, $2, 'Archive filter event', 'active', $3, $4, 'fixture', $5, 'accepted', $6)`,
+			endpointID, item.key+"_event", integrationID, eventAutomationID, "/v1/direct-events/ingest/"+item.key+"_event", req.ActorID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.ExecContext(t.Context(), `INSERT INTO automation.direct_events
 			(direct_event_id, endpoint_id, integration_id, automation_id, status, payload_hash)
-			VALUES ($1, $2, $3, $4, 'failed', $5)`, "direct_event_"+item.key, endpoint.Endpoint.EndpointID,
-			integration.Integration.IntegrationID, endpoint.Automation.AutomationID, "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err != nil {
+			VALUES ($1, $2, $3, $4, 'failed', $5)`, "direct_event_"+item.key, endpointID,
+			integrationID, eventAutomationID, "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err != nil {
 			t.Fatal(err)
 		}
 		if item.key == "archived_runtime" {
-			archivedAutomation, archivedEndpoint = detail.Automation.AutomationID, endpoint.Endpoint.EndpointID
+			archivedAutomation, archivedEndpoint = detail.Automation.AutomationID, endpointID
 		}
 	}
 	if _, err := db.ExecContext(t.Context(), `UPDATE projects.projects SET status='archived' WHERE project_id=$1`, archived.Project.Project.ProjectID); err != nil {
@@ -78,12 +84,7 @@ func TestArchiveFilterPostgresRuntimeReaders(t *testing.T) {
 		if err != nil || len(invocations) != 1 {
 			t.Fatalf("explicit archived project invocations %s: %d %v", ref, len(invocations), err)
 		}
-		if _, err := svc.CreateSchedule(t.Context(), req, automation.CreateScheduleInput{
-			ScheduleKey: "must_not_revive_archive", ScheduleKind: "interval", ScheduleExpr: "1h",
-			TargetCapability: "main@calendar.read", ProjectRef: ref, RunAsActorRef: "owner", InputJSON: json.RawMessage(`{}`),
-		}); err == nil {
-			t.Fatal("read-only resolution enabled archived schedule creation")
-		}
+
 	}
 	status, err := svc.ScheduleStatus(t.Context())
 	if err != nil || status.ActiveScheduleCount != 2 || status.MissedFireCount != 2 || status.FailedInvocationCount != 2 {

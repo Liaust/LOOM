@@ -285,6 +285,38 @@ func prepareWorkspaceUpdateReleases(t *testing.T, root string) (home string, act
 	return home, active, target, current
 }
 
+func TestWorkspaceNodeHealthSelectsInstalledInterface(t *testing.T) {
+	for _, tc := range []struct {
+		name, version, path string
+	}{
+		{"legacy", `{"version":"2.1.3"}`, "node health"},
+		{"v2.2", `{"ok":true,"data":{"version":"2.2.0","interface_version":"2.2"}}`, "admin node health"},
+		{"malformed", `{"ok":true,"data":{"version":"2.2.0"}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+				call := name + " " + strings.Join(args, " ")
+				calls = append(calls, call)
+				if strings.HasSuffix(call, "--version --json") {
+					return []byte(tc.version), nil
+				}
+				return []byte(`{"ok":true,"data":{"node":{"presence_state":"online"}}}`), nil
+			}
+			err := runWorkspaceHealthChecks(t.Context(), runner, WorkspaceUpdateSpec{MainHost: "fixture", NodeKey: "node-fixture", NodeAgentBinary: "loom-node-agent"})
+			if tc.path == "" {
+				if err == nil || len(calls) != 3 {
+					t.Fatalf("malformed version issued a read: %v %v", err, calls)
+				}
+				return
+			}
+			if err != nil || len(calls) != 4 || calls[3] != "ssh fixture loom --json "+tc.path+" node-fixture" {
+				t.Fatalf("wrong health endpoint: %v %v", err, calls)
+			}
+		})
+	}
+}
+
 type fakeWorkspaceUpdateRunner struct {
 	calls []string
 }
@@ -293,6 +325,8 @@ func (r *fakeWorkspaceUpdateRunner) Run(_ context.Context, name string, args ...
 	call := strings.TrimSpace(name + " " + strings.Join(args, " "))
 	r.calls = append(r.calls, call)
 	switch {
+	case strings.Contains(call, "ssh loom-main loom --version --json"):
+		return []byte(`{"version":"2.1.3"}`), nil
 	case strings.Contains(call, "loom-node-agent --json status"):
 		return []byte(`{"ok":true,"data":{"credential_configured":true}}`), nil
 	case strings.Contains(call, "loom-node-agent --json heartbeat --once"):

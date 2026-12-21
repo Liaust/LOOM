@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -102,21 +103,21 @@ func TestCLIEntryProcessMatrix(t *testing.T) {
 		code string
 	}{
 		{"unknown", []string{"entry-unknown"}, "cli.usage"},
-		{"nested", []string{"project", "entry-unknown"}, "cli.usage"},
+		{"nested", []string{"admin", "entry-unknown"}, "cli.usage"},
 		{"alias", []string{"projects", "entry-unknown"}, "cli.usage"},
 		{"deep", []string{"storage", "mount-policy", "entry-unknown"}, "cli.usage"},
 		{"root_flag", []string{"--entry-unknown"}, "cli.usage"},
-		{"nested_flag", []string{"version", "--entry-unknown"}, "cli.usage"},
-		{"context_arg", []string{"project", "context"}, "cli.usage"},
-		{"plan_arg", []string{"project", "plan"}, "cli.usage"},
-		{"operation_arg", []string{"project", "operation"}, "cli.usage"},
-		{"required", []string{"project", "apply", "fixture"}, "cli.usage"},
-		{"missing_value", []string{"version", "--config"}, "cli.usage"},
-		{"invalid_bool", []string{"version", "--json=invalid"}, "cli.usage"},
-		{"extra", []string{"project", "context", "fixture", "extra"}, "cli.usage"},
-		{"nested_version", []string{"project", "apply", "--version"}, "cli.usage"},
-		{"prefix_nested_version", []string{"--version", "project", "apply", "fixture"}, "cli.usage"},
-		{"guard", []string{"storage", "mount-policy", "status"}, "cli.command_failed"},
+		{"nested_flag", []string{"auth", "whoami", "--entry-unknown"}, "cli.usage"},
+		{"context_arg", []string{"admin", "node", "show"}, "cli.usage"},
+		{"plan_arg", []string{"notes", "read"}, "cli.usage"},
+		{"operation_arg", []string{"admin", "device", "revoke"}, "cli.usage"},
+		{"required", []string{"update", "release", "stage"}, "cli.usage"},
+		{"missing_value", []string{"auth", "whoami", "--config"}, "cli.usage"},
+		{"invalid_bool", []string{"auth", "whoami", "--json=invalid"}, "cli.usage"},
+		{"extra", []string{"admin", "node", "show", "fixture", "extra"}, "cli.usage"},
+		{"nested_version", []string{"admin", "node", "show", "--version"}, "cli.usage"},
+		{"prefix_nested_version", []string{"--version", "admin", "node", "show", "fixture"}, "cli.usage"},
+		{"guard", []string{"docs", "status", "--docs-dir", "missing-docs-fixture"}, "cli.command_failed"},
 	}
 	for _, mode := range []string{"default", "plain", "json"} {
 		for _, tc := range cases {
@@ -126,8 +127,12 @@ func TestCLIEntryProcessMatrix(t *testing.T) {
 					args = append([]string{"--" + mode}, args...)
 				}
 				out, stderr, status := cliEntryProcess(t, args...)
-				if status == 0 {
-					t.Fatalf("invalid input succeeded: %s %s", out, stderr)
+				wantExit := 2
+				if tc.code == "cli.command_failed" {
+					wantExit = 1
+				}
+				if status != wantExit {
+					t.Fatalf("exit %d, want %d: %s %s", status, wantExit, out, stderr)
 				}
 				if mode == "json" {
 					env := cliEntryEnvelope(t, out)
@@ -140,7 +145,7 @@ func TestCLIEntryProcessMatrix(t *testing.T) {
 			})
 		}
 	}
-	for _, args := range [][]string{nil, {"project"}, {"projects"}, {"storage", "mount-policy"}, {"--help"}, {"project", "context", "--help"}, {"--json", "project", "--help"}, {"completion", "bash"}} {
+	for _, args := range [][]string{nil, {"docs"}, {"admin"}, {"admin", "db"}, {"--help"}, {"admin", "node", "show", "--help"}, {"--json", "admin", "--help"}, {"completion", "bash"}} {
 		out, stderr, status := cliEntryProcess(t, args...)
 		if status != 0 || out == "" || stderr != "" {
 			t.Fatalf("help/completion changed %v: %d %s %s", args, status, out, stderr)
@@ -148,33 +153,36 @@ func TestCLIEntryProcessMatrix(t *testing.T) {
 	}
 }
 
-func TestRootVersionProcessParity(t *testing.T) {
-	for _, mode := range []string{"default", "plain", "json"} {
-		var flags []string
-		if mode != "default" {
-			flags = []string{"--" + mode}
-		}
-		out, stderr, status := cliEntryProcess(t, append(flags, "version")...)
+func TestRootVersionReportsBuildAndInterface(t *testing.T) {
+	expected := version.Info{Version: "entry-fixture", Commit: "fixture-commit", BuildDate: "fixture-date"}
+	literal := []string{"entry-fixture", "fixture-commit", "fixture-date", "interface=" + cliInterfaceVersion}
+	for _, args := range [][]string{{"--version"}, {"--version", "--plain"}, {"--version", "--json"}, {"--json", "--version"}} {
+		out, stderr, status := cliEntryProcess(t, args...)
 		if status != 0 || stderr != "" {
-			t.Fatalf("version: %d %s", status, stderr)
+			t.Fatalf("version %v: %d %s", args, status, stderr)
 		}
-		for _, args := range [][]string{append(append([]string(nil), flags...), "--version"), append([]string{"--version"}, flags...)} {
-			got, diagnostic, exit := cliEntryProcess(t, args...)
-			if exit != 0 || diagnostic != "" || got != out {
-				t.Fatalf("version flag mismatch: %v: %d %q %q; want %q", args, exit, got, diagnostic, out)
+		switch {
+		case strings.Contains(out, "interface="):
+			for _, value := range literal {
+				if !strings.Contains(out, value) {
+					t.Fatalf("human version lost %q: %s", value, out)
+				}
 			}
-		}
-		if mode == "json" {
-			var info version.Info
-			if json.Unmarshal([]byte(out), &info) != nil || info != (version.Info{Version: "entry-fixture", Commit: "fixture-commit", BuildDate: "fixture-date"}) {
-				t.Fatalf("build metadata lost: %s", out)
+		case out == "entry-fixture\n": // Script-friendly plain mode.
+		default:
+			var reply response.Envelope[struct {
+				version.Info
+				Interface string `json:"interface_version"`
+			}]
+			if json.Unmarshal([]byte(out), &reply) != nil || !reply.OK || reply.Data.Info != expected || reply.Data.Interface != cliInterfaceVersion {
+				t.Fatalf("structured version lost build or interface: %s", out)
 			}
 		}
 	}
-	for _, name := range []string{"version", "--version"} {
+	for _, name := range []string{"--version"} {
 		out, stderr, status := cliEntryProcess(t, "--json", "--plain", name)
 		var env response.ErrorEnvelope
-		if status == 0 || stderr != "" || json.Unmarshal([]byte(out), &env) != nil || env.Error.Code != "output.invalid" {
+		if status != 2 || stderr != "" || json.Unmarshal([]byte(out), &env) != nil || env.Error.Code != "output.invalid" {
 			t.Fatalf("output mode conflict: %d %s %s", status, out, stderr)
 		}
 	}
@@ -192,7 +200,7 @@ func TestCLIEntryOutputRecoveryAndRedaction(t *testing.T) {
 		{[]string{"--config", "--json", "entry-unknown"}, false},
 		{[]string{"--", "entry-unknown", "--json"}, false},
 		{[]string{"--json", "--", "entry-unknown"}, true},
-		{[]string{"project", "apply", "fixture", "--approval", "--json"}, false},
+		{[]string{"docs", "show", "--heading", "--json"}, false},
 	} {
 		out, stderr, status := cliEntryProcess(t, tc.args...)
 		if status == 0 {
@@ -207,7 +215,11 @@ func TestCLIEntryOutputRecoveryAndRedaction(t *testing.T) {
 			t.Fatalf("wrong output mode %v: %q %q", tc.args, out, stderr)
 		}
 	}
-	for _, token := range []string{"quote'fixture", "bad\nline\x1b[31m", "bad\u202eBIDI", strings.Repeat("界", 3000), "postgres://fixture:FAKE_PASSWORD@invalid.test/db?token=FAKE_TOKEN", "SELECT FAKE_SECRET FROM fixture"} {
+	// Build a clearly synthetic URL so the fixture never resembles a stored
+	// connection string. The process receives the same user-info and query.
+	mockURL := url.URL{Scheme: "postgres", Host: "invalid.test", Path: "/db",
+		User: url.UserPassword("fixture", "FAKE_PASSWORD"), RawQuery: url.Values{"token": {"FAKE_TOKEN"}}.Encode()}
+	for _, token := range []string{"quote'fixture", "bad\nline\x1b[31m", "bad\u202eBIDI", strings.Repeat("界", 3000), mockURL.String(), "SELECT FAKE_SECRET FROM fixture"} {
 		for _, jsonMode := range []bool{false, true} {
 			args := []string{token}
 			if jsonMode {

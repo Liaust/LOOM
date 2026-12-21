@@ -1,4 +1,4 @@
 interface:
   display_name: "Orchestrate LOOM Work"
-  short_description: "Map and route cross-project LOOM work"
-  default_prompt: "Use $orchestrate-loom-work to map dependencies and route this LOOM work to bounded owners."
+  short_description: "Find scoped work and route handoffs"
+  default_prompt: "Use $orchestrate-loom-work to find work in shared Boards or its existing Basecamp task, then prepare a scoped handoff."

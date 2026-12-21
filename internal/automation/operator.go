@@ -6,15 +6,9 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	loomerrors "loom.local/loom/internal/errors"
-	"loom.local/loom/internal/events"
-	"loom.local/loom/internal/ids"
-	"loom.local/loom/internal/requestctx"
 )
 
 const (
-	SchedulerWorkerKey         = "main.automation_scheduler"
 	DispatcherWorkerKey        = "main.automation_dispatcher"
 	DirectEventIngestWorkerKey = "main.direct_event_ingest"
 )
@@ -25,7 +19,6 @@ func (s Service) ScheduleStatus(ctx context.Context) (ScheduleStatus, error) {
 	}
 
 	var status ScheduleStatus
-	status.SchedulerWorkerKey = SchedulerWorkerKey
 	status.DispatcherWorkerKey = DispatcherWorkerKey
 	args := []any{}
 	predicate := scheduleBoxPredicate(ctx, &args)
@@ -145,95 +138,6 @@ func (s Service) DirectEventStatus(ctx context.Context) (DirectEventStatus, erro
 	return status, nil
 }
 
-func (s Service) FireScheduleNow(ctx context.Context, req requestctx.Context, ref string, input FireScheduleInput) (FireScheduleResult, error) {
-	if s.DB == nil {
-		return FireScheduleResult{}, fmt.Errorf("database is required")
-	}
-	metadata, err := normalizeJSONObject(input.Metadata, "metadata")
-	if err != nil {
-		return FireScheduleResult{}, err
-	}
-	now := time.Now().UTC()
-
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return FireScheduleResult{}, err
-	}
-	defer tx.Rollback()
-
-	schedule, err := readSchedule(ctx, tx, strings.TrimSpace(ref), true)
-	if err != nil {
-		return FireScheduleResult{}, err
-	}
-	if err := validateScheduleMetadata(ctx, tx, schedule, metadata); err != nil {
-		return FireScheduleResult{}, err
-	}
-	if schedule.Status == ScheduleStatusDisabled {
-		return FireScheduleResult{}, loomerrors.New("schedule.disabled", "automation", schedule.ScheduleKey, "Schedule is disabled. Resume it explicitly with loom schedule resume before requesting a manual fire.")
-	}
-	if err := ensureScheduleRuntimeActive(ctx, tx, schedule); err != nil {
-		return FireScheduleResult{}, err
-	}
-
-	fire, err := insertManualScheduleFireTx(ctx, tx, schedule, now, req, strings.TrimSpace(input.Reason), metadata)
-	if err != nil {
-		return FireScheduleResult{}, err
-	}
-	if err := appendLifecycleEventTx(ctx, tx, req, events.TypeScheduleFireCreated, "schedule_fire", fire.ScheduleFireID, FireStatusCreated, map[string]any{
-		"schedule_id":   schedule.ScheduleID,
-		"schedule_key":  schedule.ScheduleKey,
-		"automation_id": schedule.AutomationID,
-		"scheduled_for": now.Format(time.RFC3339Nano),
-		"manual":        true,
-		"reason":        strings.TrimSpace(input.Reason),
-	}); err != nil {
-		return FireScheduleResult{}, err
-	}
-
-	invocation, err := s.createInvocationForScheduleFireTx(ctx, tx, req, schedule, fire)
-	if err != nil {
-		return FireScheduleResult{}, err
-	}
-	fire, err = updateScheduleFireInvocationCreatedTx(ctx, tx, fire.ScheduleFireID, invocation.InvocationID)
-	if err != nil {
-		return FireScheduleResult{}, err
-	}
-	if err := appendLifecycleEventTx(ctx, tx, req, events.TypeScheduleFireInvocationCreated, "schedule_fire", fire.ScheduleFireID, FireStatusInvocationCreated, map[string]any{
-		"schedule_id":   schedule.ScheduleID,
-		"schedule_key":  schedule.ScheduleKey,
-		"automation_id": schedule.AutomationID,
-		"invocation_id": invocation.InvocationID,
-		"manual":        true,
-	}); err != nil {
-		return FireScheduleResult{}, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return FireScheduleResult{}, err
-	}
-	result := FireScheduleResult{Schedule: schedule, Fire: fire, Invocation: invocation}
-	if !input.DispatchNow {
-		return result, nil
-	}
-	dispatch, err := s.DispatchInvocationNow(ctx, req, invocation.InvocationID, manualScheduleFireDispatcherInput(now))
-	if err != nil {
-		result.DispatchError = err.Error()
-		return result, nil
-	}
-	result.Dispatch = &dispatch
-	if refreshedFire, err := s.GetScheduleFire(ctx, fire.ScheduleFireID); err == nil {
-		result.Fire = refreshedFire
-	}
-	if refreshedInvocation, err := s.GetInvocation(ctx, invocation.InvocationID); err == nil {
-		result.Invocation = refreshedInvocation
-	}
-	return result, nil
-}
-
-func manualScheduleFireDispatcherInput(now time.Time) DispatcherRunInput {
-	return DispatcherRunInput{Now: now.UTC()}
-}
-
 func (s Service) ListInvocationFailures(ctx context.Context, filter InvocationFilter) ([]Invocation, error) {
 	if s.DB == nil {
 		return nil, fmt.Errorf("database is required")
@@ -283,29 +187,6 @@ func (s Service) ListInvocationFailures(ctx context.Context, filter InvocationFi
 		out = append(out, item)
 	}
 	return out, rows.Err()
-}
-
-func insertManualScheduleFireTx(ctx context.Context, tx *sql.Tx, schedule Schedule, scheduledFor time.Time, req requestctx.Context, reason string, metadataJSON []byte) (ScheduleFire, error) {
-	metadata := mustJSON(map[string]any{
-		"schema_version":     "schedule_fire.metadata.v0.2",
-		"schedule_key":       schedule.ScheduleKey,
-		"manual":             true,
-		"reason":             reason,
-		"requested_by_actor": req.ActorID,
-		"request_metadata":   jsonRawOrDefault(metadataJSON),
-	})
-	return scanScheduleFire(tx.QueryRowContext(ctx, `
-		INSERT INTO automation.schedule_fires (
-			schedule_fire_id, schedule_id, automation_id, scheduled_for, status,
-			misfire_status, lateness_seconds, worker_run_id, metadata_json
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, 0, NULL, $7::jsonb)
-		RETURNING schedule_fire_id, schedule_id, automation_id, scheduled_for,
-		          status, misfire_status, lateness_seconds, worker_run_id,
-		          invocation_id, route_id, capability_call_id, job_id,
-		          failure_code, failure_message, created_at, updated_at,
-		          completed_at, failed_at, metadata_json
-	`, ids.NewScheduleFireID(), schedule.ScheduleID, schedule.AutomationID, scheduledFor.UTC(), FireStatusCreated, fireMisfireNone, metadata))
 }
 
 func nullableTimeScanner(target **time.Time) any {

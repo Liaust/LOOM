@@ -446,11 +446,19 @@ func pipelineStageProgress(run PipelineRun, stage PipelineStageRun) PipelineStag
 }
 
 func (s *Service) pipelineProgressWorkers(ctx context.Context) ([]PipelineWorkerProgress, error) {
-	rows, err := s.store.db.QueryContext(ctx, `SELECT i.worker_key,COALESCE(i.current_run_id,''),COALESCE(r.worker_run_id,''),COALESCE(r.run_status,''),r.started_at,r.finished_at,i.next_run_after,r.counters_json,r.result_summary_json,
+	rows, err := s.store.db.QueryContext(ctx, `WITH owner AS (
+	 SELECT CASE operation WHEN 'admission' THEN 'main.knowledge_indexer' ELSE 'main.knowledge_heavy' END AS worker_key,
+	 attempt_id,last_status,started_at,observed_at,last_counters,last_result
+	 FROM knowledge.notes_maintenance_progress WHERE operation IN ('admission','heavy')
+	 )
+	 SELECT i.worker_key,COALESCE(i.current_run_id,''),COALESCE(r.worker_run_id,''),COALESCE(r.run_status,''),r.started_at,r.finished_at,i.next_run_after,r.counters_json,r.result_summary_json,
 	 (SELECT jsonb_agg(recent.started_at ORDER BY recent.started_at DESC) FROM
 	 (SELECT started_at FROM workers.worker_runs WHERE worker_instance_id=i.worker_instance_id AND started_at IS NOT NULL ORDER BY started_at DESC LIMIT 3) recent)
 	 FROM workers.worker_instances i LEFT JOIN workers.worker_runs r ON r.worker_run_id=i.last_run_id
-	 WHERE i.worker_key IN ('main.knowledge_indexer','main.knowledge_heavy') ORDER BY i.worker_key LIMIT 2`)
+	 WHERE i.worker_key IN ('main.knowledge_indexer','main.knowledge_heavy')
+	 AND NOT EXISTS (SELECT 1 FROM owner WHERE owner.worker_key=i.worker_key)
+	 UNION ALL SELECT worker_key,'',attempt_id,last_status,started_at,observed_at,NULL,last_counters,last_result,NULL FROM owner
+	 ORDER BY worker_key LIMIT 2`)
 	if err != nil {
 		return nil, err
 	}

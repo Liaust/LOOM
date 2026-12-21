@@ -189,6 +189,7 @@ type SnapshotFetchInput struct {
 }
 
 type SnapshotFetchResult struct {
+	RecoveryProfile             string                                              `json:"recovery_profile,omitempty"`
 	Status                      string                                              `json:"status"`
 	Ref                         string                                              `json:"ref"`
 	Backend                     string                                              `json:"backend,omitempty"`

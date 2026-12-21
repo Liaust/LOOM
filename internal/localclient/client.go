@@ -24,7 +24,6 @@ import (
 	"loom.local/loom/internal/backupcoverage"
 	"loom.local/loom/internal/bootstrap"
 	"loom.local/loom/internal/box"
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/cloudstorage"
 	"loom.local/loom/internal/communication"
 	"loom.local/loom/internal/correlation"
@@ -51,7 +50,6 @@ import (
 	"loom.local/loom/internal/projectwatch"
 	"loom.local/loom/internal/realtime"
 	"loom.local/loom/internal/response"
-	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/scopes"
 	"loom.local/loom/internal/scripts"
 	"loom.local/loom/internal/search"
@@ -73,6 +71,7 @@ type Client struct {
 	BaseURL        string
 	client         *http.Client
 	idempotencyKey string
+	workProfile    string
 	boxContext     string
 	allBoxes       bool
 }
@@ -379,36 +378,6 @@ func (c Client) GetAgentWorkContext(ctx context.Context, correlationID, ref stri
 
 func (c Client) GetAgentToolView(ctx context.Context, correlationID, ref string) (response.Envelope[agents.ToolViewDetail], error) {
 	return doJSON[agents.ToolViewDetail](c, ctx, http.MethodGet, "/v1/agents/tool-views/"+url.PathEscape(ref), correlationID, nil)
-}
-
-func (c Client) SearchAgentTools(ctx context.Context, correlationID string, input agents.ToolSearchInput) (response.Envelope[agents.ToolSearchResult], error) {
-	return doJSON[agents.ToolSearchResult](c, ctx, http.MethodPost, "/v1/agents/work-contexts/"+url.PathEscape(input.WorkContextRef)+"/tools/search", correlationID, input)
-}
-
-func (c Client) InspectAgentTool(ctx context.Context, correlationID string, input agents.ToolInspectInput) (response.Envelope[agents.ToolInspection], error) {
-	values := url.Values{}
-	if input.Query != "" {
-		values.Set("query", input.Query)
-	}
-	if input.UsageSectionLabel != "" {
-		values.Set("usage_section_label", input.UsageSectionLabel)
-	}
-	if input.MaxSections > 0 {
-		values.Set("max_sections", strconv.Itoa(input.MaxSections))
-	}
-	if input.MaxCharsPerSection > 0 {
-		values.Set("max_chars_per_section", strconv.Itoa(input.MaxCharsPerSection))
-	}
-	path := "/v1/agents/work-contexts/" + url.PathEscape(input.WorkContextRef) + "/tools/" + url.PathEscape(input.ToolRef) + "/inspect"
-	if encoded := values.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	return doJSON[agents.ToolInspection](c, ctx, http.MethodGet, path, correlationID, nil)
-}
-
-func (c Client) CallAgentTool(ctx context.Context, correlationID string, input agents.AgentToolCallInput) (response.Envelope[agents.AgentToolCallOutcome], error) {
-	path := "/v1/agents/work-contexts/" + url.PathEscape(input.WorkContextRef) + "/tools/" + url.PathEscape(input.ToolRef) + "/call"
-	return doJSON[agents.AgentToolCallOutcome](c, ctx, http.MethodPost, path, correlationID, input)
 }
 
 func (c Client) GetAgentToolCall(ctx context.Context, correlationID, ref string) (response.Envelope[agents.AgentToolCall], error) {
@@ -726,16 +695,8 @@ func (c Client) DeactivateProject(ctx context.Context, correlationID, ref string
 	return doJSON[projects.ProjectDeactivationResult](c, ctx, http.MethodPost, "/v1/projects/"+url.PathEscape(ref)+"/deactivate", correlationID, input)
 }
 
-func (c Client) ArchiveProject(ctx context.Context, correlationID, ref string, input storagearchive.ProjectArchiveInput) (response.Envelope[storagearchive.ProjectArchiveResult], error) {
-	return doJSON[storagearchive.ProjectArchiveResult](c, ctx, http.MethodPost, "/v1/projects/"+url.PathEscape(ref)+"/archive", correlationID, input)
-}
-
 func (c Client) InspectProjectArchive(ctx context.Context, correlationID, ref string) (response.Envelope[storagearchive.ProjectArchiveInspectResult], error) {
 	return doJSON[storagearchive.ProjectArchiveInspectResult](c, ctx, http.MethodGet, "/v1/projects/"+url.PathEscape(ref)+"/archive/inspect", correlationID, nil)
-}
-
-func (c Client) PlanProjectArchiveRestore(ctx context.Context, correlationID, ref string, input storagearchive.ProjectArchiveRestoreInput) (response.Envelope[storagearchive.ProjectArchiveRestorePlan], error) {
-	return doJSON[storagearchive.ProjectArchiveRestorePlan](c, ctx, http.MethodPost, "/v1/projects/"+url.PathEscape(ref)+"/archive/restore", correlationID, input)
 }
 
 func (c Client) PlanProjectRuntimeMigration(ctx context.Context, correlationID, ref string, input storagearchive.ProjectRuntimeMigrationInput) (response.Envelope[storagearchive.ProjectRuntimeMigrationPlan], error) {
@@ -1216,10 +1177,6 @@ func (c Client) RebuildIndex(ctx context.Context, correlationID string, input se
 	return doJSON[search.IndexResult](c, ctx, http.MethodPost, "/v1/index/rebuild", correlationID, input)
 }
 
-func (c Client) CreateSchedule(ctx context.Context, correlationID string, input automation.CreateScheduleInput) (response.Envelope[automation.ScheduleDetail], error) {
-	return doJSON[automation.ScheduleDetail](c, ctx, http.MethodPost, "/v1/schedules", correlationID, input)
-}
-
 func (c Client) ListSchedules(ctx context.Context, correlationID string, filter automation.ScheduleFilter) (response.Envelope[[]automation.Schedule], error) {
 	values := url.Values{}
 	if filter.Limit > 0 {
@@ -1249,26 +1206,6 @@ func (c Client) GetSchedule(ctx context.Context, correlationID, ref string) (res
 	return doJSON[automation.ScheduleDetail](c, ctx, http.MethodGet, "/v1/schedules/"+url.PathEscape(ref), correlationID, nil)
 }
 
-func (c Client) UpdateScheduleTiming(ctx context.Context, correlationID, ref string, input automation.ScheduleTimingInput) (response.Envelope[automation.ScheduleDetail], error) {
-	return doJSON[automation.ScheduleDetail](c, ctx, http.MethodPost, "/v1/schedules/"+url.PathEscape(ref)+"/timing", correlationID, input)
-}
-
-func (c Client) FireScheduleNow(ctx context.Context, correlationID, ref string, input automation.FireScheduleInput) (response.Envelope[automation.FireScheduleResult], error) {
-	return doJSON[automation.FireScheduleResult](c, ctx, http.MethodPost, "/v1/schedules/"+url.PathEscape(ref)+"/fire", correlationID, input)
-}
-
-func (c Client) PauseSchedule(ctx context.Context, correlationID, ref string, input automation.UpdateScheduleStatusInput) (response.Envelope[automation.ScheduleDetail], error) {
-	return doJSON[automation.ScheduleDetail](c, ctx, http.MethodPost, "/v1/schedules/"+url.PathEscape(ref)+"/pause", correlationID, input)
-}
-
-func (c Client) ResumeSchedule(ctx context.Context, correlationID, ref string, input automation.UpdateScheduleStatusInput) (response.Envelope[automation.ScheduleDetail], error) {
-	return doJSON[automation.ScheduleDetail](c, ctx, http.MethodPost, "/v1/schedules/"+url.PathEscape(ref)+"/resume", correlationID, input)
-}
-
-func (c Client) DisableSchedule(ctx context.Context, correlationID, ref string, input automation.UpdateScheduleStatusInput) (response.Envelope[automation.ScheduleDetail], error) {
-	return doJSON[automation.ScheduleDetail](c, ctx, http.MethodPost, "/v1/schedules/"+url.PathEscape(ref)+"/disable", correlationID, input)
-}
-
 func (c Client) ListAutomations(ctx context.Context, correlationID string, filter automation.AutomationFilter) (response.Envelope[[]automation.Automation], error) {
 	values := url.Values{}
 	if filter.Limit > 0 {
@@ -1289,10 +1226,6 @@ func (c Client) ListAutomations(ctx context.Context, correlationID string, filte
 
 func (c Client) GetAutomation(ctx context.Context, correlationID, ref string) (response.Envelope[automation.AutomationDetail], error) {
 	return doJSON[automation.AutomationDetail](c, ctx, http.MethodGet, "/v1/automations/"+url.PathEscape(ref), correlationID, nil)
-}
-
-func (c Client) CreateIntegration(ctx context.Context, correlationID string, input automation.CreateIntegrationInput) (response.Envelope[automation.IntegrationDetail], error) {
-	return doJSON[automation.IntegrationDetail](c, ctx, http.MethodPost, "/v1/integrations", correlationID, input)
 }
 
 func (c Client) ListIntegrations(ctx context.Context, correlationID string, filter automation.IntegrationFilter) (response.Envelope[[]automation.Integration], error) {
@@ -1322,10 +1255,6 @@ func (c Client) RevokeIntegration(ctx context.Context, correlationID, ref string
 	return doJSON[automation.IntegrationDetail](c, ctx, http.MethodPost, "/v1/integrations/"+url.PathEscape(ref)+"/revoke", correlationID, input)
 }
 
-func (c Client) CreateIntegrationAuthProfile(ctx context.Context, correlationID, integrationRef string, input automation.CreateIntegrationAuthProfileInput) (response.Envelope[automation.IntegrationAuthProfileCreateResult], error) {
-	return doJSON[automation.IntegrationAuthProfileCreateResult](c, ctx, http.MethodPost, "/v1/integrations/"+url.PathEscape(integrationRef)+"/auth-profiles", correlationID, input)
-}
-
 func (c Client) ListIntegrationAuthProfiles(ctx context.Context, correlationID string, filter automation.IntegrationAuthProfileFilter) (response.Envelope[[]automation.IntegrationAuthProfile], error) {
 	values := url.Values{}
 	if filter.Limit > 0 {
@@ -1343,10 +1272,6 @@ func (c Client) ListIntegrationAuthProfiles(ctx context.Context, correlationID s
 
 func (c Client) RevokeIntegrationAuthProfile(ctx context.Context, correlationID, ref string, input automation.UpdateIntegrationAuthProfileStatusInput) (response.Envelope[automation.IntegrationAuthProfile], error) {
 	return doJSON[automation.IntegrationAuthProfile](c, ctx, http.MethodPost, "/v1/integration-auth-profiles/"+url.PathEscape(ref)+"/revoke", correlationID, input)
-}
-
-func (c Client) CreateDirectEventEndpoint(ctx context.Context, correlationID string, input automation.CreateDirectEventEndpointInput) (response.Envelope[automation.DirectEventEndpointDetail], error) {
-	return doJSON[automation.DirectEventEndpointDetail](c, ctx, http.MethodPost, "/v1/direct-event-endpoints", correlationID, input)
 }
 
 func (c Client) ListDirectEventEndpoints(ctx context.Context, correlationID string, filter automation.DirectEventEndpointFilter) (response.Envelope[[]automation.DirectEventEndpoint], error) {
@@ -1381,66 +1306,12 @@ func (c Client) PauseDirectEventEndpoint(ctx context.Context, correlationID, ref
 	return doJSON[automation.DirectEventEndpointDetail](c, ctx, http.MethodPost, "/v1/direct-event-endpoints/"+url.PathEscape(ref)+"/pause", correlationID, input)
 }
 
-func (c Client) ResumeDirectEventEndpoint(ctx context.Context, correlationID, ref string, input automation.UpdateDirectEventEndpointStatusInput) (response.Envelope[automation.DirectEventEndpointDetail], error) {
-	return doJSON[automation.DirectEventEndpointDetail](c, ctx, http.MethodPost, "/v1/direct-event-endpoints/"+url.PathEscape(ref)+"/resume", correlationID, input)
-}
-
 func (c Client) DisableDirectEventEndpoint(ctx context.Context, correlationID, ref string, input automation.UpdateDirectEventEndpointStatusInput) (response.Envelope[automation.DirectEventEndpointDetail], error) {
 	return doJSON[automation.DirectEventEndpointDetail](c, ctx, http.MethodPost, "/v1/direct-event-endpoints/"+url.PathEscape(ref)+"/disable", correlationID, input)
 }
 
 func (c Client) PreviewDirectEventEndpointMapping(ctx context.Context, correlationID, ref string, input automation.MappingPreviewInput) (response.Envelope[automation.MappingPreviewResult], error) {
 	return doJSON[automation.MappingPreviewResult](c, ctx, http.MethodPost, "/v1/direct-event-endpoints/"+url.PathEscape(ref)+"/preview", correlationID, input)
-}
-
-func (c Client) IngestDirectEvent(ctx context.Context, correlationID, slug string, input automation.DirectEventLocalIngestInput) (response.Envelope[automation.DirectEventIngestResult], error) {
-	values := url.Values{}
-	if input.QueryToken != "" {
-		values.Set("loom_token", input.QueryToken)
-	}
-	path := "/v1/direct-events/ingest/" + url.PathEscape(slug)
-	if encoded := values.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	body := input.BodyJSON
-	if len(body) == 0 {
-		body = json.RawMessage(`{}`)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.requestURL(path), bytes.NewReader(body))
-	if err != nil {
-		return response.Envelope[automation.DirectEventIngestResult]{}, err
-	}
-	req.Header.Set(correlation.Header, correlation.Normalize(correlationID))
-	req.Header.Set("Content-Type", "application/json")
-	if input.BearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+input.BearerToken)
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return response.Envelope[automation.DirectEventIngestResult]{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		payload, _ := io.ReadAll(resp.Body)
-		var errorEnvelope response.ErrorEnvelope
-		if err := json.Unmarshal(payload, &errorEnvelope); err == nil && !errorEnvelope.OK && errorEnvelope.Error.Code != "" {
-			return response.Envelope[automation.DirectEventIngestResult]{}, &RequestError{
-				Method:     http.MethodPost,
-				Path:       path,
-				StatusCode: resp.StatusCode,
-				Envelope:   errorEnvelope,
-			}
-		}
-		if len(payload) > 0 {
-			return response.Envelope[automation.DirectEventIngestResult]{}, fmt.Errorf("loomd request %s %s failed with status %d: %s", http.MethodPost, path, resp.StatusCode, string(payload))
-		}
-		return response.Envelope[automation.DirectEventIngestResult]{}, fmt.Errorf("loomd request %s %s failed with status %d", http.MethodPost, path, resp.StatusCode)
-	}
-	var envelope response.Envelope[automation.DirectEventIngestResult]
-	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
-		return response.Envelope[automation.DirectEventIngestResult]{}, err
-	}
-	return envelope, nil
 }
 
 func (c Client) ListDirectEvents(ctx context.Context, correlationID string, filter automation.DirectEventFilter) (response.Envelope[[]automation.DirectEvent], error) {
@@ -1596,10 +1467,6 @@ func directEventFilterValues(filter automation.DirectEventFilter) url.Values {
 	return values
 }
 
-func (c Client) RegisterScript(ctx context.Context, correlationID string, input scripts.RegisterInput) (response.Envelope[scripts.RegisterResult], error) {
-	return doJSON[scripts.RegisterResult](c, ctx, http.MethodPost, "/v1/scripts/register", correlationID, input)
-}
-
 func (c Client) ListScripts(ctx context.Context, correlationID string, filter scripts.ListFilter) (response.Envelope[[]scripts.Script], error) {
 	values := url.Values{}
 	if filter.Limit > 0 {
@@ -1623,10 +1490,6 @@ func (c Client) ListScripts(ctx context.Context, correlationID string, filter sc
 
 func (c Client) GetScript(ctx context.Context, correlationID, ref string) (response.Envelope[scripts.ScriptDetail], error) {
 	return doJSON[scripts.ScriptDetail](c, ctx, http.MethodGet, "/v1/scripts/"+url.PathEscape(ref), correlationID, nil)
-}
-
-func (c Client) RunScript(ctx context.Context, correlationID, ref string, input jobs.CreateScriptRunInput) (response.Envelope[jobs.RunResult], error) {
-	return doJSON[jobs.RunResult](c, ctx, http.MethodPost, "/v1/scripts/"+url.PathEscape(ref)+"/run", correlationID, input)
 }
 
 func (c Client) ListJobs(ctx context.Context, correlationID string, filter jobs.ListFilter) (response.Envelope[[]jobs.Job], error) {
@@ -1655,10 +1518,6 @@ func (c Client) ListFailedJobs(ctx context.Context, correlationID string, filter
 
 func (c Client) JobStatus(ctx context.Context, correlationID string) (response.Envelope[jobs.QueueSummary], error) {
 	return doJSON[jobs.QueueSummary](c, ctx, http.MethodGet, "/v1/jobs/status", correlationID, nil)
-}
-
-func (c Client) RunNextJob(ctx context.Context, correlationID string, input workers.RunOnceInput) (response.Envelope[workers.RunOnceResult], error) {
-	return doJSON[workers.RunOnceResult](c, ctx, http.MethodPost, "/v1/jobs/run-next", correlationID, input)
 }
 
 func jobListValues(filter jobs.ListFilter) url.Values {
@@ -1709,14 +1568,6 @@ func (c Client) GetJobLogs(ctx context.Context, correlationID, ref string) (resp
 
 func (c Client) GetJobOutputs(ctx context.Context, correlationID, ref string) (response.Envelope[[]jobs.JobOutput], error) {
 	return doJSON[[]jobs.JobOutput](c, ctx, http.MethodGet, "/v1/jobs/"+url.PathEscape(ref)+"/outputs", correlationID, nil)
-}
-
-func (c Client) CancelJob(ctx context.Context, correlationID string, input jobs.CancelJobInput) (response.Envelope[jobs.Job], error) {
-	return doJSON[jobs.Job](c, ctx, http.MethodPost, "/v1/jobs/"+url.PathEscape(input.JobRef)+"/cancel", correlationID, input)
-}
-
-func (c Client) RetryJob(ctx context.Context, correlationID string, input jobs.RetryJobInput) (response.Envelope[jobs.Job], error) {
-	return doJSON[jobs.Job](c, ctx, http.MethodPost, "/v1/jobs/"+url.PathEscape(input.JobRef)+"/retry", correlationID, input)
 }
 
 func (c Client) AcknowledgeJobAttention(ctx context.Context, correlationID string, input jobs.JobAttentionInput) (response.Envelope[jobs.Job], error) {
@@ -1787,80 +1638,6 @@ func (c Client) ReadArtifact(ctx context.Context, correlationID, ref string, max
 	return doJSON[artifacts.ReadResult](c, ctx, http.MethodGet, "/v1/artifacts/"+url.PathEscape(ref)+"/content?"+values.Encode(), correlationID, nil)
 }
 
-func (c Client) ListProviderAdvertisements(ctx context.Context, correlationID string, filter capabilities.ProviderAdvertisementFilter) (response.Envelope[[]capabilities.ProviderAdvertisement], error) {
-	values := url.Values{}
-	if filter.Limit > 0 {
-		values.Set("limit", strconv.Itoa(filter.Limit))
-	}
-	if filter.NodeRef != "" {
-		values.Set("node", filter.NodeRef)
-	}
-	if filter.ProviderRef != "" {
-		values.Set("provider", filter.ProviderRef)
-	}
-	if filter.Status != "" {
-		values.Set("status", filter.Status)
-	}
-	path := "/v1/provider-advertisements"
-	if encoded := values.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	return doJSON[[]capabilities.ProviderAdvertisement](c, ctx, http.MethodGet, path, correlationID, nil)
-}
-
-func (c Client) GetProviderAdvertisement(ctx context.Context, correlationID, ref string) (response.Envelope[capabilities.ProviderAdvertisementInspection], error) {
-	return doJSON[capabilities.ProviderAdvertisementInspection](c, ctx, http.MethodGet, "/v1/provider-advertisements/"+url.PathEscape(ref), correlationID, nil)
-}
-
-func (c Client) ApproveProviderAdvertisement(ctx context.Context, correlationID, ref string, input capabilities.ApproveProviderAdvertisementInput) (response.Envelope[capabilities.ProviderAdvertisementInspection], error) {
-	return doJSON[capabilities.ProviderAdvertisementInspection](c, ctx, http.MethodPost, "/v1/provider-advertisements/"+url.PathEscape(ref)+"/approve", correlationID, input)
-}
-
-func (c Client) RejectProviderAdvertisement(ctx context.Context, correlationID, ref string, input capabilities.RejectProviderAdvertisementInput) (response.Envelope[capabilities.ProviderAdvertisementInspection], error) {
-	return doJSON[capabilities.ProviderAdvertisementInspection](c, ctx, http.MethodPost, "/v1/provider-advertisements/"+url.PathEscape(ref)+"/reject", correlationID, input)
-}
-
-func (c Client) ListProviders(ctx context.Context, correlationID string, filter capabilities.ProviderFilter) (response.Envelope[[]capabilities.ProviderListItem], error) {
-	values := url.Values{}
-	if filter.Limit > 0 {
-		values.Set("limit", strconv.Itoa(filter.Limit))
-	}
-	if filter.NodeRef != "" {
-		values.Set("node", filter.NodeRef)
-	}
-	if filter.ScopeRef != "" {
-		values.Set("scope", filter.ScopeRef)
-	}
-	if filter.ProjectRef != "" {
-		values.Set("project", filter.ProjectRef)
-	}
-	if filter.ProviderType != "" {
-		values.Set("type", filter.ProviderType)
-	}
-	if filter.Status != "" {
-		values.Set("status", filter.Status)
-	}
-	if filter.Health != "" {
-		values.Set("health", filter.Health)
-	}
-	if filter.RequireActiveEndpoint {
-		values.Set("require_active_endpoint", "true")
-	}
-	path := "/v1/providers"
-	if encoded := values.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	return doJSON[[]capabilities.ProviderListItem](c, ctx, http.MethodGet, path, correlationID, nil)
-}
-
-func (c Client) GetProvider(ctx context.Context, correlationID, ref string) (response.Envelope[capabilities.ProviderInspection], error) {
-	return doJSON[capabilities.ProviderInspection](c, ctx, http.MethodGet, "/v1/providers/"+url.PathEscape(ref), correlationID, nil)
-}
-
-func (c Client) GetProviderHealth(ctx context.Context, correlationID, ref string) (response.Envelope[capabilities.ProviderHealth], error) {
-	return doJSON[capabilities.ProviderHealth](c, ctx, http.MethodGet, "/v1/providers/"+url.PathEscape(ref)+"/health", correlationID, nil)
-}
-
 func (c Client) ListServices(ctx context.Context, correlationID string, filter serviceregistry.ServiceFilter) (response.Envelope[[]serviceregistry.ServiceListItem], error) {
 	values := url.Values{}
 	if filter.Limit > 0 {
@@ -1890,112 +1667,6 @@ func (c Client) ListServices(ctx context.Context, correlationID string, filter s
 
 func (c Client) GetService(ctx context.Context, correlationID, ref string) (response.Envelope[serviceregistry.ServiceInspection], error) {
 	return doJSON[serviceregistry.ServiceInspection](c, ctx, http.MethodGet, "/v1/services/"+url.PathEscape(ref), correlationID, nil)
-}
-
-func (c Client) PlanServiceRegistration(ctx context.Context, correlationID string, input serviceregistry.ProjectRegistrationInput) (response.Envelope[serviceregistry.RegistrationPlan], error) {
-	return doJSON[serviceregistry.RegistrationPlan](c, ctx, http.MethodPost, "/v1/service-registrations/plan", correlationID, map[string]any{"registration": input})
-}
-
-func (c Client) ApplyServiceRegistration(ctx context.Context, correlationID string, input serviceregistry.ProjectRegistrationInput) (response.Envelope[serviceregistry.RegistrationResult], error) {
-	return doJSON[serviceregistry.RegistrationResult](c, ctx, http.MethodPost, "/v1/service-registrations/apply", correlationID, map[string]any{"registration": input})
-}
-
-func (c Client) OperateService(ctx context.Context, correlationID, ref string, operation serviceregistry.Operation, input map[string]any) (response.Envelope[routing.CapabilityCallOutcome], error) {
-	return doJSON[routing.CapabilityCallOutcome](c, ctx, http.MethodPost, "/v1/services/"+url.PathEscape(ref)+"/"+url.PathEscape(string(operation)), correlationID, input)
-}
-
-func (c Client) ListCapabilities(ctx context.Context, correlationID string, filter capabilities.CapabilityFilter) (response.Envelope[[]capabilities.CapabilityListItem], error) {
-	values := url.Values{}
-	if filter.Limit > 0 {
-		values.Set("limit", strconv.Itoa(filter.Limit))
-	}
-	if filter.ProviderRef != "" {
-		values.Set("provider", filter.ProviderRef)
-	}
-	if filter.ClassRef != "" {
-		values.Set("class", filter.ClassRef)
-	}
-	if filter.NodeRef != "" {
-		values.Set("node", filter.NodeRef)
-	}
-	if filter.ScopeRef != "" {
-		values.Set("scope", filter.ScopeRef)
-	}
-	if filter.ProjectRef != "" {
-		values.Set("project", filter.ProjectRef)
-	}
-	if filter.Form != "" {
-		values.Set("form", filter.Form)
-	}
-	if filter.Status != "" {
-		values.Set("status", filter.Status)
-	}
-	if filter.Risk != "" {
-		values.Set("risk", filter.Risk)
-	}
-	if filter.AuthorizationLevel > 0 {
-		values.Set("authorization_level", strconv.Itoa(filter.AuthorizationLevel))
-	}
-	path := "/v1/capabilities"
-	if encoded := values.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	return doJSON[[]capabilities.CapabilityListItem](c, ctx, http.MethodGet, path, correlationID, nil)
-}
-
-func (c Client) GetCapability(ctx context.Context, correlationID, ref string) (response.Envelope[capabilities.CapabilityInspection], error) {
-	return doJSON[capabilities.CapabilityInspection](c, ctx, http.MethodGet, "/v1/capabilities/"+url.PathEscape(ref), correlationID, nil)
-}
-
-func (c Client) GetCapabilityUsageDocs(ctx context.Context, correlationID, ref string) (response.Envelope[[]capabilities.UsageDocument], error) {
-	return doJSON[[]capabilities.UsageDocument](c, ctx, http.MethodGet, "/v1/capabilities/"+url.PathEscape(ref)+"/usage-docs", correlationID, nil)
-}
-
-func (c Client) SearchCapabilities(ctx context.Context, correlationID string, input capabilities.CapabilitySearchInput) (response.Envelope[[]capabilities.CapabilityCandidate], error) {
-	return doJSON[[]capabilities.CapabilityCandidate](c, ctx, http.MethodPost, "/v1/capabilities/search", correlationID, input)
-}
-
-func (c Client) ListRuntimeBindings(ctx context.Context, correlationID string, filter capabilities.RuntimeBindingFilter) (response.Envelope[[]capabilities.RuntimeBindingInspection], error) {
-	values := url.Values{}
-	if filter.Limit > 0 {
-		values.Set("limit", strconv.Itoa(filter.Limit))
-	}
-	if filter.CapabilityRef != "" {
-		values.Set("capability", filter.CapabilityRef)
-	}
-	if filter.EndpointVersionRef != "" {
-		values.Set("endpoint_version", filter.EndpointVersionRef)
-	}
-	if filter.ProviderRef != "" {
-		values.Set("provider", filter.ProviderRef)
-	}
-	if filter.RuntimeKind != "" {
-		values.Set("runtime_kind", filter.RuntimeKind)
-	}
-	if filter.Status != "" {
-		values.Set("status", filter.Status)
-	}
-	path := "/v1/capability-runtime-bindings"
-	if encoded := values.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	return doJSON[[]capabilities.RuntimeBindingInspection](c, ctx, http.MethodGet, path, correlationID, nil)
-}
-
-func (c Client) RegisterRuntimeBinding(ctx context.Context, correlationID string, input capabilities.RegisterRuntimeBindingInput) (response.Envelope[capabilities.RuntimeBindingInspection], error) {
-	return doJSON[capabilities.RuntimeBindingInspection](c, ctx, http.MethodPost, "/v1/capability-runtime-bindings", correlationID, input)
-}
-
-func (c Client) GetRuntimeBinding(ctx context.Context, correlationID, ref string) (response.Envelope[capabilities.RuntimeBindingInspection], error) {
-	return doJSON[capabilities.RuntimeBindingInspection](c, ctx, http.MethodGet, "/v1/capability-runtime-bindings/"+url.PathEscape(ref), correlationID, nil)
-}
-
-func (c Client) ValidateRuntimeBinding(ctx context.Context, correlationID, ref string) (response.Envelope[routing.RuntimeBindingValidation], error) {
-	return doJSON[routing.RuntimeBindingValidation](c, ctx, http.MethodGet, "/v1/capability-runtime-bindings/"+url.PathEscape(ref)+"/validate", correlationID, nil)
-}
-
-func (c Client) TestRuntimeBinding(ctx context.Context, correlationID, ref string, input routing.RuntimeBindingTestInput) (response.Envelope[routing.RuntimeBindingTestResult], error) {
-	return doJSON[routing.RuntimeBindingTestResult](c, ctx, http.MethodPost, "/v1/capability-runtime-bindings/"+url.PathEscape(ref)+"/test", correlationID, input)
 }
 
 func (c Client) RegisterModulePackage(ctx context.Context, correlationID string, input modules.RegisterPackageInput) (response.Envelope[modules.ModuleRegistration], error) {
@@ -2053,36 +1724,6 @@ func (c Client) DisableModuleInstallation(ctx context.Context, correlationID, re
 
 func (c Client) InspectModuleInstallationHealth(ctx context.Context, correlationID, ref string) (response.Envelope[modules.ModuleHealthDetail], error) {
 	return doJSON[modules.ModuleHealthDetail](c, ctx, http.MethodGet, "/v1/module-installations/"+url.PathEscape(ref)+"/health", correlationID, nil)
-}
-
-func (c Client) ListModuleInstallationProviders(ctx context.Context, correlationID, ref string) (response.Envelope[[]modules.InstalledProvider], error) {
-	return doJSON[[]modules.InstalledProvider](c, ctx, http.MethodGet, "/v1/module-installations/"+url.PathEscape(ref)+"/providers", correlationID, nil)
-}
-
-func (c Client) ListModuleInstallationCapabilities(ctx context.Context, correlationID, ref string) (response.Envelope[[]modules.InstalledCapability], error) {
-	return doJSON[[]modules.InstalledCapability](c, ctx, http.MethodGet, "/v1/module-installations/"+url.PathEscape(ref)+"/capabilities", correlationID, nil)
-}
-
-func (c Client) ExposeModuleCapability(ctx context.Context, correlationID string, input modules.ExposeModuleCapabilityInput) (response.Envelope[modules.ModuleCapabilityExposureResult], error) {
-	return doJSON[modules.ModuleCapabilityExposureResult](
-		c,
-		ctx,
-		http.MethodPost,
-		"/v1/module-installations/"+url.PathEscape(input.InstallationRef)+"/capabilities/"+url.PathEscape(input.CapabilityRef)+"/expose",
-		correlationID,
-		input,
-	)
-}
-
-func (c Client) DisableModuleCapability(ctx context.Context, correlationID string, input modules.DisableModuleCapabilityInput) (response.Envelope[modules.ModuleCapabilityExposureResult], error) {
-	return doJSON[modules.ModuleCapabilityExposureResult](
-		c,
-		ctx,
-		http.MethodPost,
-		"/v1/module-installations/"+url.PathEscape(input.InstallationRef)+"/capabilities/"+url.PathEscape(input.CapabilityRef)+"/disable",
-		correlationID,
-		input,
-	)
 }
 
 func (c Client) ExportModuleBackup(ctx context.Context, correlationID string, input modules.ExportModuleBackupInput) (response.Envelope[modules.ModuleBackupExportDetail], error) {
@@ -2207,7 +1848,15 @@ func (c Client) MaintenanceDBStatus(ctx context.Context, correlationID string) (
 }
 
 func (c Client) CompactMaintenanceDatabase(ctx context.Context, correlationID string, input maintenance.DatabaseCompactInput) (response.Envelope[maintenance.DatabaseCompactResult], error) {
-	return doJSON[maintenance.DatabaseCompactResult](c, ctx, http.MethodPost, "/v1/maintenance/db/compact", correlationID, input)
+	// Older daemons treat confirm without dry_run as authority to delete.
+	// They can preview, but cannot verify the new read-only retention plan.
+	input.VerifyOnly = input.VerifyOnly || (input.Confirm && !input.DryRun)
+	input.Confirm, input.DryRun = false, true
+	result, err := doJSON[maintenance.DatabaseCompactResult](c, ctx, http.MethodPost, "/v1/maintenance/db/compact", correlationID, input)
+	if err == nil && input.VerifyOnly && (result.Data.PlanVersion == "" || result.Data.Status != "no_op" || !result.Data.Confirmed || result.Data.MutatesDatabase) {
+		return response.Envelope[maintenance.DatabaseCompactResult]{}, fmt.Errorf("daemon did not verify a read-only retention plan")
+	}
+	return result, err
 }
 
 func (c Client) MaintenanceBackupStatus(ctx context.Context, correlationID string) (response.Envelope[maintenance.BackupStatus], error) {
@@ -2252,10 +1901,6 @@ func (c Client) MaintenanceObjectStoreStatus(ctx context.Context, correlationID 
 
 func (c Client) RunMaintenanceObjectStoreScan(ctx context.Context, correlationID string, input maintenance.ObjectStoreScanInput) (response.Envelope[workers.RunOnceResult], error) {
 	return doJSON[workers.RunOnceResult](c, ctx, http.MethodPost, "/v1/maintenance/object-store/scan", correlationID, input)
-}
-
-func (c Client) ExplainPolicy(ctx context.Context, correlationID string, input policy.DecisionInput) (response.Envelope[policy.PolicyExplanation], error) {
-	return doJSON[policy.PolicyExplanation](c, ctx, http.MethodPost, "/v1/policy/explain", correlationID, input)
 }
 
 func (c Client) ListPolicyDecisions(ctx context.Context, correlationID string, filter policy.DecisionFilter) (response.Envelope[[]policy.Decision], error) {
@@ -2372,120 +2017,6 @@ func (c Client) GetGrant(ctx context.Context, correlationID, ref string) (respon
 
 func (c Client) RevokeGrant(ctx context.Context, correlationID, ref string, input policy.GrantRevokeInput) (response.Envelope[policy.Grant], error) {
 	return doJSON[policy.Grant](c, ctx, http.MethodPost, "/v1/grants/"+url.PathEscape(ref)+"/revoke", correlationID, input)
-}
-
-func (c Client) CallCapability(ctx context.Context, correlationID string, input routing.CapabilityCallInput) (response.Envelope[routing.CapabilityCallOutcome], error) {
-	return doJSON[routing.CapabilityCallOutcome](c, ctx, http.MethodPost, "/v1/capability-calls", correlationID, input)
-}
-
-func (c Client) ListRoutes(ctx context.Context, correlationID string, filter routing.RouteFilter) (response.Envelope[[]routing.Route], error) {
-	values := url.Values{}
-	if filter.Limit > 0 {
-		values.Set("limit", strconv.Itoa(filter.Limit))
-	}
-	if filter.Status != "" {
-		values.Set("status", filter.Status)
-	}
-	if filter.ActorRef != "" {
-		values.Set("actor", filter.ActorRef)
-	}
-	if filter.OriginNodeRef != "" {
-		values.Set("origin_node", filter.OriginNodeRef)
-	}
-	if filter.OriginScopeRef != "" {
-		values.Set("scope", filter.OriginScopeRef)
-	}
-	if filter.RuntimeNodeRef != "" {
-		values.Set("runtime_node", filter.RuntimeNodeRef)
-	}
-	if filter.TargetNodeRef != "" {
-		values.Set("target_node", filter.TargetNodeRef)
-	}
-	if filter.ProviderRef != "" {
-		values.Set("provider", filter.ProviderRef)
-	}
-	if filter.CapabilityEndpointRef != "" {
-		values.Set("capability", filter.CapabilityEndpointRef)
-	}
-	if filter.PolicyDecisionRef != "" {
-		values.Set("policy_decision", filter.PolicyDecisionRef)
-	}
-	if filter.ApprovalRef != "" {
-		values.Set("approval", filter.ApprovalRef)
-	}
-	if filter.GrantRef != "" {
-		values.Set("grant", filter.GrantRef)
-	}
-	if filter.JobRef != "" {
-		values.Set("job", filter.JobRef)
-	}
-	if filter.CorrelationID != "" {
-		values.Set("correlation", filter.CorrelationID)
-	}
-	path := "/v1/routes"
-	if encoded := values.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	return doJSON[[]routing.Route](c, ctx, http.MethodGet, path, correlationID, nil)
-}
-
-func (c Client) GetRoute(ctx context.Context, correlationID, ref string) (response.Envelope[routing.Route], error) {
-	return doJSON[routing.Route](c, ctx, http.MethodGet, "/v1/routes/"+url.PathEscape(ref), correlationID, nil)
-}
-
-func (c Client) ListCapabilityCalls(ctx context.Context, correlationID string, filter routing.CapabilityCallFilter) (response.Envelope[[]routing.CapabilityCall], error) {
-	values := url.Values{}
-	if filter.Limit > 0 {
-		values.Set("limit", strconv.Itoa(filter.Limit))
-	}
-	if filter.Status != "" {
-		values.Set("status", filter.Status)
-	}
-	if filter.ActorRef != "" {
-		values.Set("actor", filter.ActorRef)
-	}
-	if filter.OriginNodeRef != "" {
-		values.Set("origin_node", filter.OriginNodeRef)
-	}
-	if filter.ScopeRef != "" {
-		values.Set("scope", filter.ScopeRef)
-	}
-	if filter.TargetNodeRef != "" {
-		values.Set("target_node", filter.TargetNodeRef)
-	}
-	if filter.ProviderRef != "" {
-		values.Set("provider", filter.ProviderRef)
-	}
-	if filter.CapabilityEndpointRef != "" {
-		values.Set("capability", filter.CapabilityEndpointRef)
-	}
-	if filter.PolicyDecisionRef != "" {
-		values.Set("policy_decision", filter.PolicyDecisionRef)
-	}
-	if filter.ApprovalRef != "" {
-		values.Set("approval", filter.ApprovalRef)
-	}
-	if filter.GrantRef != "" {
-		values.Set("grant", filter.GrantRef)
-	}
-	if filter.JobRef != "" {
-		values.Set("job", filter.JobRef)
-	}
-	if filter.CorrelationID != "" {
-		values.Set("correlation", filter.CorrelationID)
-	}
-	if filter.IdempotencyKey != "" {
-		values.Set("idempotency_key", filter.IdempotencyKey)
-	}
-	path := "/v1/capability-calls"
-	if encoded := values.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	return doJSON[[]routing.CapabilityCall](c, ctx, http.MethodGet, path, correlationID, nil)
-}
-
-func (c Client) GetCapabilityCall(ctx context.Context, correlationID, ref string) (response.Envelope[routing.CapabilityCall], error) {
-	return doJSON[routing.CapabilityCall](c, ctx, http.MethodGet, "/v1/capability-calls/"+url.PathEscape(ref), correlationID, nil)
 }
 
 func (c Client) CommunicationHealth(ctx context.Context, correlationID string) (response.Envelope[communication.Health], error) {
@@ -2754,6 +2285,9 @@ func doJSON[T any](c Client, ctx context.Context, method, path, correlationID st
 	}
 	c.applyBoxContext(req)
 	req.Header.Set(correlation.Header, correlation.Normalize(correlationID))
+	if c.workProfile != "" {
+		req.Header.Set(WorkProfileHeader, c.workProfile)
+	}
 	if c.idempotencyKey != "" {
 		req.Header.Set(idempotency.Header, c.idempotencyKey)
 	}

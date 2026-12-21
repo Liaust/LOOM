@@ -46,7 +46,6 @@ const (
 
 	OutboxKindMessageAck                   = "message_ack"
 	OutboxKindCapabilityResult             = "capability_result"
-	OutboxKindProviderAdvertisement        = "provider_advertisement"
 	OutboxKindWorkerSummary                = "worker_summary"
 	OutboxStatusPending                    = "pending"
 	OutboxStatusInflight                   = "inflight"

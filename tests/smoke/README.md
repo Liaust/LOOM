@@ -61,21 +61,10 @@ data or authorize archive purge or production activation.
 
 ## Physical Project Custody And Runtime Fences (Slices 4A/4B)
 
-`bash tests/smoke/v2_project_physical_archive_local.sh` creates its own short
-temporary root, Unix-only PostgreSQL 17/pgvector cluster, separate databases,
-manifest credential, CLI and actual daemon. No operator database URL or live
-project is used. The local database migrates through head 66; historical
-migrations are unchanged.
-
-Supported scaffold/register and reviewed archive/restore/inspect/recover
-commands survive real daemon restarts. Seventeen child-process exit points
-exercise project and generic workspace durable boundaries against actual
-PostgreSQL plan/journal/catalog/event stores. Two repositories, committed and
-uncommitted Git content, `.loom/`, `.repo/`, a Notes source, binary payload,
-hardlink and symlink retain exact bytes/modes/inodes/mtimes/targets/allocation.
-Concurrent recovery, original event times and one event per transition are
-checked. Go/installed-SQL ID parity and a fail-closed schema downgrade protect
-canonical project IDs without rewriting old identities.
+The historical `v2_project_physical_archive_local.sh` fixture exercised the
+former project archive and restore writers. Current project recovery uses the
+saved-receipt checks in `internal/httpapi/project_archive_test.go` and the
+archive, restore and recovery tests in `internal/storagearchive`.
 
 The separate combined runtime fixture starts active service providers,
 endpoints/bindings, schedules/automations and an enabled watched worker. Actual
@@ -143,20 +132,18 @@ runs focused main/API/message/node-agent/client/CLI/Portal fixtures. It uses
 only temporary test directories and never contacts main, SSH, production
 daemons, cloud services, or user folders.
 
-The v2 service registry has two bounded smokes:
+The v2 native service transition has two smokes:
 
 ```sh
 scripts/loom-dev v2-service-registry-local-smoke
 scripts/loom-dev v2-service-registry-mac-smoke
 ```
 
-The local smoke validates project-local contracts and external provisioning.
-The Mac smoke builds a harmless HTTP fixture, installs one uniquely named user
-LaunchAgent in a temporary `.loom-acceptance` directory, drives its reviewed
-operations through the node-agent service-manager runtime binding, and proves
-bootout plus fixture cleanup. It never uses sudo, a system LaunchDaemon, Box,
-main, cloud, credentials, or production state. Non-macOS hosts report the Mac
-acceptance as skipped rather than claiming launchd coverage.
+The local smoke validates project-local contracts and retired service controls.
+The Mac smoke builds a loopback HTTP fixture and uses `launchctl` with one
+uniquely named temporary user LaunchAgent. It verifies native restart and
+cleanup and checks that an old queued service action is refused. It uses only
+temporary files and the current user domain. Non-macOS hosts skip the Mac smoke.
 
 The current Lane file-tree/bundle selector and local custody lifecycle are
 covered by:
@@ -196,9 +183,11 @@ is covered without contacting a host by:
 bash tests/smoke/loom_main_update_wrapper.sh
 ```
 
-This smoke replaces `ssh` with a local recorder. It proves planning, automatic
-backup creation, and the outer apply coordinator remain unprivileged; automatic
-backup path and maintenance-operation identity are passed separately; all
+This smoke replaces `ssh` with a local recorder. It proves planning, recovery
+selection and the outer apply coordinator remain unprivileged. There is no
+implicit backup creation. A supplied or selected path and its registered
+maintenance operation are passed separately. The wrapper checks for running
+recovery work, rejects ambiguous evidence and preserves the live ledger check. All
 reviewed update/backup/maintenance arguments survive; unsafe remote-shell
 characters fail before SSH; and a remote apply refusal preserves its failing
 exit. The fixed rebuild step remains the only sudo operation inside the trusted
@@ -208,64 +197,18 @@ The v2 smokes are local and fixture-only. They do not require main, SSH,
 production services, credentials, or production state. Versioned aggregate
 commands continue to call only the scripts for their named release.
 
-The physical workspace archive lifecycle is covered by:
+The retired workspace archive routes, saved recovery and ordinary filing use
+the existing `internal/testpg` fixture. Set `LOOM_TEST_DB_URL` to an approved
+local disposable PostgreSQL 17 socket with pgvector before running:
 
 ```sh
 bash tests/smoke/v2_workspace_archive_local.sh
 ```
 
-This smoke owns a disposable PostgreSQL 17 cluster, same-filesystem Box and
-Storage roots, a temporary systemd-style credential directory, private Unix
-sockets, and temporary `loom`/`loomd` binaries. It runs the real journal,
-catalog, event, archive/restore, process-crash, restart, replay/conflict,
-fidelity, path-attack, and no-duplicate matrix, then drives the supported CLI,
-local-client, and HTTP surfaces across a daemon restart. It never accepts an
-ambient database URL, contacts Main or ORCA, enables a NixOS host profile,
-reads a production key, or inspects or mutates live Box/Storage data.
-
-The current provenance runtime foundation is covered by:
-
-```sh
-bash tests/smoke/v2_provenance_runtime_local.sh
-```
-
-This smoke always owns a disposable PostgreSQL 17 + pgvector cluster, separate
-`loom_main` and `loom_provenance` databases, a least-privilege provenance role,
-and temporary runtime/backup roots. It boots the real `loomd` process twice,
-drives authorized registration, replay, manual lifecycle, exact reads, and
-metadata-only health over the temporary Unix socket, and runs the real custom-
-format dump/restore, authorization, support-redaction, and fail-closed coverage
-contracts. It never accepts an ambient database URL, contacts main, activates
-NixOS, reads user storage, or substitutes for the independently retained
-provenance manifest identity supplied by committed backup operation evidence.
-The accepted backup-transition wiring is covered by the full Go gate; this
-smoke remains disposable and does not activate or exercise production.
-
-The current Provenance search and reconciliation integration is evaluated by:
-
-```sh
-bash tests/smoke/v2_provenance_search_local.sh
-```
-
-This smoke owns its PostgreSQL 17 + pgvector cluster, main and provenance
-databases, runtime roots, binaries, Unix socket, and temporary test overlay
-used to seed the unchanged frozen corpus. It drives all frozen routing choices,
-all Provenance-routed queries through real CLI and API paths, exact retrieval,
-typed separation, contamination, citation and result/context bounds, then runs
-three independent reset-process latency measurements. It recreates only its
-own provenance database before the manual Archivist, replay/crash/retry,
-dump/restore, daemon-restart, and portable-workspace checkpoints.
-
-The integrated smoke preserves the unresolved-source candidate that previously
-required 808 Unicode code points and proves it now fits the unchanged 800-code-
-point result contract without changing pending posture, identity, source, or
-exact get. Manual replay and a second cycle converge on one open case without
-creating an accepted record. The same run proves deterministic crash/retry,
-daemon restart, disposable dump/restore, and an applied/replayed portable
-Archivist workspace free of host paths, credentials, database locators,
-runtime state, and private memory. Every checkpoint remains disposable and
-must not connect to main or ORCA, use live data, create the live Archivist
-workspace, or enable scheduling.
+Each database test creates and removes its own database. The checks exercise
+legacy HTTP requests, the durable archive and restore journal, grant
+withdrawal, and ordinary Files moves with real temporary Box and Storage
+paths. The CLI and local client tests verify the remaining command surface.
 
 The current explicit project and repository state contract is covered by:
 
@@ -285,8 +228,20 @@ observation; deterministic pagination; and archived read-only state. It never
 accepts an ambient database URL, contacts a node, migrates a real project or
 LOOM, activates NixOS, or reads user storage.
 
-The current cloud-backup routine, assurance, recovery, and daily-local policy
-contract is covered by:
+The native nightly protection check evaluates the timer topology and verifies
+the exact package and archive receipts with the existing owner tests.
+
+```sh
+go test ./internal/workers/runtimes ./internal/backupstrategy ./internal/cloudstorage -run 'Protection|Archive|Package|Snapshot|Notes'
+go test ./internal/maintenance ./internal/loomdapp ./internal/httpapi -run 'Health|Protection|Backup'
+python3 -m unittest discover -s tests -p 'test_notes_recovery*.py'
+```
+
+The Nix checks in `nix/checks/activity-job-only.nix` render the single producer
+when Notes recovery is enabled and the standalone package timer otherwise.
+
+The earlier cloud-backup smoke covers archived worker policy, Borg assurance,
+and recovery compatibility in its disposable fixture.
 
 ```sh
 bash tests/smoke/v2_cloud_backup_runtime_optimization_local.sh

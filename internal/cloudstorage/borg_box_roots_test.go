@@ -171,12 +171,13 @@ func fetchAndRestoreRawBoxFixture(t *testing.T, backend BorgSnapshotBackend, fix
 		ExpectedRepository: fixture.cfg.Snapshots.Borg.Repository, ExpectedArchive: archived.Archive,
 		V2UserSymlinkTargets: fetched.V2UserSymlinkTargets,
 		OperationalTarget:    "loom_restore_drill_raw_box", ActiveDatabase: "loom_main", Owner: "loom",
-		Authority: &cloudRestoreAuthorityStub{}, ProvenanceRestore: exactRecoveryStep,
+		MigrationsDir: cloudRestoreMigrations(t),
+		Authority:     &cloudRestoreAuthorityStub{}, ProvenanceRestore: exactRecoveryStep,
 		Runner: func(_ context.Context, name string, _ []string, _ io.Reader) ([]byte, error) {
 			if name != "psql" {
 				return nil, fmt.Errorf("unexpected verification command %q", name)
 			}
-			return []byte(`{"nodes":1,"worker_instances":1,"migration":61}`), nil
+			return []byte(cloudRestoreCoreEvidence), nil
 		},
 	}
 	if restored, err := backup.RunDirectArchiveRestoreDrill(context.Background(), input); err != nil || restored.Status != SnapshotStatusSucceeded {

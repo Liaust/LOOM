@@ -1,12 +1,29 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
 	"io"
-	"loom.local/loom/internal/workspacefiles"
 	"net/http"
+	"net/url"
+
+	"loom.local/loom/internal/workspacefiles"
 )
+
+const watchObservationHeader = "X-Loom-Watch-Observation"
+const shallowWatchObservation = "shallow-v1"
+
+func observesWatch(r *http.Request) bool {
+	values := r.Header.Values(watchObservationHeader)
+	return r.Method == http.MethodPost && len(values) == 1 && values[0] == shallowWatchObservation
+}
+
+type fileWatchEvent struct {
+	Paths        []string           `json:"paths"`
+	Type         string             `json:"type"`
+	Observations *map[string]string `json:"observations,omitempty"`
+	*workspacefiles.ApplicationWatchBinding
+}
 
 func (s Server) handleFileWatch(w http.ResponseWriter, r *http.Request) {
 	files, cid, ok := s.filesTransport(w, r)
@@ -17,10 +34,28 @@ func (s Server) handleFileWatch(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, cid, 405, "method.not_allowed", "files", "watch", "Use GET or POST.", nil)
 		return
 	}
-	var paths []string
-	root := r.URL.Query().Get("root")
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.writeFileError(w, cid, workspacefiles.ErrInvalidPath)
+		return
+	}
+	if query.Has("cursor") {
+		s.handleFileWatchChanges(w, r, cid, query, s.readFileWatchChanges)
+		return
+	}
+	var (
+		paths   []string
+		binding *workspacefiles.ApplicationWatchBinding
+	)
+	root := query.Get("root")
 	valid := false
-	if r.Method == http.MethodPost {
+	if applicationWatchQuery(query) {
+		if local, _ := r.Context().Value(localFileTransportKey{}).(bool); !local {
+			s.writeError(w, cid, 403, "files.local_transport_required", "files", "transport", "Application notifications require the existing local Unix socket.", nil)
+			return
+		}
+		binding, paths, valid = parseApplicationWatch(w, r, query)
+	} else if r.Method == http.MethodPost {
 		var input struct {
 			Root  string   `json:"root"`
 			Paths []string `json:"paths"`
@@ -31,35 +66,75 @@ func (s Server) handleFileWatch(w http.ResponseWriter, r *http.Request) {
 			root, paths, valid = input.Root, input.Paths, true
 		}
 	} else {
-		valid = len(r.URL.Query().Get("paths")) <= 65536 && json.Unmarshal([]byte(r.URL.Query().Get("paths")), &paths) == nil && len(paths) <= 64
+		valid = len(query.Get("paths")) <= 65536 && json.Unmarshal([]byte(query.Get("paths")), &paths) == nil && len(paths) <= 64
 	}
 	if !valid {
 		s.writeFileError(w, cid, workspacefiles.ErrInvalidPath)
 		return
 	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		s.writeError(w, cid, 503, "files.watch_unavailable", "files", "watch", "Streaming is unavailable.", nil)
 		return
 	}
-	started := false
-	err := files.Watch(r.Context(), root, paths, func(changed []string, initial bool) error {
-		if !started {
-			w.Header().Set("Content-Type", "text/event-stream")
+	ctx, cancel := withWatchDrain(r.Context())
+	defer cancel()
+	if ctx.Err() != nil {
+		return
+	}
+	stream := watchStream{writer: w}
+	defer stream.finish()
+	var observed func([]string) map[string]string
+	if binding == nil && observesWatch(r) {
+		if err := checkFileOperationRoot(ctx, files, root, false); err != nil {
+			s.writeFileError(w, cid, err)
+			return
+		}
+		observed = watchDirectoryObservation(ctx, files, root)
+	}
+	notify := func(changed []string, initial bool) error {
+		if !stream.started {
 			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(200)
-			started = true
 		}
-		kind := "changed"
-		if initial {
-			kind = "ready"
-		}
-		raw, _ := json.Marshal(map[string]any{"type": kind, "paths": changed})
-		_, e := fmt.Fprintf(w, "data: %s\n\n", raw)
-		flusher.Flush()
-		return e
-	})
-	if err != nil && !started {
+		event := fileWatchFrame(changed, initial, observed)
+		event.ApplicationWatchBinding = binding
+		raw, _ := json.Marshal(event)
+		return stream.write(ctx, raw)
+	}
+	if binding == nil {
+		err = files.Watch(ctx, root, paths, notify)
+	} else {
+		err = files.WatchApplication(ctx, *binding, paths, notify)
+	}
+	if err != nil && !stream.started && ctx.Err() == nil {
 		s.writeFileError(w, cid, err)
+	}
+}
+
+// Only the first frame carries observations. A changed hint invalidates that
+// folder's prior observation, even if the notification stream later ends.
+func fileWatchFrame(paths []string, initial bool, observe func([]string) map[string]string) fileWatchEvent {
+	event := fileWatchEvent{Paths: paths, Type: "changed"}
+	if initial {
+		event.Type = "ready"
+	}
+	if observe == nil {
+		return event
+	}
+	event.Paths = make([]string, len(paths))
+	for i, path := range paths {
+		if path != "." {
+			event.Paths[i] = path
+		}
+	}
+	if initial {
+		sampled := observe(event.Paths)
+		event.Observations = &sampled
+	}
+	return event
+}
+
+func watchDirectoryObservation(ctx context.Context, files *workspacefiles.Service, root string) func([]string) map[string]string {
+	return func(paths []string) map[string]string {
+		return files.ObserveWatchDirectories(ctx, root, paths)
 	}
 }

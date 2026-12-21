@@ -62,7 +62,7 @@ func TestWorkspaceScaffoldCompleteIdempotentAndPreserving(t *testing.T) {
 	}
 
 	soulPath := filepath.Join(destination, ".hermes/SOUL.md")
-	customSoul := "# Morathustra\n\nthe operator-curated identity.\n"
+	customSoul := "# Morathustra\n\nOperator-curated identity.\n"
 	if err := os.WriteFile(soulPath, []byte(customSoul), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -98,113 +98,9 @@ func TestWorkspaceScaffoldCompleteIdempotentAndPreserving(t *testing.T) {
 	}
 }
 
-func TestArchivistWorkspaceScaffoldIsCompletePortableIdempotentAndPreserving(t *testing.T) {
-	pack := loadRepositoryPack(t)
-	destination := filepath.Join(t.TempDir(), "archivist")
-	plan, err := PlanWorkspace(pack, WorkspaceOptions{Template: "archivist", Path: destination})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plan.Template != "archivist" || plan.Conflicts != 0 {
-		t.Fatalf("unexpected archivist plan: %#v", plan)
-	}
-	if _, err := os.Stat(destination); !os.IsNotExist(err) {
-		t.Fatalf("planning created archivist workspace: %v", err)
-	}
-	result, err := ApplyWorkspace(plan, true)
-	if err != nil || !result.Applied {
-		t.Fatalf("apply result=%#v err=%v", result, err)
-	}
-
-	template, err := findWorkspaceTemplate(pack, "archivist")
-	if err != nil {
-		t.Fatal(err)
-	}
-	declared := map[string]bool{}
-	for _, relative := range template.Files {
-		declared[relative] = true
-		path := filepath.Join(destination, filepath.FromSlash(relative))
-		if info, statErr := os.Stat(path); statErr != nil || !info.Mode().IsRegular() {
-			t.Fatalf("missing scaffolded file %s: info=%v err=%v", relative, info, statErr)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(destination, "memory")); !os.IsNotExist(err) {
-		t.Fatalf("archivist scaffold contains private memory: %v", err)
-	}
-
-	forbiddenComponents := map[string]bool{"memory": true, "runtime": true, "state": true, "credentials": true, "database": true}
-	forbiddenContent := []string{
-		"/srv/", "/Users/", "/home/", "/var/lib/", "postgres://", "postgresql://",
-		"LOOM_PROVENANCE_DB_URL", "pass://", "BEGIN PRIVATE KEY", "password=", "token=",
-		".loom/state", "checkpoint.json", "loom storage ", "loom node ", "loom backup ",
-		"loom cloud ", "loom schedule ", "loom automation ", "pass-cli",
-	}
-	err = filepath.Walk(destination, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		relative, relErr := filepath.Rel(destination, path)
-		if relErr != nil {
-			return relErr
-		}
-		for _, component := range strings.Split(filepath.ToSlash(relative), "/") {
-			if forbiddenComponents[strings.ToLower(component)] {
-				t.Errorf("forbidden scaffold component %q in %q", component, relative)
-			}
-		}
-		if info.IsDir() {
-			return nil
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			t.Errorf("non-regular scaffold output %q", relative)
-			return nil
-		}
-		if !declared[filepath.ToSlash(relative)] {
-			t.Errorf("undeclared scaffold file %q", relative)
-		}
-		payload, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return readErr
-		}
-		for _, marker := range forbiddenContent {
-			if strings.Contains(string(payload), marker) {
-				t.Errorf("scaffold file %q contains host, secret, database, or runtime-state marker %q", relative, marker)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	identityPath := filepath.Join(destination, "ARCHIVIST.md")
-	custom := "# Archivist\n\nOperator-reviewed local addition.\n"
-	if err := os.WriteFile(identityPath, []byte(custom), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	replay, err := PlanWorkspace(pack, WorkspaceOptions{Template: "archivist", Path: destination})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !hasWorkspaceAction(replay, "ARCHIVIST.md", WorkspacePreserveUserFile) {
-		t.Fatalf("edited ARCHIVIST.md was not preserved: %#v", replay.Actions)
-	}
-	for _, action := range replay.Actions {
-		if action.Kind == WorkspaceCreateDirectory || action.Kind == WorkspaceCreateFile {
-			t.Fatalf("archivist replay is not idempotent: %#v", replay.Actions)
-		}
-	}
-	if _, err := ApplyWorkspace(replay, true); err != nil {
-		t.Fatal(err)
-	}
-	if payload, err := os.ReadFile(identityPath); err != nil || string(payload) != custom {
-		t.Fatalf("custom ARCHIVIST.md changed: payload=%q err=%v", payload, err)
-	}
-}
-
 func TestWorkspaceScaffoldNamedTemplateSelectionRemainsGeneric(t *testing.T) {
 	pack := loadRepositoryPack(t)
-	for _, name := range []string{"archivist", "morathustra", "project", "box-notes", "box-documents"} {
+	for _, name := range []string{"morathustra", "project", "box-notes", "box-documents"} {
 		t.Run(name, func(t *testing.T) {
 			template, err := findWorkspaceTemplate(pack, name)
 			if err != nil {

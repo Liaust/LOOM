@@ -7,7 +7,7 @@ type Info struct {
 }
 
 var (
-	Version   = "0.9.0"
+	Version   = "0.0.0-dev"
 	Commit    = ""
 	BuildDate = ""
 )

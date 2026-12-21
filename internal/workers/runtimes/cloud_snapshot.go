@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"loom.local/loom/internal/backupcoverage"
 	"loom.local/loom/internal/backupstrategy"
 	"loom.local/loom/internal/cloudstorage"
+	"loom.local/loom/internal/config"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/maintenance"
 	"loom.local/loom/internal/provenance"
@@ -37,6 +39,7 @@ const (
 )
 
 type OperationalPackageReference struct {
+	RecoveryProfile          string
 	BackupOperationID        string
 	PackageDir               string
 	PackageID                string
@@ -131,7 +134,11 @@ func (r CloudSnapshotUploadRuntime) ValidateConfig(_ context.Context, raw json.R
 	return err
 }
 
-func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.RunContext) (workers.RunResult, error) {
+func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.RunContext) (_ workers.RunResult, runErr error) {
+	return r.runUpload(ctx, run, nil)
+}
+
+func (r CloudSnapshotUploadRuntime) runUpload(ctx context.Context, run workers.RunContext, operation *maintenance.Operation) (_ workers.RunResult, runErr error) {
 	if r.CustodyRead != nil {
 		release, err := r.CustodyRead(ctx)
 		if err != nil {
@@ -146,6 +153,10 @@ func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.Run
 	requestedBackupOperationID, err := cloudSnapshotBackupOperationSelector(run.Run.Metadata)
 	if err != nil {
 		return workers.RunResult{}, err
+	}
+	var selection protectionPackageSelection
+	if operation != nil && len(operation.Metadata) > 0 && json.Unmarshal(operation.Metadata, &selection) != nil {
+		return workers.RunResult{}, fmt.Errorf("invalid protection archive selector")
 	}
 	now := time.Now().UTC()
 	if r.Now != nil {
@@ -167,6 +178,23 @@ func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.Run
 	if load.Config.Snapshots.Backend != cloudstorage.SnapshotBackendBorg {
 		return workers.RunResult{}, fmt.Errorf("cloud snapshot producer requires the configured Borg backend")
 	}
+	filesystems := load.Config.Snapshots.Borg.RootSelection == cloudstorage.BorgFilesystems
+	failureCode := "filesystem_recovery_input_failed"
+	if filesystems {
+		defer func() {
+			if runErr == nil || failureCode == "" {
+				return
+			}
+			completionCtx, cancel := cloudSnapshotCompletionContext(ctx)
+			defer cancel()
+			if operation == nil {
+				operation, _ = r.createOperation(completionCtx, run, cfg)
+			}
+			summary := mustWorkerJSON(map[string]any{"schema_version": cloudSnapshotUploadResultSchema,
+				"status": maintenance.OperationFailed, "phase": cloudSnapshotUploadPhase, "code": failureCode})
+			r.completeOperationBestEffort(completionCtx, operation, maintenance.OperationFailed, summary, runErr)
+		}()
+	}
 	if remoteState, stateErr := cloudstorage.LoadRemoteState(load.Config); stateErr == nil && !cloudstorage.CanLiveProbe(remoteState, now) {
 		return r.skippedResult(run, now, nextRunAfter, "cloud_cooling_down", cloudCooldownReason(remoteState)), nil
 	}
@@ -183,23 +211,54 @@ func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.Run
 	if !validCloudRecoverySHA256(packageRef.ManifestSHA256) {
 		return workers.RunResult{}, fmt.Errorf("operational package manifest identity is invalid")
 	}
-	if !validCloudRecoverySHA256(packageRef.ProvenanceManifestSHA256) || packageRef.ProvenanceManifestSHA256 == packageRef.ManifestSHA256 || packageRef.ProvenancePackageDir == "" || packageRef.ProvenancePackageID == "" || packageRef.ProvenanceSchemaHead != provenance.SchemaHead || !validCloudRecoveryGraphDigest(packageRef.ProvenanceGraphDigest) || packageRef.ProvenanceCompletedAt.IsZero() || packageRef.ProvenanceCompletedAt.Location() != time.UTC || packageRef.ProvenanceDumpSizeBytes <= 0 {
-		return workers.RunResult{}, fmt.Errorf("provenance package manifest identity is invalid")
+	if selection.ManifestSHA256 != "" &&
+		(selection.OperationID != packageRef.BackupOperationID || selection.ManifestSHA256 != packageRef.ManifestSHA256) {
+		return workers.RunResult{}, fmt.Errorf("operational package differs from the selected protection receipt")
+	}
+	switch packageRef.RecoveryProfile {
+	case "":
+		if !validCloudRecoverySHA256(packageRef.ProvenanceManifestSHA256) || packageRef.ProvenanceManifestSHA256 == packageRef.ManifestSHA256 || packageRef.ProvenancePackageDir == "" || packageRef.ProvenancePackageID == "" || packageRef.ProvenanceSchemaHead != provenance.SchemaHead || !validCloudRecoveryGraphDigest(packageRef.ProvenanceGraphDigest) || packageRef.ProvenanceCompletedAt.IsZero() || packageRef.ProvenanceCompletedAt.Location() != time.UTC || packageRef.ProvenanceDumpSizeBytes <= 0 {
+			return workers.RunResult{}, fmt.Errorf("provenance package manifest identity is invalid")
+		}
+	case backupstrategy.RecoveryProfileCoreOnly:
+		if packageRef.ProvenancePackageDir != "" || packageRef.ProvenancePackageID != "" || packageRef.ProvenanceManifestSHA256 != "" || packageRef.ProvenanceSchemaHead != 0 || packageRef.ProvenanceGraphDigest != "" || !packageRef.ProvenanceCompletedAt.IsZero() || packageRef.ProvenanceDumpSizeBytes != 0 {
+			return workers.RunResult{}, fmt.Errorf("Core-only recovery package cannot declare provenance evidence")
+		}
+	default:
+		return workers.RunResult{}, fmt.Errorf("unsupported backup recovery profile")
+	}
+
+	if filesystems && packageRef.RecoveryProfile != backupstrategy.RecoveryProfileCoreOnly {
+		return workers.RunResult{}, fmt.Errorf("filesystem backup requires a Core-only package with a Knowledge dump")
 	}
 	if err := validateScheduledCloudRecoveryPackage(run, tickPolicy, packageRef); err != nil {
 		return workers.RunResult{}, err
 	}
-	roots, exclusions, err := r.directArchiveRoots()
+	failureCode = "filesystem_selection_failed"
+	roots, exclusions, err := r.protectionSelection(load.Config, false)
 	if err != nil {
 		return workers.RunResult{}, err
 	}
+	appRoot := r.CoverageOptions.ApplicationDataRoot
+	native := filepath.Join(appRoot, "openclaw-recovery", "latest.tar.gz")
+	_, unitErr := os.Lstat("/etc/systemd/system/loom-openclaw-recovery.service")
+	_, dirErr := os.Lstat(filepath.Dir(native))
+	installed := !os.IsNotExist(unitErr)
+	checkOpenClaw := selection.NotesNight != "" || filesystems || installed || (appRoot != "" && !os.IsNotExist(dirErr))
+	var nativeHash, nativeProblem string
+	if checkOpenClaw {
+		nativeHash, nativeProblem = openClawExport(ctx, native, installed, run, tickPolicy, now)
+	}
 	request := backupstrategy.DirectArchiveRequestV2{
+		RecoveryProfile:     packageRef.RecoveryProfile,
 		Schema:              backupstrategy.DirectArchiveRequestSchemaV2,
 		VerificationProfile: backupstrategy.DirectArchiveVerificationProfileRoutineIncrementalV1,
 		NodeID:              cfg.NodeID, ArchiveClass: backupstrategy.DirectArchiveClassUserData,
-		ArchiveRef: recoveryArchiveRef(packageRef.ManifestSHA256, packageRef.ProvenanceManifestSHA256), CreatedAt: packageRef.CreatedAt.UTC(), Roots: roots, Exclusions: exclusions,
+		ArchiveRef: recoveryArchiveRef(packageRef, load.Config.Snapshots.Borg.RootSelection), CreatedAt: packageRef.CreatedAt.UTC(), Roots: roots, Exclusions: exclusions,
 		OperationalPackage: backupstrategy.DirectArchiveOperationalPackage{Path: packageRef.PackageDir, ManifestSHA256: packageRef.ManifestSHA256, PackageID: packageRef.PackageID, ExpectedSchemaHead: &packageRef.SchemaHead},
-		ProvenancePackage: backupstrategy.DirectArchiveProvenancePackage{
+	}
+	if packageRef.RecoveryProfile != backupstrategy.RecoveryProfileCoreOnly {
+		request.ProvenancePackage = backupstrategy.DirectArchiveProvenancePackage{
 			Path: packageRef.ProvenancePackageDir, ManifestSHA256: packageRef.ProvenanceManifestSHA256, PackageID: packageRef.ProvenancePackageID,
 			Verify: func(ctx context.Context, packageDir, expectedManifestSHA256 string) (backupstrategy.DirectArchiveProvenanceVerification, error) {
 				verification, err := maintenance.VerifyProvenanceBackupPackage(ctx, packageDir, expectedManifestSHA256)
@@ -211,25 +270,38 @@ func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.Run
 					CompletedAt: verification.CompletedAt, DumpSizeBytes: verification.DumpSizeBytes,
 				}, nil
 			},
-		},
+		}
 	}
+
 	runCtx, cancel, err := cloudArchiveWorkContext(ctx, run.Deadline, time.Duration(cfg.MaxRuntimeMS)*time.Millisecond)
 	if err != nil {
 		return workers.RunResult{}, err
 	}
 	defer cancel()
-	operation, err := r.createOperation(ctx, run, cfg)
-	if err != nil {
-		return workers.RunResult{}, err
+	failureCode = "filesystem_recovery_input_failed"
+	if operation == nil {
+		operation, err = r.createOperation(ctx, run, cfg)
+		if err != nil {
+			return workers.RunResult{}, err
+		}
 	}
 	archive := r.ArchiveCanonical
 	if archive == nil {
 		archive = cloudstorage.ArchiveCanonicalRoots
 	}
 	archiveInput := cloudstorage.DirectArchiveInput{Config: load.Config, RequestV2: &request, NotesRecoveryPublicationsRoot: backupstrategy.NotesRecoveryPublicationRoot(r.DataDir)}
+	archiveInput.ApplicationDataRoot, archiveInput.OpenClawSHA256 = appRoot, nativeHash
+	if load.Config.Snapshots.Borg.RootSelection == cloudstorage.BorgWholeRoots || filesystems {
+		archiveInput.HermesPolicy = &r.CoverageOptions.HermesRecovery
+	}
 	archiveInput.Progress = cloudArchiveProgressReporter(ctx, run)
 	archiveInput.Progress(cloudstorage.DirectArchiveProgress{Phase: "preparing", ObservedAt: time.Now().UTC()})
-	references, err := backupstrategy.DiscoverNotesRecoveryReferences(runCtx, roots, archiveInput.NotesRecoveryPublicationsRoot)
+	notesRoots := roots
+	if filesystems && r.CoverageOptions.ApplicationDataRoot != "" {
+		applicationData := r.CoverageOptions.ApplicationDataRoot
+		notesRoots = []backupstrategy.DirectArchiveRoot{{Name: "application_data", Path: applicationData}}
+	}
+	references, err := backupstrategy.DiscoverNotesRecoveryReferences(runCtx, notesRoots, archiveInput.NotesRecoveryPublicationsRoot)
 	if err != nil {
 		return workers.RunResult{}, fmt.Errorf("Notes dependency discovery: %w", err)
 	}
@@ -237,15 +309,22 @@ func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.Run
 		archiveInput.RequestV2 = nil
 		archiveInput.RequestV3 = &backupstrategy.DirectArchiveRequestV3{Schema: backupstrategy.DirectArchiveRequestSchemaV3, Archive: request, NotesRecovery: references}
 	}
+	failureCode = "" // Archive completion owns the evidence from this point.
 	directResult, archiveErr := archive(runCtx, archiveInput)
-	if archiveErr == nil && directResult.Committed && directResult.Status == cloudstorage.DirectArchiveStatusSucceeded {
-		for _, root := range request.Roots {
-			if root.Name == "application_data" {
-				// Dated producer metadata only; normal status never reads payloads.
-				_ = backupstrategy.PublishRecoveryInventorySummary(runCtx, r.DataDir, backupstrategy.NotesRecoveryRetentionInput{
-					Root: filepath.Join(root.Path, "notes-recovery"), PublicationRoot: backupstrategy.NotesRecoveryPublicationRoot(r.DataDir),
-					ProtectionRoot: backupstrategy.NotesRecoveryProtectionRoot(load.Config.StateDir), Repository: load.Config.Snapshots.Borg.Repository})
-				break
+	if archiveErr == nil && directResult.Committed && selection.NotesNight != "" {
+		publication, _, err := backupstrategy.ReadNotesRecoveryPublication(archiveInput.NotesRecoveryPublicationsRoot, selection.NotesCaptureID)
+		if directResult.Checks == nil {
+			directResult.Checks = make(map[string]string)
+		}
+		directResult.Checks["nightly_notes_recovery"] = cloudstorage.DirectArchiveStatusFailed
+		if err == nil && nightlyNotesProtected(publication, selection, packageRef, directResult, run.StartedAt) {
+			directResult.Checks["nightly_notes_recovery"] = cloudstorage.DirectArchiveStatusSucceeded
+			directResult.Checks["notes_mac_client"] = "unavailable"
+			for _, file := range publication.Files {
+				if file.Path == "mac-client.tar.gz" {
+					directResult.Checks["notes_mac_client"] = cloudstorage.DirectArchiveStatusSucceeded
+					break
+				}
 			}
 		}
 	}
@@ -253,6 +332,9 @@ func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.Run
 	validV2Evidence := (directResult.ManifestSchema == backupstrategy.DirectArchiveManifestSchemaV2 || directResult.ManifestSchema == backupstrategy.DirectArchiveManifestSchemaV3) && directResult.VerificationProfile == backupstrategy.DirectArchiveVerificationProfileRoutineIncrementalV1
 	validV1ReplayEvidence := directResult.ManifestSchema == backupstrategy.DirectArchiveManifestSchema && directResult.VerificationProfile == "" && (directResult.Idempotent || directResult.ResumedPending)
 	if archiveErr == nil && ((!validV2Evidence && !validV1ReplayEvidence) ||
+		(selection.NotesNight != "" && (directResult.Archive == "" || !validCloudRecoverySHA256(directResult.ManifestSHA256))) ||
+		directResult.RecoveryProfile != packageRef.RecoveryProfile ||
+		directResult.ArchiveRef != request.ArchiveRef ||
 		directResult.OperationalPackageID != packageRef.PackageID || directResult.OperationalPackageManifestSHA256 != packageRef.ManifestSHA256 ||
 		directResult.ProvenancePackageID != packageRef.ProvenancePackageID || directResult.ProvenancePackageManifestSHA256 != packageRef.ProvenanceManifestSHA256) {
 		archiveErr = fmt.Errorf("direct Borg archive returned incomplete or mismatched v2 evidence")
@@ -265,6 +347,40 @@ func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.Run
 		r.completeOperationBestEffort(ctx, operation, maintenance.OperationFailed, resultSummary, archiveErr)
 		return workers.RunResult{ResultSummary: resultSummary, Retryable: directResult.Retryable}, archiveErr
 	}
+	for _, root := range notesRoots {
+		if root.Name == "application_data" {
+			// Dated producer metadata only; normal status never reads payloads.
+			_ = backupstrategy.PublishRecoveryInventorySummary(runCtx, r.DataDir, backupstrategy.NotesRecoveryRetentionInput{
+				Root: filepath.Join(root.Path, "notes-recovery"), PublicationRoot: archiveInput.NotesRecoveryPublicationsRoot,
+				ProtectionRoot: backupstrategy.NotesRecoveryProtectionRoot(load.Config.StateDir), Repository: load.Config.Snapshots.Borg.Repository})
+			break
+		}
+	}
+	// A partial archive is retained without advancing complete recovery or retention.
+	var coverageCode, coverageProblem string
+	if checkOpenClaw && (nativeProblem != "" || directResult.Checks["openclaw_recovery"] != cloudstorage.DirectArchiveStatusSucceeded) {
+		if nativeProblem == "" {
+			nativeProblem = "archive member not verified"
+		}
+		coverageCode, coverageProblem = "openclaw_recovery_incomplete", "OpenClaw coverage incomplete: "+nativeProblem
+	}
+	if selection.NotesNight != "" && directResult.Checks["nightly_notes_recovery"] != cloudstorage.DirectArchiveStatusSucceeded {
+		if coverageCode == "" {
+			coverageCode = "notes_recovery_incomplete"
+		}
+		if coverageProblem != "" {
+			coverageProblem += ". "
+		}
+		coverageProblem += "scheduled Notes capture is missing, unverified or differs from the exact package"
+	}
+	if coverageCode != "" {
+		incomplete := fmt.Errorf("Borg archive committed with incomplete coverage: %s", coverageProblem)
+		directResult.Status, directResult.Code = cloudstorage.DirectArchiveStatusFailed, coverageCode
+		directResult.Error, directResult.Retryable = incomplete.Error(), false
+		resultSummary = cloudDirectArchiveSummary(directResult, packageRef, requestedBackupOperationID, run, operation)
+		r.completeOperationBestEffort(ctx, operation, maintenance.OperationFailed, resultSummary, incomplete)
+		return workers.RunResult{Status: workers.RunStatusFailed, ResultSummary: resultSummary, NextRunAfter: nextRunAfter}, incomplete
+	}
 	_ = recordCloudWorkerSuccess(load.Config, now)
 	if err := r.completeSuccessfulOperation(ctx, operation, directResult, resultSummary, packageRef, requestedBackupOperationID); err != nil {
 		r.completeOperationBestEffort(ctx, operation, maintenance.OperationFailed, resultSummary, fmt.Errorf("record committed direct archive evidence: %w", err))
@@ -276,7 +392,8 @@ func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.Run
 		"archive_ref": directResult.ArchiveRef, "archive": directResult.Archive, "remote_uri": directResult.RemoteURI,
 		"pending_archive": directResult.PendingArchive, "resumed_pending": directResult.ResumedPending, "verification_phase": directResult.VerificationPhase,
 		"manifest_schema": directResult.ManifestSchema, "verification_profile": directResult.VerificationProfile,
-		"manifest_sha256": directResult.ManifestSHA256, "stage_durations_ms": directResult.StageDurationsMS,
+		"recovery_profile": directResult.RecoveryProfile,
+		"manifest_sha256":  directResult.ManifestSHA256, "stage_durations_ms": directResult.StageDurationsMS,
 		"borg_command_counts": directResult.BorgCommandCounts, "operational_package_id": packageRef.PackageID,
 		"operational_package_manifest_sha256": packageRef.ManifestSHA256, "complete_local_user_data_generation_created": false,
 		"provenance_package_id": packageRef.ProvenancePackageID, "provenance_manifest_sha256": packageRef.ProvenanceManifestSHA256,
@@ -291,7 +408,62 @@ func (r CloudSnapshotUploadRuntime) RunOnce(ctx context.Context, run workers.Run
 	}, nil
 }
 
+func nightlyNotesProtected(pub backupstrategy.NotesRecoveryPublication, selection protectionPackageSelection, pkg OperationalPackageReference, result cloudstorage.DirectArchiveResult, started time.Time) bool {
+	if pub.ID != selection.NotesCaptureID || pub.ProtectionNight != selection.NotesNight || pub.BackupOperationID != selection.OperationID ||
+		pub.PackageID != pkg.PackageID || pub.ManifestSHA256 != pkg.ManifestSHA256 ||
+		pub.CapturedAt.Before(pkg.CreatedAt) || pub.CapturedAt.After(started) {
+		return false
+	}
+	for _, evidence := range result.NotesRecovery {
+		if evidence.ID == pub.ID && evidence.Archive != "" && evidence.Archive == result.Archive &&
+			(evidence.Status == "cloud_protected" || evidence.Status == "previously_cloud_protected") {
+			return true
+		}
+	}
+	return false
+}
+
+func openClawExport(ctx context.Context, native string, installed bool, run workers.RunContext, policy workers.TickPolicy, now time.Time) (string, string) {
+	if installed {
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(probe, "systemctl", "show", "loom-openclaw-recovery.service", "--property=Result", "--value").Output()
+		if err != nil || strings.TrimSpace(string(out)) != "success" {
+			return "", "native export service failed or unavailable"
+		}
+	}
+	info, err := os.Lstat(native)
+	if err != nil || !filepath.IsAbs(native) || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() == 0 {
+		return "", "private native export missing or invalid"
+	}
+	resolved, err := filepath.EvalSymlinks(native)
+	if err != nil || resolved != native {
+		return "", "native export path is not physical"
+	}
+	if info.ModTime().After(now) || now.Sub(info.ModTime()) > 25*time.Hour ||
+		validateScheduledCloudRecoveryTime(run, policy, info.ModTime(), 2, 40) != nil {
+		return "", "native export is stale or outside this run's window"
+	}
+	f, err := os.Open(native)
+	if err != nil {
+		return "", "cannot read native export"
+	}
+	defer f.Close()
+	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
+		return "", "native export changed"
+	}
+	h := sha256.New()
+	if n, err := io.Copy(h, f); err != nil || n != info.Size() {
+		return "", "cannot verify native export"
+	}
+	return hex.EncodeToString(h.Sum(nil)), ""
+}
+
 func validateScheduledCloudRecoveryPackage(run workers.RunContext, policy workers.TickPolicy, packageRef OperationalPackageReference) error {
+	return validateScheduledCloudRecoveryTime(run, policy, packageRef.CreatedAt, cloudSnapshotPackageWindowHour, 0)
+}
+
+func validateScheduledCloudRecoveryTime(run workers.RunContext, policy workers.TickPolicy, createdAt time.Time, startHour, startMinute int) error {
 	if run.Run.TriggerKind != workers.TriggerSupervisorTick || policy.Mode != workers.TickModeDailyLocal {
 		return nil
 	}
@@ -307,17 +479,27 @@ func validateScheduledCloudRecoveryPackage(run workers.RunContext, policy worker
 		return fmt.Errorf("load scheduled cloud recovery-package timezone: %w", err)
 	}
 	localStart := runStart.In(location)
-	windowStart := time.Date(localStart.Year(), localStart.Month(), localStart.Day(), cloudSnapshotPackageWindowHour, 0, 0, 0, location)
-	createdAt := packageRef.CreatedAt
+	windowStart := time.Date(localStart.Year(), localStart.Month(), localStart.Day(), startHour, startMinute, 0, 0, location)
 	if createdAt.IsZero() || createdAt.Before(windowStart) || createdAt.After(runStart) {
-		return fmt.Errorf("scheduled daily cloud snapshot recovery package created_at %s is outside the same-day %02d:00-to-run-start %s window", createdAt.UTC().Format(time.RFC3339Nano), cloudSnapshotPackageWindowHour, cloudSnapshotScheduleTimezone)
+		return fmt.Errorf("scheduled daily cloud snapshot recovery package created_at %s is outside the same-day %02d:%02d-to-run-start %s window", createdAt.UTC().Format(time.RFC3339Nano), startHour, startMinute, cloudSnapshotScheduleTimezone)
 	}
 	return nil
 }
 
-func recoveryArchiveRef(operationalManifestSHA256, provenanceManifestSHA256 string) string {
-	digest := sha256.Sum256([]byte(strings.TrimSpace(operationalManifestSHA256) + "\x00" + strings.TrimSpace(provenanceManifestSHA256)))
-	return "history-" + hex.EncodeToString(digest[:12])
+func recoveryArchiveRef(pkg OperationalPackageReference, selection cloudstorage.BorgRootSelection) string {
+	digest := sha256.Sum256([]byte(pkg.ManifestSHA256 + "\x00" + pkg.ProvenanceManifestSHA256))
+	prefix := "history-"
+	switch {
+	case selection == cloudstorage.BorgFilesystems:
+		prefix = backupstrategy.DirectArchiveFilesystemRefPrefix
+	case selection == cloudstorage.BorgWholeRoots && pkg.RecoveryProfile == backupstrategy.RecoveryProfileCoreOnly:
+		prefix = backupstrategy.DirectArchiveCoreRefPrefix
+	case selection == cloudstorage.BorgWholeRoots:
+		prefix = backupstrategy.DirectArchiveWholeRootRefPrefix
+	case pkg.RecoveryProfile == backupstrategy.RecoveryProfileCoreOnly:
+		prefix = backupstrategy.DirectArchiveCategoryCoreRefPrefix
+	}
+	return prefix + hex.EncodeToString(digest[:12])
 }
 
 func validCloudRecoverySHA256(value string) bool {
@@ -356,13 +538,20 @@ func cloudSnapshotBackupOperationSelector(raw json.RawMessage) (string, error) {
 	if len(envelope.RequestMetadata) == 0 {
 		envelope.RequestMetadata = json.RawMessage(`{}`)
 	}
-	if !strings.HasPrefix(strings.TrimSpace(string(envelope.RequestMetadata)), "{") {
+	return cloudSnapshotRequestPackageID(envelope.RequestMetadata)
+}
+
+func cloudSnapshotRequestPackageID(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 {
+		return "", nil
+	}
+	if !strings.HasPrefix(strings.TrimSpace(string(raw)), "{") {
 		return "", fmt.Errorf("cloud snapshot request metadata must be an object")
 	}
 	var requestMetadata struct {
 		BackupOperationID *string `json:"backup_operation_id"`
 	}
-	if err := json.Unmarshal(envelope.RequestMetadata, &requestMetadata); err != nil {
+	if err := json.Unmarshal(raw, &requestMetadata); err != nil {
 		return "", fmt.Errorf("cloud snapshot request metadata is invalid: %w", err)
 	}
 	if requestMetadata.BackupOperationID == nil {
@@ -376,6 +565,7 @@ func cloudSnapshotBackupOperationSelector(raw json.RawMessage) (string, error) {
 }
 
 type cloudRecoveryPackageResult struct {
+	RecoveryProfile          string `json:"recovery_profile,omitempty"`
 	SchemaVersion            string `json:"schema_version"`
 	Phase                    string `json:"phase"`
 	Status                   string `json:"status"`
@@ -388,6 +578,10 @@ type cloudRecoveryPackageResult struct {
 	ProvenancePackageDir     string `json:"provenance_package_dir"`
 	ProvenancePackageID      string `json:"provenance_package_id"`
 	ProvenanceManifestSHA256 string `json:"provenance_manifest_sha256"`
+	ProvenanceManifestPath   string `json:"provenance_manifest_path"`
+	ProvenanceSchemaHead     int    `json:"provenance_schema_head"`
+	ProvenanceGraphDigest    string `json:"provenance_graph_digest"`
+	ProvenanceDumpSizeBytes  int64  `json:"provenance_dump_size_bytes"`
 }
 
 func selectCloudRecoveryPackage(backups []maintenance.BackupOperation, requestedBackupOperationID string) (maintenance.BackupOperation, cloudRecoveryPackageResult, error) {
@@ -457,160 +651,334 @@ func (r CloudSnapshotUploadRuntime) resolveOperationalPackage(ctx context.Contex
 	if err != nil {
 		return OperationalPackageReference{}, err
 	}
-	{
-		expectedHead := result.SchemaHead
-		verification, verifyErr := backupstrategy.VerifyOperationalPackage(ctx, backupstrategy.OperationalPackageVerificationInput{PackageDir: result.PackageDir, ExpectedManifestSHA256: result.ManifestSHA256, ExpectedPackageID: result.PackageID, ExpectedSchemaHead: &expectedHead})
-		if verifyErr != nil {
-			return OperationalPackageReference{}, verifyErr
-		}
-		if verification.Status != maintenance.VerificationSucceeded {
-			if requestedBackupOperationID != "" {
-				return OperationalPackageReference{}, fmt.Errorf("selected operational package failed exact verification")
-			}
-			return OperationalPackageReference{}, fmt.Errorf("latest operational package failed exact verification")
-		}
-		provenanceVerification, verifyErr := maintenance.VerifyProvenanceBackupPackage(ctx, result.ProvenancePackageDir, result.ProvenanceManifestSHA256)
-		if verifyErr != nil {
-			return OperationalPackageReference{}, verifyErr
-		}
-		return OperationalPackageReference{
-			BackupOperationID: backup.Operation.MaintenanceOperationID, PackageDir: verification.PackageDir, PackageID: verification.PackageID,
-			ManifestSHA256: verification.ManifestSHA256, SchemaHead: verification.SchemaHead, CreatedAt: verification.CreatedAt,
-			ProvenancePackageDir: result.ProvenancePackageDir, ProvenancePackageID: result.ProvenancePackageID,
-			ProvenanceManifestSHA256: provenanceVerification.ManifestSHA256, ProvenanceSchemaHead: provenanceVerification.SchemaHead,
-			ProvenanceGraphDigest: provenanceVerification.GraphDigest, ProvenanceCompletedAt: provenanceVerification.CompletedAt,
-			ProvenanceDumpSizeBytes: provenanceVerification.DumpSizeBytes,
-		}, nil
+	var config struct {
+		RecoveryProfile string `json:"recovery_profile"`
 	}
+	if len(backup.Operation.ConfigJSON) != 0 && json.Unmarshal(backup.Operation.ConfigJSON, &config) != nil ||
+		config.RecoveryProfile != result.RecoveryProfile {
+		return OperationalPackageReference{}, fmt.Errorf("backup receipt recovery profile does not match the recorded job")
+	}
+	if !validCloudRecoverySHA256(result.ManifestSHA256) || result.PackageID == "" {
+		return OperationalPackageReference{}, fmt.Errorf("backup receipt has no exact operational package identity")
+	}
+	expectedHead := result.SchemaHead
+	verification, verifyErr := backupstrategy.VerifyOperationalPackage(ctx, backupstrategy.OperationalPackageVerificationInput{PackageDir: result.PackageDir, ExpectedManifestSHA256: result.ManifestSHA256, ExpectedPackageID: result.PackageID, ExpectedSchemaHead: &expectedHead})
+	if verifyErr != nil {
+		return OperationalPackageReference{}, verifyErr
+	}
+	if verification.Status != maintenance.VerificationSucceeded {
+		if requestedBackupOperationID != "" {
+			return OperationalPackageReference{}, fmt.Errorf("selected operational package failed exact verification")
+		}
+		return OperationalPackageReference{}, fmt.Errorf("latest operational package failed exact verification")
+	}
+	if result.RecoveryProfile == backupstrategy.RecoveryProfileCoreOnly {
+		if result.ProvenancePackageDir != "" || result.ProvenancePackageID != "" || result.ProvenanceManifestSHA256 != "" ||
+			result.ProvenanceManifestPath != "" || result.ProvenanceSchemaHead != 0 || result.ProvenanceGraphDigest != "" || result.ProvenanceDumpSizeBytes != 0 {
+			return OperationalPackageReference{}, fmt.Errorf("Core-only backup receipt declares a provenance member")
+		}
+		return OperationalPackageReference{RecoveryProfile: result.RecoveryProfile, BackupOperationID: backup.Operation.MaintenanceOperationID, PackageDir: verification.PackageDir, PackageID: verification.PackageID, ManifestSHA256: verification.ManifestSHA256, SchemaHead: verification.SchemaHead, CreatedAt: verification.CreatedAt}, nil
+	}
+	if result.RecoveryProfile != "" {
+		return OperationalPackageReference{}, fmt.Errorf("unsupported backup receipt recovery profile")
+	}
+	if !validCloudRecoverySHA256(result.ProvenanceManifestSHA256) || result.ProvenancePackageID == "" {
+		return OperationalPackageReference{}, fmt.Errorf("paired backup receipt has no exact provenance package identity")
+	}
+	provenanceVerification, verifyErr := maintenance.VerifyProvenanceBackupPackage(ctx, result.ProvenancePackageDir, result.ProvenanceManifestSHA256)
+	if verifyErr != nil {
+		return OperationalPackageReference{}, verifyErr
+	}
+	if provenanceVerification.Status != maintenance.VerificationSucceeded || provenanceVerification.ManifestSHA256 != result.ProvenanceManifestSHA256 {
+		return OperationalPackageReference{}, fmt.Errorf("paired backup provenance package failed exact verification")
+	}
+	return OperationalPackageReference{
+		BackupOperationID: backup.Operation.MaintenanceOperationID, PackageDir: verification.PackageDir, PackageID: verification.PackageID,
+		ManifestSHA256: verification.ManifestSHA256, SchemaHead: verification.SchemaHead, CreatedAt: verification.CreatedAt,
+		ProvenancePackageDir: result.ProvenancePackageDir, ProvenancePackageID: result.ProvenancePackageID,
+		ProvenanceManifestSHA256: provenanceVerification.ManifestSHA256, ProvenanceSchemaHead: provenanceVerification.SchemaHead,
+		ProvenanceGraphDigest: provenanceVerification.GraphDigest, ProvenanceCompletedAt: provenanceVerification.CompletedAt,
+		ProvenanceDumpSizeBytes: provenanceVerification.DumpSizeBytes,
+	}, nil
 }
 
-func (r CloudSnapshotUploadRuntime) directArchiveRoots() ([]backupstrategy.DirectArchiveRoot, []backupstrategy.DirectArchiveExclusion, error) {
-	catalog, catalogErr := r.CoverageOptions.ProtectionBoxes()
-	if catalogErr != nil {
-		return nil, nil, fmt.Errorf("Box protection catalog unavailable: %w", catalogErr)
-	}
-	mainBoxPath, err := cloudDirectArchiveDirectory("main_box", r.CoverageOptions.MainBoxPath, false)
+// ProtectionPreflight checks the configured writer's roots using bounded local metadata.
+func (r CloudSnapshotUploadRuntime) ProtectionPreflight(raw json.RawMessage) ([]backupstrategy.DirectArchiveRoot, []backupstrategy.DirectArchiveExclusion, error) {
+	return r.protectionPreflight(raw, false)
+}
+
+// PreviewWholeRootProtection applies the proposed selection for this check only.
+func (r CloudSnapshotUploadRuntime) PreviewWholeRootProtection(raw json.RawMessage) ([]backupstrategy.DirectArchiveRoot, []backupstrategy.DirectArchiveExclusion, error) {
+	return r.protectionPreflight(raw, true)
+}
+
+func (r CloudSnapshotUploadRuntime) protectionPreflight(raw json.RawMessage, preview bool) ([]backupstrategy.DirectArchiveRoot, []backupstrategy.DirectArchiveExclusion, error) {
+	cfg, err := r.parseConfig(raw)
 	if err != nil {
 		return nil, nil, err
 	}
-	boxProjectsPath := filepath.Join(mainBoxPath, "Projects")
-	boxProjectsRelative, err := filepath.Rel(mainBoxPath, boxProjectsPath)
-	if err != nil || boxProjectsRelative != "Projects" {
-		return nil, nil, fmt.Errorf("configured canonical root box_projects must be exactly contained by main_box")
-	}
-	userBackupsPath := r.CoverageOptions.UserBackupsRoot
-	if userBackupsPath == "" {
-		userBackupsPath = r.CoverageOptions.PrivateBackupsRoot
-	}
-	agentsRoot := strings.TrimSpace(r.agentsRoot)
-	if agentsRoot == "" {
-		agentsRoot = "/srv/loom/agents"
-	}
-	candidates := []backupstrategy.DirectArchiveRoot{
-		{Name: "object_store", Path: r.CoverageOptions.ObjectStoreRoot}, {Name: "imports", Path: r.CoverageOptions.ImportsRoot},
-		{Name: "user_backups", Path: userBackupsPath},
-		{Name: "main_documents", Path: r.CoverageOptions.MainDocumentsRoot}, {Name: "box_notes", Path: r.CoverageOptions.BoxNotesRoot},
-		{Name: "box_projects", Path: boxProjectsPath},
-		{Name: "box_topics", Path: filepath.Join(mainBoxPath, "Topics")},
-		{Name: "box_library", Path: filepath.Join(mainBoxPath, "Library")},
-		{Name: "storage_retention", Path: r.CoverageOptions.StorageRetentionRoot}, {Name: "storage_archive", Path: r.CoverageOptions.StorageArchiveRoot},
-		{Name: "agents", Path: agentsRoot},
-	}
-	if root := r.CoverageOptions.StorageRoot; root != "" {
-		if _, err := cloudDirectArchiveDirectory("storage", root, true); err != nil {
-			return nil, nil, err
-		}
-		for _, area := range []struct{ name, path string }{{"storage_projects", "Projects"}, {"storage_library", "Library"}, {"storage_records", "Records"}, {"storage_location_evidence", ".loom"}} {
-			candidates = append(candidates, backupstrategy.DirectArchiveRoot{Name: area.name, Path: filepath.Join(root, area.path)})
-		}
-	}
-	roots := make([]backupstrategy.DirectArchiveRoot, 0, len(candidates))
-	if r.CoverageOptions.ApplicationDataRoot != "" {
-		candidates = append(candidates, backupstrategy.DirectArchiveRoot{Name: "application_data", Path: r.CoverageOptions.ApplicationDataRoot})
-	}
-	additional, err := backupstrategy.AdditionalBoxArchiveRoots(catalog)
+	load, err := cloudstorage.LoadConfig(cfg.CloudConfigPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	candidates = append(candidates, additional...)
-	resolvedPaths := make([]string, 0, len(candidates))
-	for _, candidate := range candidates {
-		allowEmpty := backupstrategy.DirectArchiveRootAllowsEmpty(candidate.Name)
-		path, err := cloudDirectArchiveDirectory(candidate.Name, candidate.Path, allowEmpty)
-		if errors.Is(err, os.ErrNotExist) && backupstrategy.IsBoxArchiveRoot(candidate.Name) {
-			// Never infer protection from enrollment. Coverage keeps the missing
-			// source/state visible; it must not break existing Personal capture.
-			continue
+	if preview {
+		load.Config.Snapshots.Borg.RootSelection = cloudstorage.BorgWholeRoots
+		if len(load.Config.Snapshots.Borg.FilesystemRoots) != 0 {
+			load.Config.Snapshots.Borg.RootSelection = cloudstorage.BorgFilesystems
 		}
+	}
+	return r.protectionSelection(load.Config, true)
+}
+
+func (r CloudSnapshotUploadRuntime) protectionSelection(cfg cloudstorage.Config, preflight bool) ([]backupstrategy.DirectArchiveRoot, []backupstrategy.DirectArchiveExclusion, error) {
+	if !cfg.Enabled || cfg.Snapshots.Backend != cloudstorage.SnapshotBackendBorg {
+		return nil, nil, fmt.Errorf("enabled Borg snapshot configuration is required")
+	}
+	if cfg.Snapshots.Borg.RootSelection == cloudstorage.BorgFilesystems {
+		opts := r.CoverageOptions
+		generated := []string{opts.NotesProjectionRoot, opts.StorageExportRoot, opts.BackupRoot, filepath.Join(r.DataDir, "backups")}
+		if opts.ApplicationDataRoot != "" {
+			generated = append(generated, filepath.Join(opts.ApplicationDataRoot, "notes-recovery-held"))
+		}
+		roots, exclusions, err := cloudstorage.FilesystemArchiveSelection(cfg, generated...)
 		if err != nil {
 			return nil, nil, err
 		}
-		candidate.Path = path
-		roots = append(roots, candidate)
-		resolved, err := filepath.EvalSymlinks(path)
+		if opts.HermesPolicyError != nil {
+			return nil, nil, opts.HermesPolicyError
+		}
+		// Native profile policy must match its actual enclosing filesystem.
+		exclusions, err = backupstrategy.HermesArchiveExclusions(roots, exclusions, opts.HermesRecovery)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolve configured canonical root %s: %w", candidate.Name, err)
+			return nil, nil, err
 		}
-		resolvedPaths = append(resolvedPaths, resolved)
+		exclusions, _, err = backupstrategy.CodexArchiveExclusions(roots, exclusions, backupstrategy.CodexRecoveryPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		return roots, backupstrategy.CompactDirectArchiveExclusions(roots, exclusions), nil
 	}
-	for left := range roots {
-		for right := left + 1; right < len(roots); right++ {
-			if cloudDirectArchivePathsOverlap(roots[left].Path, roots[right].Path) || cloudDirectArchivePathsOverlap(resolvedPaths[left], resolvedPaths[right]) {
-				return nil, nil, fmt.Errorf("configured canonical roots %s and %s overlap", roots[left].Name, roots[right].Name)
-			}
-		}
+	wholeRoots := cfg.Snapshots.Borg.RootSelection == cloudstorage.BorgWholeRoots
+	roots, exclusions, err := r.directArchiveRoots(wholeRoots, cfg.StateDir, cfg.Snapshots.Borg.CacheDir, cfg.Snapshots.Borg.SecurityDir)
+	if err != nil {
+		return nil, nil, err
 	}
-	exclusions := []backupstrategy.DirectArchiveExclusion{}
-	for _, root := range roots {
-		if root.Name == "main_documents" {
-			exclusions = append(exclusions, backupstrategy.DirectArchiveExclusion{Root: root.Name, RelativePath: ".loom-acceptance"})
+	if !wholeRoots && !preflight {
+		// The deployed category writer delegates native profile boundaries to Borg.
+		return roots, exclusions, nil
+	}
+	policy, policyErr := r.CoverageOptions.HermesRecovery, r.CoverageOptions.HermesPolicyError
+	if wholeRoots {
+		if err := validateStorageBoxOwners(r.CoverageOptions.StorageRoot, roots); err != nil {
+			return nil, nil, err
 		}
-		if root.Name == "application_data" {
-			// Reviewed failed attempts remain locally held and capacity-accounted;
-			// they are not published cohorts or ordinary application allocations.
-			exclusions = append(exclusions, backupstrategy.DirectArchiveExclusion{Root: root.Name, RelativePath: "notes-recovery-held"})
-		}
-		if backupstrategy.IsBoxArchiveRoot(root.Name) && strings.HasSuffix(root.Name, "_source") {
-			exclusions = append(exclusions, backupstrategy.DirectArchiveExclusion{Root: root.Name, RelativePath: ".loom-acceptance"})
+	} else {
+		policy, policyErr = config.LoadHermesRecoveryPolicy()
+	}
+	if policyErr != nil {
+		return nil, nil, policyErr
+	}
+	exclusions, err = backupstrategy.HermesArchiveExclusions(roots, exclusions, policy)
+	if err != nil {
+		return nil, nil, err
+	}
+	exclusions, _, err = backupstrategy.CodexArchiveExclusions(roots, exclusions, backupstrategy.CodexRecoveryPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if wholeRoots {
+		if err := cloudstorage.CheckArchiveSelectionMounts(roots, exclusions); err != nil {
+			return nil, nil, err
 		}
 	}
 	return roots, exclusions, nil
 }
 
-// This proves current source selection only, never a completed cloud upload.
-func (r CloudSnapshotUploadRuntime) RetainedStorageReady(ctx context.Context, raw json.RawMessage, target string) error {
-	cfg, err := r.parseConfig(raw)
+func (r CloudSnapshotUploadRuntime) directArchiveRoots(wholeRoots bool, generated ...string) ([]backupstrategy.DirectArchiveRoot, []backupstrategy.DirectArchiveExclusion, error) {
+	opts := r.CoverageOptions
+	catalog, err := opts.ProtectionBoxes()
 	if err != nil {
-		return err
+		return nil, nil, fmt.Errorf("Box protection catalog unavailable: %w", err)
 	}
-	load, err := cloudstorage.LoadConfig(cfg.CloudConfigPath)
+	userBackupsPath := opts.UserBackupsRoot
+	if userBackupsPath == "" {
+		userBackupsPath = opts.PrivateBackupsRoot
+	}
+	agentsRoot := cloudFirstNonEmpty(r.agentsRoot, "/srv/loom/agents")
+	custody := []backupstrategy.DirectArchiveRoot{{Name: "object_store", Path: opts.ObjectStoreRoot},
+		{Name: "imports", Path: opts.ImportsRoot}, {Name: "user_backups", Path: userBackupsPath}}
+	candidates := make([]backupstrategy.DirectArchiveRoot, 0, 15)
+	if wholeRoots {
+		for _, box := range catalog.Boxes {
+			if box.Primary && (!box.Available || box.RootPath != opts.MainBoxPath || box.ArchiveRoot != opts.StorageRoot) {
+				return nil, nil, fmt.Errorf("primary Box and Storage disagree with the available protection catalog")
+			}
+		}
+		for name, source := range map[string]string{"Documents": opts.MainDocumentsRoot, "Notes": opts.BoxNotesRoot} {
+			if source != filepath.Join(opts.MainBoxPath, name) {
+				return nil, nil, fmt.Errorf("configured canonical %s source must be in main_box", name)
+			}
+		}
+		candidates = append(candidates, backupstrategy.DirectArchiveRoot{Name: backupstrategy.MainBoxArchiveRoot, Path: opts.MainBoxPath},
+			backupstrategy.DirectArchiveRoot{Name: backupstrategy.UserStorageArchiveRoot, Path: opts.StorageRoot})
+		candidates = append(candidates, custody...)
+	} else {
+		mainBoxPath, err := cloudDirectArchiveDirectory("main_box", opts.MainBoxPath, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		candidates = append(candidates, custody...)
+		candidates = append(candidates,
+			backupstrategy.DirectArchiveRoot{Name: "main_documents", Path: opts.MainDocumentsRoot},
+			backupstrategy.DirectArchiveRoot{Name: "box_notes", Path: opts.BoxNotesRoot},
+			backupstrategy.DirectArchiveRoot{Name: "box_projects", Path: filepath.Join(mainBoxPath, "Projects")},
+			backupstrategy.DirectArchiveRoot{Name: "box_topics", Path: filepath.Join(mainBoxPath, "Topics")},
+			backupstrategy.DirectArchiveRoot{Name: "box_library", Path: filepath.Join(mainBoxPath, "Library")},
+		)
+	}
+	candidates = append(candidates, backupstrategy.DirectArchiveRoot{Name: "storage_retention", Path: opts.StorageRetentionRoot},
+		backupstrategy.DirectArchiveRoot{Name: "storage_archive", Path: opts.StorageArchiveRoot},
+		backupstrategy.DirectArchiveRoot{Name: "agents", Path: agentsRoot})
+	if !wholeRoots && opts.StorageRoot != "" {
+		if _, err := cloudDirectArchiveDirectory("storage", opts.StorageRoot, true); err != nil {
+			return nil, nil, err
+		}
+		for _, area := range []struct{ name, path string }{{"storage_projects", "Projects"}, {"storage_library", "Library"}, {"storage_records", "Records"}, {"storage_location_evidence", ".loom"}} {
+			candidates = append(candidates, backupstrategy.DirectArchiveRoot{Name: area.name, Path: filepath.Join(opts.StorageRoot, area.path)})
+		}
+	}
+	if opts.ApplicationDataRoot != "" {
+		candidates = append(candidates, backupstrategy.DirectArchiveRoot{Name: "application_data", Path: opts.ApplicationDataRoot})
+	}
+	additional, err := backupstrategy.AdditionalBoxArchiveRoots(catalog, wholeRoots)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	if !load.Config.Enabled || load.Config.Snapshots.Backend != cloudstorage.SnapshotBackendBorg {
-		return fmt.Errorf("existing Borg cloud selection must be enabled before retained relocation")
+	candidates = append(candidates, additional...)
+	roots := make([]backupstrategy.DirectArchiveRoot, 0, len(candidates))
+	for _, candidate := range candidates {
+		_, err := cloudDirectArchiveDirectory(candidate.Name, candidate.Path, backupstrategy.DirectArchiveRootAllowsEmpty(candidate.Name))
+		if errors.Is(err, os.ErrNotExist) && backupstrategy.IsBoxArchiveRoot(candidate.Name) && (!wholeRoots || strings.HasSuffix(candidate.Name, "_state")) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		roots = append(roots, candidate)
 	}
-	return r.RetainedStorageSelected(ctx, target)
+	if err := backupstrategy.ValidateDirectArchiveRootPaths(roots, wholeRoots); err != nil {
+		return nil, nil, err
+	}
+
+	generated = append(generated, opts.NotesProjectionRoot, opts.StorageExportRoot, opts.BackupRoot, opts.DataDir)
+	var exclusions []backupstrategy.DirectArchiveExclusion
+	for _, root := range roots {
+		if root.Name == "application_data" {
+			exclusions = append(exclusions, backupstrategy.DirectArchiveExclusion{Root: root.Name, RelativePath: "notes-recovery-held"})
+			continue
+		}
+		boxSource := backupstrategy.IsBoxArchiveRoot(root.Name) && strings.HasSuffix(root.Name, "_source")
+		if !wholeRoots {
+			if root.Name == "main_documents" || boxSource {
+				exclusions = append(exclusions, backupstrategy.DirectArchiveExclusion{Root: root.Name, RelativePath: ".loom-acceptance"})
+			}
+			continue
+		}
+		if root.Name != backupstrategy.MainBoxArchiveRoot && root.Name != backupstrategy.UserStorageArchiveRoot && !boxSource &&
+			!(backupstrategy.IsBoxArchiveRoot(root.Name) && strings.HasSuffix(root.Name, "_archive")) {
+			continue
+		}
+		paths := []string{filepath.Join(root.Path, ".loom-acceptance")}
+		if root.Name == backupstrategy.MainBoxArchiveRoot || boxSource {
+			for _, relative := range []string{"Documents/.loom-acceptance", "Projects/.loom-acceptance", ".loom/state", "loom-lane"} {
+				paths = append(paths, filepath.Join(root.Path, relative))
+			}
+		}
+		paths = append(paths, generated...)
+		for _, candidate := range paths {
+			if candidate == root.Path || candidate != "" && strings.HasPrefix(root.Path, candidate+string(filepath.Separator)) {
+				return nil, nil, fmt.Errorf("configured user root %s is inside generated or runtime data", root.Name)
+			}
+			if relative, under := strings.CutPrefix(candidate, root.Path+string(filepath.Separator)); under {
+				exclusions = append(exclusions, backupstrategy.DirectArchiveExclusion{Root: root.Name, RelativePath: filepath.ToSlash(relative)})
+			}
+		}
+	}
+	if wholeRoots {
+		exclusions = backupstrategy.CompactDirectArchiveExclusions(roots, exclusions)
+	}
+	return roots, exclusions, nil
 }
 
-func (r CloudSnapshotUploadRuntime) RetainedStorageSelected(ctx context.Context, target string) error {
+// Boxes is the reserved namespace for separately owned Storage. Check its
+// immediate entries during capture so an unbound owner is never absorbed.
+func validateStorageBoxOwners(storage string, roots []backupstrategy.DirectArchiveRoot) error {
+	namespace := filepath.Join(storage, "Boxes")
+	if _, err := cloudDirectArchiveDirectory("Storage Boxes", namespace, true); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	owners := map[string]bool{}
+	for _, root := range roots {
+		if backupstrategy.IsBoxArchiveRoot(root.Name) && strings.HasSuffix(root.Name, "_archive") && filepath.Dir(root.Path) == namespace {
+			owners[filepath.Base(root.Path)] = true
+		}
+	}
+	entries, err := os.ReadDir(namespace)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !owners[entry.Name()] {
+			return fmt.Errorf("Storage Boxes contains an entry without a configured owner")
+		}
+	}
+	return nil
+}
+
+// This proves current source selection only, never a completed cloud upload.
+func (r CloudSnapshotUploadRuntime) RetainedStorageReady(ctx context.Context, raw json.RawMessage, target string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	roots, _, err := r.directArchiveRoots()
+	roots, exclusions, err := r.ProtectionPreflight(raw)
 	if err != nil {
 		return err
 	}
-	for _, root := range roots {
-		if (root.Name == "storage_projects" || root.Name == "storage_library" || root.Name == "storage_records" || backupstrategy.IsBoxArchiveRoot(root.Name) && strings.HasSuffix(root.Name, "_archive")) && (target == root.Path || strings.HasPrefix(target, root.Path+string(filepath.Separator))) {
-			return nil
+	if !filepath.IsAbs(target) || filepath.Clean(target) != target {
+		return fmt.Errorf("retained destination must be an exact absolute path")
+	}
+	for _, exclusion := range backupstrategy.DirectArchiveExcludedPaths(roots, exclusions) {
+		if target == exclusion || strings.HasPrefix(target, exclusion+string(filepath.Separator)) {
+			return fmt.Errorf("retained destination is excluded from cloud selection")
 		}
 	}
-	return fmt.Errorf("named retained destination is not selected by the existing cloud owner")
+	var storage string
+	for _, root := range roots {
+		if root.Name == backupstrategy.UserStorageArchiveRoot {
+			storage = root.Path
+			continue
+		}
+		if target == root.Path || strings.HasPrefix(target, root.Path+string(filepath.Separator)) {
+			switch {
+			case root.Name == "storage_projects", root.Name == "storage_library", root.Name == "storage_records",
+				backupstrategy.IsBoxArchiveRoot(root.Name) && strings.HasSuffix(root.Name, "_archive"):
+				return nil
+			default:
+				return fmt.Errorf("retained destination belongs to a separate archive root")
+			}
+		}
+	}
+	if relative, under := strings.CutPrefix(target, storage+string(filepath.Separator)); storage != "" && under &&
+		relative != "Boxes" && !strings.HasPrefix(relative, "Boxes"+string(filepath.Separator)) {
+		return nil
+	}
+	return fmt.Errorf("retained destination is outside configured user Storage")
 }
 
 func cloudDirectArchiveDirectory(name, value string, allowEmpty bool) (string, error) {
-	if value == "" || value != strings.TrimSpace(value) || !filepath.IsAbs(value) || filepath.Clean(value) != value {
+	if value == "" || value != strings.TrimSpace(value) || !filepath.IsAbs(value) || filepath.Clean(value) != value || value == string(filepath.Separator) {
 		return "", fmt.Errorf("configured canonical root %s must be an exact absolute path", name)
 	}
 	info, err := os.Lstat(value)
@@ -702,13 +1070,18 @@ func (r CloudSnapshotUploadRuntime) createOperation(ctx context.Context, run wor
 
 func cloudDirectArchiveSummary(result cloudstorage.DirectArchiveResult, packageRef OperationalPackageReference, requestedBackupOperationID string, run workers.RunContext, operation *maintenance.Operation) json.RawMessage {
 	operationID := ""
+	var selection protectionPackageSelection
 	if operation != nil {
 		operationID = operation.MaintenanceOperationID
+		_ = json.Unmarshal(operation.Metadata, &selection)
 	}
 	return mustWorkerJSON(map[string]any{
-		"notes_recovery": result.NotesRecovery,
-		"root_coverage":  cloudDirectArchiveRootCoverage(result),
-		"schema_version": cloudSnapshotUploadResultSchema, "status": result.Status, "phase": cloudSnapshotUploadPhase,
+		"protection_night": selection.NotesNight,
+		"notes_capture_id": selection.NotesCaptureID,
+		"notes_recovery":   result.NotesRecovery,
+		"recovery_profile": result.RecoveryProfile,
+		"root_coverage":    cloudDirectArchiveRootCoverage(result),
+		"schema_version":   cloudSnapshotUploadResultSchema, "status": result.Status, "phase": cloudSnapshotUploadPhase,
 		"phase_status": result.Status, "committed": result.Committed, "idempotent": result.Idempotent, "retryable": result.Retryable,
 		"code": result.Code, "error": result.Error, "worker_run_id": run.Run.WorkerRunID, "backup_operation_id": packageRef.BackupOperationID,
 		"requested_backup_operation_id": requestedBackupOperationID, "selected_backup_operation_id": packageRef.BackupOperationID,
@@ -733,8 +1106,15 @@ func (r CloudSnapshotUploadRuntime) completeSuccessfulOperation(ctx context.Cont
 	if operation == nil || r.Maintenance.DB == nil {
 		return nil
 	}
-	if _, err := r.Maintenance.CreateArtifact(ctx, cloudDirectArchiveArtifactInput(operation.MaintenanceOperationID, result, packageRef, requestedBackupOperationID)); err != nil {
-		return err
+	artifact := cloudDirectArchiveArtifactInput(operation.MaintenanceOperationID, result, packageRef, requestedBackupOperationID)
+	if operation.WorkerInstanceID == "" {
+		if err := r.Maintenance.RecordProtectionArtifact(ctx, artifact); err != nil {
+			return err
+		}
+	} else {
+		if _, err := r.Maintenance.CreateArtifact(ctx, artifact); err != nil {
+			return err
+		}
 	}
 	_, err := r.Maintenance.CompleteOperation(ctx, maintenance.CompleteOperationInput{OperationRef: operation.MaintenanceOperationID, Status: maintenance.OperationSucceeded, ResultJSON: summary, ErrorJSON: json.RawMessage(`{}`)})
 	return err
@@ -745,9 +1125,10 @@ func cloudDirectArchiveArtifactInput(operationID string, result cloudstorage.Dir
 		MaintenanceOperationID: operationID, ArtifactKind: maintenance.ArtifactKindCloudSnapshot,
 		URI: result.RemoteURI, SizeBytes: &result.PackedBytes, SHA256: result.ManifestSHA256,
 		Metadata: mustWorkerJSON(map[string]any{
-			"notes_recovery": result.NotesRecovery,
-			"root_coverage":  cloudDirectArchiveRootCoverage(result),
-			"schema_version": "cloud_snapshot_upload.artifact.v1", "archive_ref": result.ArchiveRef,
+			"notes_recovery":   result.NotesRecovery,
+			"recovery_profile": result.RecoveryProfile,
+			"root_coverage":    cloudDirectArchiveRootCoverage(result),
+			"schema_version":   "cloud_snapshot_upload.artifact.v1", "archive_ref": result.ArchiveRef,
 			"archive": result.Archive, "backend": result.Backend, "pending_archive": result.PendingArchive,
 			"resumed_pending": result.ResumedPending, "verification_phase": result.VerificationPhase,
 			"manifest_schema": result.ManifestSchema, "verification_profile": result.VerificationProfile,

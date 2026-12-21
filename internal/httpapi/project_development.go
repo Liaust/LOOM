@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,23 +15,18 @@ import (
 	"loom.local/loom/internal/response"
 )
 
-type ProjectCreationConnector interface {
-	ConnectCreatedProject(context.Context, projectapply.Principal, string, string, string) (pc.DeclarationResult, error)
-}
-
-func (s Server) attachProjectDevelopment(ctx context.Context, status *pc.DeclarationStatus) {
-	observer, ok := s.services.ProjectRepos.Provenance.(interface {
-		ObserveProjectContextForProvenance(context.Context, string) (projectstate.ProvenanceProjectSource, error)
+func (s Server) attachProjectDevelopment(ctx context.Context, status *pc.DeclarationStatus, full bool) {
+	observer, ok := s.services.ProjectRepos.State.(interface {
+		ObserveProjectDevelopment(context.Context, string, string) (projectstate.ProjectDevelopmentState, error)
 	})
 	if !ok || status.Target.ProjectID == "" {
 		return
 	}
-	source, err := observer.ObserveProjectContextForProvenance(ctx, status.Target.ProjectID)
+	d, err := observer.ObserveProjectDevelopment(ctx, status.Target.ProjectID, status.Target.ProjectRoot)
 	if err != nil {
 		status.Development = &pc.DeclarationDevelopmentContext{Posture: "unavailable"}
 		return
 	}
-	d := source.Projection.Development
 	if status.Lifecycle == "archived" && d.Archive == nil {
 		status.Development = &pc.DeclarationDevelopmentContext{Posture: "unavailable"}
 		return
@@ -38,21 +34,26 @@ func (s Server) attachProjectDevelopment(ctx context.Context, status *pc.Declara
 	if d.Posture == "" {
 		return
 	}
-	development := &pc.DeclarationDevelopmentContext{Posture: string(d.Posture), SourceDigest: d.SourceDigest, SnapshotRef: "/v1/provenance/projects/" + status.Target.ProjectID}
-	compact := func(field, s string) string {
-		s = strings.Join(strings.Fields(s), " ")
-		r := []rune(s)
-		if len(r) > 200 {
-			s = string(r[:200]) + "..."
+	development := &pc.DeclarationDevelopmentContext{Posture: string(d.Posture), SourceDigest: d.SourceDigest}
+	excerpt := func(field, value string) string {
+		truncated := slices.Contains(d.TruncatedFields, field)
+		if !full {
+			value = strings.Join(strings.Fields(value), " ")
+			if runes := []rune(value); len(runes) > 200 {
+				value = string(runes[:200]) + "..."
+				truncated = true
+			}
+		}
+		if truncated {
 			development.TruncatedFields = append(development.TruncatedFields, field)
 		}
-		return s
+		return value
 	}
-	development.Purpose = compact("purpose", d.Purpose)
-	development.CurrentFocus = compact("current_focus", d.CurrentFocus)
-	development.Progress = compact("progress", d.Progress)
-	development.Blockers = compact("blockers", d.Blockers)
-	development.NextAction = compact("next_action", d.NextAction)
+	development.Purpose = excerpt("purpose", d.Purpose)
+	development.CurrentFocus = excerpt("current_focus", d.CurrentFocus)
+	development.Progress = excerpt("progress", d.Progress)
+	development.Blockers = excerpt("blockers", d.Blockers)
+	development.NextAction = excerpt("next_action", d.NextAction)
 	status.Development = development
 	for _, doc := range d.Documents {
 		if doc.Path != ".project/CONVERSATIONS.md" || doc.Posture != "present" || doc.Hash == "" {
@@ -72,26 +73,6 @@ func (s Server) attachProjectDevelopment(ctx context.Context, status *pc.Declara
 	if d.Archive != nil {
 		status.Development.Archive = &pc.DeclarationArchivedContext{ReadOnlyRoot: d.Archive.ReadOnlyRoot, OperationID: d.Archive.OperationID, ManifestDigest: d.Archive.ManifestDigest, ArchivedAt: d.Archive.ArchivedAt.UTC().Format(time.RFC3339Nano), MissingDocuments: append([]string(nil), d.MissingDocuments...)}
 	}
-}
-
-func (s Server) connectCreatedProject(w http.ResponseWriter, r *http.Request, result *pc.ScaffoldResult) bool {
-	p, err := s.declarationPrincipal(r)
-	connector, configured := s.services.ProjectDeclaration.(ProjectCreationConnector)
-	if err != nil || !configured {
-		s.writeProjectCreatePending(w, r, *result, "project.context_pending", "Project source exists; identity registration is unavailable. Retry the same create command after restoring the backend connection.", nil)
-		return false
-	}
-	_, ctx := requestMeta(r)
-	registration, err := connector.ConnectCreatedProject(ctx, p, result.ProjectID, result.ProjectRoot, result.OwnerNode)
-	if registration.OperationID != "" {
-		result.Registration = &registration
-	}
-	if err != nil || registration.State != pc.DeclarationOperationSucceeded {
-		s.writeProjectCreatePending(w, r, *result, "project.context_pending", "Project source exists; identity registration is pending. Retry the same create command to resume without replacing files or identity.", err)
-		return false
-	}
-	result.ContextState = "registered_refresh_pending"
-	return true
 }
 
 func (s Server) writeProjectCreatePending(w http.ResponseWriter, r *http.Request, result pc.ScaffoldResult, code, summary string, cause error) {

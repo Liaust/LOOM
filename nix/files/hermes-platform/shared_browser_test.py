@@ -24,6 +24,7 @@ class SharedBrowserTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.helper = load_helper()
         self.browser, self.runtime = self.helper.browser, self.helper.runtime
+        self.browser.control_mode.return_value = "shared"
         self.root = Path(self.tmp.name)
         self.screen = {"DISPLAY": ":20", "XAUTHORITY": str(self.root / "Xauthority")}
         self.runtime.state_dir.return_value = self.root
@@ -41,6 +42,14 @@ class SharedBrowserTests(unittest.TestCase):
         with patch.object(self.helper.subprocess, "Popen") as spawn:
             self.assertEqual(self.start(), 49100)
             spawn.assert_not_called()
+
+    def test_desktop_only_refuses_debugger_without_starting_or_stopping_browser(self):
+        self.browser.control_mode.return_value = "computer_use"
+        with patch.object(self.helper.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(RuntimeError, "computer_use; browser_exec/CDP is disabled"):
+                self.start()
+            spawn.assert_not_called()
+        self.runtime.published_env.assert_not_called()
 
     def test_existing_daemon_owned_browser_is_not_reconfigured(self):
         self.browser.running_instance_cdp_port.side_effect = [None, 49100]

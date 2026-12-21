@@ -2,12 +2,35 @@ package httpapi
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"loom.local/loom/internal/notesworkspace"
+	"loom.local/loom/internal/workspacefiles"
 )
+
+func TestDesktopNoteErrorSeparatesPermanentValidationFromTransportFailures(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{fmt.Errorf("%w: directory rename requires distinct, non-overlapping paths", notesworkspace.ErrInvalidOperation), 422, "files.note_invalid_operation"},
+		{fmt.Errorf("reserved destination: %w", workspacefiles.ErrInvalidPath), 422, "files.note_invalid_operation"},
+		{errors.New("source connection interrupted"), 503, "files.note_unavailable"},
+		{notesworkspace.ErrIntentMismatch, 409, "files.note_conflict"},
+	} {
+		w := httptest.NewRecorder()
+		(Server{logger: slog.Default()}).writeDesktopNoteError(w, "test", tc.err)
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.code) {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+	}
+}
 
 func TestFilesNativeNoteTransportAndValidation(t *testing.T) {
 	handler, _ := fileServerFixture(t)

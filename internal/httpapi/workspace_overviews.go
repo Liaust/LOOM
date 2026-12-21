@@ -66,7 +66,12 @@ func (s Server) handleWorkspaceOverview(w http.ResponseWriter, r *http.Request) 
 	var data any
 	switch r.URL.Path {
 	case "/v1/projects/overview":
-		data, err = s.services.Projects.Overview(ctx, projects.OverviewFilter{Limit: number("limit", 24), Cursor: q["cursor"], WorkState: q["state"], Query: q["query"]})
+		if state := q["state"]; state != "" && state != "all" {
+			s.writeError(w, cid, http.StatusGone, "projects.state_filter_retired", "projects", "overview", "Search projects by name, slug or description.", nil)
+			return
+		}
+		page, readErr := s.services.Projects.Overview(ctx, projects.OverviewFilter{Limit: number("limit", 24), Cursor: q["cursor"], Query: q["query"]})
+		data, err = page.Inventory(), readErr
 	case "/v1/jobs/overview":
 		var since, until *time.Time
 		if q["since"] != "" {
@@ -96,7 +101,16 @@ func (s Server) handleWorkspaceOverview(w http.ResponseWriter, r *http.Request) 
 	case "/v1/system/protection":
 		var p minidashboard.ProtectionSnapshot
 		p, err = minidashboard.ProtectionStatus(ctx, s.services.Maintenance, time.Now().UTC())
-		data = map[string]any{"observed_at": time.Now().UTC(), "local": p.Local, "cloud": p.Cloud, "coverage": p.Coverage, "findings": p.Findings, "notes_recovery": map[string]any{"available": false, "reason": "Exact Notes cohort and client capture evidence is not exposed by this summary"}}
+		data = map[string]any{
+			"observed_at": time.Now().UTC(), "local": p.Local, "cloud": p.Cloud, "coverage": p.Coverage,
+			"findings": p.Findings, "historical_findings": p.HistoricalFindings,
+			"diagnostic_findings": p.DiagnosticFindings, "retired_findings": p.RetiredFindings,
+			"last_package_attempt": p.LastPackageAttempt, "last_upload_attempt": p.LastUploadAttempt,
+			"current_protection": p.CurrentProtection,
+			"notes_recovery": map[string]any{
+				"available": false, "reason": "Exact Notes cohort and client capture evidence is not exposed by this summary",
+			},
+		}
 	default:
 		err = fmt.Errorf("unknown overview")
 	}
@@ -116,7 +130,10 @@ func (s Server) handleWorkspaceOverview(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(200)
-	_, _ = w.Write(payload)
+	written, _ := w.Write(payload)
+	if record := s.services.WorkspaceOverviewBytes; record != nil && written > 0 {
+		record(written)
+	}
 }
 
 func parseOverviewQuery(r *http.Request, allowed map[string]bool) (map[string]string, error) {

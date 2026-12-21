@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,7 +26,24 @@ type ScanRequest struct {
 	WorkerKey      string
 }
 
-func Reconcile(ctx context.Context, store Store, req ScanRequest) (ScanResult, error) {
+func Reconcile(ctx context.Context, store Store, req ScanRequest) (out ScanResult, outErr error) {
+	turnStarted := time.Now()
+	trigger := "unknown"
+	store.metrics = &stateReadMetrics{}
+	defer func() {
+		if outErr == nil {
+			if out.Persistence == nil {
+				out.Persistence = map[string]int64{}
+			}
+			out.Persistence["path_state_reads"] = store.metrics.reads
+			out.Persistence["path_state_writes"] = store.metrics.writes
+			out.Persistence["inventory_index_reads"] = store.metrics.indexReads
+			out.Persistence["reconcile_millis"] = time.Since(turnStarted).Milliseconds()
+			out.Persistence["source_paths_visited"] = int64(out.Counts.Visited)
+			out.Persistence["source_bytes_hashed"] = out.Counts.HashBytesRead
+			out.Persistence["trigger_"+trigger] = 1
+		}
+	}()
 	root := req.Root
 	mode := normalizeScanMode(req.Mode)
 	started := req.StartedAt
@@ -77,6 +93,30 @@ func Reconcile(ctx context.Context, store Store, req ScanRequest) (ScanResult, e
 	}
 	if mode == ScanModeDirty && hasRescanHint(dirtyHints) {
 		mode = ScanModeFull
+	}
+	trigger = "idle_skip"
+	if mode == ScanModeDirty {
+		trigger = "dirty_hint"
+		if len(consumedHints) == 0 {
+			trigger = "deferred_hash"
+		}
+	} else if mode == ScanModeFull {
+		switch {
+		case req.Force || normalizeScanMode(req.Mode) == ScanModeFull:
+			trigger = "explicit_verification"
+		case !root.RootReachable:
+			trigger = "source_unavailable"
+		case !coverageConfigMatches(root, checkpoint):
+			trigger = "configuration_changed"
+		case checkpoint.FullScanID != "":
+			trigger = "full_continuation"
+		case hasRescanHint(dirtyHints):
+			trigger = "coverage_repair"
+		case checkpoint.LastFullRescanAt == nil:
+			trigger = "initial_inventory"
+		default:
+			trigger = "periodic_integrity"
+		}
 	}
 
 	result := ScanResult{
@@ -146,6 +186,20 @@ func Reconcile(ctx context.Context, store Store, req ScanRequest) (ScanResult, e
 		result.Message = message
 		return finishScan(store, root, workerKey, result, checkpoint, dirtyHints, message)
 	}
+	store.sourceInfo, err = os.Stat(root.RootPath)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	indexStarted := time.Now()
+	store, err = store.openInventory(ctx, root.Config.RootKey, mode == ScanModeFull)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	defer store.inventory.close()
+	result.Persistence = map[string]int64{"inventory_open_millis": time.Since(indexStarted).Milliseconds()}
+	if mode == ScanModeFull && store.inventory.bucket("walks").Bucket([]byte(result.fullScanID)) != nil {
+		result.fullScanResumed = true
+	}
 
 	switch mode {
 	case ScanModeFull:
@@ -158,13 +212,6 @@ func Reconcile(ctx context.Context, store Store, req ScanRequest) (ScanResult, e
 	if err != nil {
 		return ScanResult{}, err
 	}
-	if scanCanResolveMissingFindings(result) {
-		resolved, err := store.ResolveMissingFindings(root.Config.RootKey, result.Findings, started)
-		if err != nil {
-			return ScanResult{}, err
-		}
-		result.Counts.FindingsResolved = resolved
-	}
 	if result.Status == "" || result.Status == RunStatusHealthy {
 		result.Status = statusFromResult(result)
 	}
@@ -175,126 +222,22 @@ func Reconcile(ctx context.Context, store Store, req ScanRequest) (ScanResult, e
 }
 
 func reconcileFull(ctx context.Context, store Store, root ValidatedRoot, result *ScanResult, started time.Time) error {
-	previousStates, err := store.ListPathStates(root.Config.RootKey, 0)
+	complete, err := reconcileIndexedTree(ctx, store, root, result, ".", result.fullScanID, started)
 	if err != nil {
 		return err
 	}
-	previousByPath := map[string]PathState{}
-	for _, state := range previousStates {
-		previousByPath[state.RelativePath] = state
-	}
-	observed := map[string]struct{}{}
-	for _, state := range previousStates {
-		if state.FullScanID == result.fullScanID {
-			observed[state.RelativePath] = struct{}{}
-		}
-	}
-	casefoldSeen := map[string]string{}
-	limits := scanLimits(root, started, result)
-	err = filepath.WalkDir(root.RootPath, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			result.Counts.Errors++
-			finding := Finding{
-				RootKey:      root.Config.RootKey,
-				Severity:     FindingSeverityWarning,
-				Status:       FindingStatusOpen,
-				Kind:         FindingPermissionDenied,
-				RelativePath: relativeFromPath(root.RootPath, path),
-				Summary:      "path could not be scanned",
-				Details:      mustJSON(map[string]any{"error": walkErr.Error()}),
-			}
-			result.Findings = append(result.Findings, finding)
-			_ = store.SaveFinding(finding)
-			if entry != nil && entry.IsDir() {
-				return filepath.SkipDir
-			}
+	if !complete && result.Status != RunStatusBlocked {
+		// Older readers safely restart at the root; new readers resume the
+		// additive indexed queue, whose ordering is not a legacy WalkDir cursor.
+		result.fullScanAfter = "."
+		if result.inventoryIncomplete {
 			return nil
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		relativePath := relativeFromPath(root.RootPath, path)
-		if relativePath == "." {
-			return nil
-		}
-		if result.fullScanAfter != "" && !walkPathAfter(relativePath, result.fullScanAfter) {
-			if entry.IsDir() && !strings.HasPrefix(result.fullScanAfter, relativePath+"/") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if limits.exhausted() {
-			finding := budgetFinding(root.Config.RootKey, result.Counts)
-			result.Findings = append(result.Findings, finding)
-			_ = store.SaveFinding(finding)
-			result.Counts.BudgetExhausted++
-			result.Status = RunStatusDegraded
-			return filepath.SkipAll
-		}
-		obs := ObservePath(root, relativePath)
-		observed[relativePath] = struct{}{}
-		if err := recordPathCollisionFinding(store, root, casefoldSeen, &obs, result); err != nil {
-			return err
-		}
-		if obs.Kind == PathKindDirectory {
-			result.Counts.Directories++
-		} else {
-			result.Counts.Files++
-		}
-		result.Counts.Visited++
-		state, change, err := reconcileObservation(store, root, previousByPath[relativePath], obs, result)
-		if err != nil {
-			return err
-		}
-		if change != nil {
-			result.ChangedPaths = append(result.ChangedPaths, *change)
-		}
-		result.fullScanAfter = relativePath
-		if obs.Kind == PathKindDirectory && !state.Classification.Included {
-			if !mayMatchDescendant(root.Config.Include, relativePath) {
-				return filepath.SkipDir
-			}
-			switch state.Classification.ReasonCode {
-			case ReasonExcludedFilePolicy:
-				if root.PolicyResolver == nil || !root.PolicyResolver.MayIncludeDescendant(relativePath) {
-					return filepath.SkipDir
-				}
-			case ReasonExcludedByPattern, ReasonExcludedHidden, ReasonSkippedSymlink, ReasonExcludedPackageBoundary:
-				return filepath.SkipDir
-			}
-		}
-		limits.update(result)
-		return nil
-	})
-	if errors.Is(err, filepath.SkipAll) {
-		err = nil
+		finding := budgetFinding(root.Config.RootKey, result.Counts)
+		result.Findings = append(result.Findings, finding)
+		return store.SaveFinding(finding)
 	}
-	if err != nil {
-		return err
-	}
-	if result.Counts.BudgetExhausted > 0 {
-		// Only interrupted sweeps need durable visit markers. A normal complete
-		// no-change scan must not rewrite every otherwise-current path record.
-		for relative := range observed {
-			state, err := store.LoadPathState(root.Config.RootKey, relative)
-			if err != nil {
-				return err
-			}
-			if state.FullScanID != result.fullScanID {
-				state.FullScanID = result.fullScanID
-				if err := store.SavePathState(state); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	if err := markExcludedByCurrentPolicy(store, root, previousStates, observed, started, result); err != nil {
-		return err
-	}
-	return reconcileDeletedPaths(store, root, previousStates, observed, result)
+	return nil
 }
 
 func markExcludedByCurrentPolicy(store Store, root ValidatedRoot, previousStates []PathState, observed map[string]struct{}, now time.Time, result *ScanResult) error {
@@ -336,7 +279,7 @@ func markExcludedByCurrentPolicy(store Store, root ValidatedRoot, previousStates
 		}
 		next.HashStatus = HashStatusNotNeeded
 		next.ContentHashURI = ""
-		if err := store.SavePathState(next); err != nil {
+		if err := store.SaveObservedPathState(root, next); err != nil {
 			return err
 		}
 		result.Counts.Excluded++
@@ -395,7 +338,7 @@ func reconcileDirty(ctx context.Context, store Store, root ValidatedRoot, result
 		if !obs.Exists && obs.Safe && obs.ErrorCode == "" {
 			if prevErr == nil && previous.Status != PathStatusDeleted {
 				deleted := deletedState(previous, time.Now().UTC(), false)
-				if err := store.SavePathState(deleted); err != nil {
+				if err := store.SaveObservedPathState(root, deleted); err != nil {
 					return err
 				}
 				result.Counts.Deleted++
@@ -416,7 +359,7 @@ func reconcileDirty(ctx context.Context, store Store, root ValidatedRoot, result
 			result.Counts.Files++
 		}
 		result.Counts.Visited++
-		state, change, err := reconcileObservation(store, root, previous, obs, result)
+		state, change, err := reconcileObservation(store, root, previous, obs, result, "")
 		if err != nil {
 			return err
 		}
@@ -428,7 +371,7 @@ func reconcileDirty(ctx context.Context, store Store, root ValidatedRoot, result
 	return nil
 }
 
-func reconcileObservation(store Store, root ValidatedRoot, previous PathState, obs PathObservation, result *ScanResult) (PathState, *PathChange, error) {
+func reconcileObservation(store Store, root ValidatedRoot, previous PathState, obs PathObservation, result *ScanResult, generation string) (PathState, *PathChange, error) {
 	now := time.Now().UTC()
 	classification := ClassifyPath(obs, root)
 	state := PathState{
@@ -504,11 +447,23 @@ func reconcileObservation(store Store, root ValidatedRoot, previous PathState, o
 	} else {
 		result.Counts.Unchanged++
 	}
-	if change == nil && state.FullScanID == previous.FullScanID && state.HashStatus == HashStatusUnchanged && state.HashVerifiedAt == previous.HashVerifiedAt {
+	reusedHash := state.FullScanID == previous.FullScanID && state.HashStatus == HashStatusUnchanged && state.HashVerifiedAt == previous.HashVerifiedAt
+	unchangedNonFile := state.Kind != PathKindFile && state.HashStatus == previous.HashStatus
+	if change == nil && (reusedHash || unchangedNonFile) {
+		if store.inventory != nil {
+			if err := store.inventory.upsert(previous, generation); err != nil {
+				return PathState{}, nil, err
+			}
+		}
 		return previous, nil, nil
 	}
-	if err := store.SavePathState(state); err != nil {
+	if err := store.SaveObservedPathState(root, state); err != nil {
 		return PathState{}, nil, err
+	}
+	if generation != "" {
+		if err := store.inventory.markSeen(obs.RelativePath, generation); err != nil {
+			return PathState{}, nil, err
+		}
 	}
 	return state, change, nil
 }
@@ -600,7 +555,7 @@ func reconcileDeletedPaths(store Store, root ValidatedRoot, previous []PathState
 	}
 	for _, previousState := range candidates {
 		next := deletedState(previousState, now, massDelete)
-		if err := store.SavePathState(next); err != nil {
+		if err := store.SaveObservedPathState(root, next); err != nil {
 			return err
 		}
 		if massDelete {
@@ -704,9 +659,12 @@ func finishScan(store Store, root ValidatedRoot, workerKey string, result ScanRe
 			result.Counts.DirtyHintsCleared = cleared
 		}
 	}
-	findings, err := store.ListFindings(root.Config.RootKey, 0)
-	if err != nil {
-		return ScanResult{}, err
+	var err error
+	if result.findingSnapshot == nil {
+		result.findingSnapshot, _, err = store.collectFindings(root.Config.RootKey, nil, time.Time{}, nil)
+		if err != nil {
+			return ScanResult{}, err
+		}
 	}
 	var states []PathState
 	result.InventoryUnchanged = result.Mode == ScanModeDirty && coverageConfigMatches(root, previous) &&
@@ -720,7 +678,20 @@ func finishScan(store Store, root ValidatedRoot, workerKey string, result ScanRe
 			result.Counts.Skipped, result.Counts.Deleted = counts.Skipped, counts.Deleted
 			result.Counts.MissingDeferred = counts.MissingDeferred
 		}
-	} else {
+	} else if store.inventory != nil {
+		meta := store.inventory.meta
+		result.inventorySnapshot, result.inventoryHash = &meta, store.inventory.fingerprint()
+		cursor := store.inventory.bucket("deferred").Cursor()
+		for key, _ := cursor.First(); key != nil && len(states) < 4096; key, _ = cursor.Next() {
+			state, e := store.LoadPathState(root.Config.RootKey, string(key))
+			if e != nil {
+				return ScanResult{}, e
+			}
+			if state.SizeBytes <= root.Config.Scan.MaxHashBytesPerRun && state.SizeBytes <= root.Config.Scan.MaxHashFileBytes {
+				states = append(states, state)
+			}
+		}
+	} else if result.Status != RunStatusBlocked {
 		states, err = store.ListPathStates(root.Config.RootKey, 0)
 		if err != nil {
 			return ScanResult{}, err
@@ -728,11 +699,16 @@ func finishScan(store Store, root ValidatedRoot, workerKey string, result ScanRe
 	}
 	result.FinishedAt = time.Now().UTC()
 	result.DurationMS = result.FinishedAt.Sub(result.StartedAt).Milliseconds()
-	result.Counts.Findings = countActiveFindings(findings)
+	result.Counts.Findings = result.findingSnapshot.open
 	result.Checkpoint = buildCheckpoint(root, workerKey, previous, result, states)
-	result.Summary = buildSummary(root, workerKey, result, findings)
+	result.Summary = buildSummary(root, workerKey, result)
 	if result.Checkpoint.LastFullRescanAt != nil {
 		result.Summary.LastFullScanAt = *result.Checkpoint.LastFullRescanAt
+	}
+	if store.inventory != nil {
+		if err := store.inventory.commit(); err != nil {
+			return ScanResult{}, err
+		}
 	}
 	if err := store.SaveCheckpoint(root.Config.RootKey, result.Checkpoint); err != nil {
 		return ScanResult{}, err
@@ -740,13 +716,8 @@ func finishScan(store Store, root ValidatedRoot, workerKey string, result ScanRe
 	if err := store.SaveLatestSummary(root.Config.RootKey, result.Summary); err != nil {
 		return ScanResult{}, err
 	}
+	result.findingReportCache = &findingReportCache{latest: result.findingSnapshot}
 	return result, nil
-}
-
-func scanCanResolveMissingFindings(result ScanResult) bool {
-	return result.Mode == ScanModeFull &&
-		result.Status != RunStatusBlocked &&
-		result.Counts.BudgetExhausted == 0
 }
 
 func applyStoredStateCounts(result *ScanResult, states []PathState) {
@@ -926,34 +897,45 @@ func buildCheckpoint(root ValidatedRoot, workerKey string, previous RootCheckpoi
 	checkpoint.LastFinishedAt = &result.FinishedAt
 	checkpoint.RootReachable = result.Status != RunStatusBlocked
 	if result.Mode != RunStatusSkipped && !result.InventoryUnchanged {
-		checkpoint.PathStateCount = len(states)
-		checkpoint.PathStateSnapshotHash = pathStateSnapshotHash(states)
-		inventory := ScanResult{}
-		applyStoredStateCounts(&inventory, states)
-		checkpoint.StoredCounts = &inventory.Counts
+		if result.inventorySnapshot != nil {
+			checkpoint.PathStateCount = result.inventorySnapshot.Count
+			checkpoint.PathStateSnapshotHash = result.inventoryHash
+			counts := result.inventorySnapshot.Counts
+			checkpoint.StoredCounts = &counts
+		} else if result.Status != RunStatusBlocked {
+			checkpoint.PathStateCount = len(states)
+			checkpoint.PathStateSnapshotHash = pathStateSnapshotHash(states)
+			inventory := ScanResult{}
+			applyStoredStateCounts(&inventory, states)
+			checkpoint.StoredCounts = &inventory.Counts
+		}
 		checkpoint.OutputsCurrent = false
 	}
 	if result.Status != RunStatusBlocked {
 		checkpoint.LastSuccessfulReconcileAt = &result.FinishedAt
-		if result.Mode == ScanModeFull && result.Counts.BudgetExhausted == 0 {
+		if result.Mode == ScanModeFull && result.Counts.BudgetExhausted == 0 && !result.inventoryIncomplete {
 			checkpoint.LastFullRescanAt = &result.FinishedAt
 		}
 		if result.Mode == ScanModeFull {
 			checkpoint.FullScanID, checkpoint.FullScanAfter = "", ""
-			if result.Counts.BudgetExhausted > 0 {
+			if result.Counts.BudgetExhausted > 0 || result.inventoryIncomplete {
 				checkpoint.FullScanID, checkpoint.FullScanAfter = result.fullScanID, result.fullScanAfter
 			}
 		}
 		if result.Mode == ScanModeDirty {
 			checkpoint.SubtreeScans = result.subtreeScans
 		}
-		if result.Mode == ScanModeFull && result.Counts.BudgetExhausted == 0 {
+		if result.Mode == ScanModeFull && result.Counts.BudgetExhausted == 0 && !result.inventoryIncomplete {
 			checkpoint.SubtreeScans = nil
 		}
 		if result.Mode != RunStatusSkipped && !result.InventoryUnchanged {
-			checkpoint.PendingRescan = result.Mode == ScanModeFull && result.Counts.BudgetExhausted > 0
+			checkpoint.PendingRescan = result.Mode == ScanModeFull && (result.Counts.BudgetExhausted > 0 || result.inventoryIncomplete)
 			checkpoint.DeferredHashPaths = nil
 			checkpoint.NextHashReadyAt = nil
+			if result.inventoryIncomplete {
+				retry := time.Now().Add(time.Minute)
+				checkpoint.NextHashReadyAt = &retry
+			}
 		}
 		for _, state := range states {
 			// An input beyond the configured hash budget needs policy/operator
@@ -981,7 +963,7 @@ func buildCheckpoint(root ValidatedRoot, workerKey string, previous RootCheckpoi
 	return checkpoint
 }
 
-func buildSummary(root ValidatedRoot, workerKey string, result ScanResult, findings []Finding) RootSummary {
+func buildSummary(root ValidatedRoot, workerKey string, result ScanResult) RootSummary {
 	summary := RootSummary{
 		SchemaVersion:     SummarySchemaVersion,
 		RootKey:           root.Config.RootKey,
@@ -998,27 +980,17 @@ func buildSummary(root ValidatedRoot, workerKey string, result ScanResult, findi
 		HashComputed:      result.Counts.HashComputed,
 		BudgetExhausted:   result.Counts.BudgetExhausted,
 		DirtyHints:        result.Counts.DirtyHintsBefore - result.Counts.DirtyHintsCleared,
-		Findings:          countActiveFindings(findings),
+		Findings:          result.Counts.Findings,
 		Message:           result.Message,
 		GeneratedAt:       result.FinishedAt,
 		PolicyVersion:     result.PolicyVersion,
 		PolicyFingerprint: result.PolicyFingerprint,
 		IgnoredBySource:   copyStringIntMap(result.Counts.IgnoredBySource),
 	}
-	if result.Mode == ScanModeFull {
+	if result.Mode == ScanModeFull && result.Counts.BudgetExhausted == 0 && !result.inventoryIncomplete && result.Status != RunStatusBlocked {
 		summary.LastFullScanAt = result.FinishedAt
 	}
 	return summary
-}
-
-func countActiveFindings(findings []Finding) int {
-	count := 0
-	for _, finding := range findings {
-		if FindingIsActive(finding) {
-			count++
-		}
-	}
-	return count
 }
 
 func pathStateSnapshotHash(states []PathState) string {
@@ -1045,6 +1017,17 @@ func recordPathCollisionFinding(store Store, root ValidatedRoot, seen map[string
 	if key == "" {
 		return nil
 	}
+	if store.inventory != nil {
+		prefix := key + "\x00"
+		cursor := store.inventory.bucket("casefold").Cursor()
+		for candidate, _ := cursor.Seek([]byte(prefix)); candidate != nil && strings.HasPrefix(string(candidate), prefix); candidate, _ = cursor.Next() {
+			path := strings.TrimPrefix(string(candidate), prefix)
+			if path != obs.RelativePath && ObservePath(root, path).Exists {
+				seen[key] = path
+				break
+			}
+		}
+	}
 	if previous, ok := seen[key]; ok && previous != obs.RelativePath {
 		obs.Fidelity.Risks = appendUniqueString(obs.Fidelity.Risks, filesystemmeta.FidelityRiskPathCollision)
 		finding := Finding{
@@ -1061,7 +1044,7 @@ func recordPathCollisionFinding(store Store, root ValidatedRoot, seen map[string
 			}),
 		}
 		result.Findings = append(result.Findings, finding)
-		return store.SaveFinding(finding)
+		return store.observeFinding(finding)
 	}
 	seen[key] = obs.RelativePath
 	return nil
@@ -1116,7 +1099,7 @@ func recordObservationFinding(store Store, root ValidatedRoot, state PathState, 
 		"fidelity": state.Fidelity,
 	})
 	result.Findings = append(result.Findings, finding)
-	return store.SaveFinding(finding)
+	return store.observeFinding(finding)
 }
 
 func fidelityFingerprint(obs *filesystemmeta.Observation) string {

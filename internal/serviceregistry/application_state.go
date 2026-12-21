@@ -203,7 +203,11 @@ func applicationFilesystem(path string) (string, error) {
 	if err := unix.Statfs(path, &st); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%x:%v", st.Type, st.Fsid), nil
+	return applicationFilesystemKey(st), nil
+}
+
+func applicationFilesystemKey(st unix.Statfs_t) string {
+	return fmt.Sprintf("%x:%v", st.Type, st.Fsid)
 }
 
 func (s ApplicationStateStore) ensureClaimedDirectory(ctx context.Context, path, purpose string, uid, gid uint32, mode os.FileMode, infrastructure bool, hook func(string) error) error {

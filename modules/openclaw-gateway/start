@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Only for the private, unconnected Gateway preview. Never source user profiles.
+set -euo pipefail
+umask 077
+[[ $EUID != 0 && $STATE_DIRECTORY == /var/lib/loom-openclaw-v2-runtime ]]
+[[ $RUNTIME_DIRECTORY == /run/loom-openclaw-v2 && $CACHE_DIRECTORY == /var/cache/loom-openclaw-v2 ]]
+[[ $(< /proc/self/cgroup) == 0::/system.slice/loom-openclaw-v2.service ]]
+[[ $(ls /sys/class/net) == lo ]]
+[[ $(node -p 'process.versions.node + ":" + process.versions.sqlite') == 24.24.0:3.54.1 ]]
+export HOME="$STATE_DIRECTORY" XDG_CACHE_HOME="$CACHE_DIRECTORY"
+export OPENCLAW_HOME="$HOME" OPENCLAW_STATE_DIR="$HOME/state" OPENCLAW_CONFIG_PATH="$PWD/openclaw.json"
+export OPENCLAW_CONFIG_READONLY=1 OPENCLAW_NO_AUTO_UPDATE=1 OPENCLAW_DISABLE_BONJOUR=1
+export OPENCLAW_SKIP_CHANNELS=1 CLAWHUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1
+export npm_config_offline=true
+gateway=(node "$PWD/node_modules/openclaw/openclaw.mjs")
+[[ $(jq -er .version node_modules/openclaw/package.json) == 2026.12.12 ]]
+cd "$HOME"
+token=$(openssl rand -hex 32)
+[[ ${#token} == 64 ]]
+export OPENCLAW_GATEWAY_TOKEN="$token"
+unset token
+"${gateway[@]}" config validate --json | jq -e '.valid == true' >/dev/null
+
+# No remote health endpoint or standing monitor. Fail the whole service if
+# its own CLI cannot confirm an empty, authenticated Gateway on first boot.
+"${gateway[@]}" gateway run &
+pid=$!
+for ((i=0; i<90; i++)); do
+  kill -0 "$pid"
+  if curl -q --noproxy '*' -fs --max-time 2 http://127.0.0.1:18789/readyz |
+      jq -e '.ready == true and ((.degraded // []) | length == 0)' >/dev/null; then
+    break
+  fi
+  sleep 1
+done
+(( i < 90 )) || { echo 'Gateway failed to become ready' >&2; exit 1; }
+timeout 45s "${gateway[@]}" gateway health --json --timeout 15000 |
+  jq -ec 'select(.ok == true and .sessions.count == 0 and (.channels | type == "object" and length == 0)) |
+          {ok, sessions: .sessions.count, channels: (.channels | length)}' > "$RUNTIME_DIRECTORY/health.tmp"
+mv "$RUNTIME_DIRECTORY/health.tmp" "$RUNTIME_DIRECTORY/startup.json"
+unset OPENCLAW_GATEWAY_TOKEN
+echo 'Gateway authenticated; no channels or sessions.'
+wait "$pid"

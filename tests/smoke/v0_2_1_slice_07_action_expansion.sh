@@ -6,7 +6,6 @@ REMOTE_DIR="${LOOM_DEV_REMOTE_DIR:-/srv/loom/current}"
 RUN_ID="$(date +%Y%m%d%H%M%S)-$RANDOM"
 SMOKE_SLUG="v0-2-1-slice-07-$RUN_ID"
 SMOKE_NAME="v0.2.1 Slice 07 Smoke $RUN_ID"
-SCHEDULE_KEY="v0_2_1_slice_07_$RUN_ID"
 FAIL_MANIFEST="$REMOTE_DIR/tests/smoke/scripts/fail_always/loom.script.yaml"
 pass_count=0
 
@@ -122,21 +121,8 @@ check_remote "safe capability invocation runs through portal confirmation" \
    grep -Eq 'Action Complete|Action Failed' /tmp/loom-v0-2-1-slice-07-capability-call.out
    grep -Eq 'Capability call was requested|Reason:' /tmp/loom-v0-2-1-slice-07-capability-call.out"
 
-remote "loom schedules create --key '$SCHEDULE_KEY' --name '$SMOKE_NAME Schedule' --target main@system.status.read --input-json '{}' --every 24h --json --correlation-id corr_smoke_v0_2_1_slice_07_schedule > /tmp/loom-v0-2-1-slice-07-schedule.json"
-schedule_id="$(json_value 'cat /tmp/loom-v0-2-1-slice-07-schedule.json' '.data.schedule.schedule_id')"
-[[ "$schedule_id" == schedule_* ]] || fail "expected schedule id, got $schedule_id"
-pass "created smoke schedule"
-
-check_remote "schedule inspect and fire actions run through portal" \
-  "loom enter --start automations --run-action 'automation.schedule.${schedule_id}.inspect' --exit-after-render > /tmp/loom-v0-2-1-slice-07-schedule-inspect.out
-   grep -q 'Action Complete' /tmp/loom-v0-2-1-slice-07-schedule-inspect.out
-   grep -q 'Schedule detail loaded' /tmp/loom-v0-2-1-slice-07-schedule-inspect.out
-   loom enter --start automations --run-action 'automation.schedule.${schedule_id}.fire_now' --confirm --exit-after-render > /tmp/loom-v0-2-1-slice-07-schedule-fire.out
-   grep -q 'Action Complete' /tmp/loom-v0-2-1-slice-07-schedule-fire.out
-   grep -q 'Schedule fire was requested' /tmp/loom-v0-2-1-slice-07-schedule-fire.out
-   fire_id=\"\$(sed -n 's/^Fire: //p' /tmp/loom-v0-2-1-slice-07-schedule-fire.out | head -n 1)\"
-   test -n \"\$fire_id\"
-   loom schedule fires '$schedule_id' --json | jq -e --arg fire_id \"\$fire_id\" '([.data[] | select(.schedule_fire_id == \$fire_id)] | length) == 1' >/dev/null"
+check_remote "historical schedules remain readable through the native CLI" \
+  "loom schedules list --json | jq -e '.ok == true and (.data | type) == \"array\"' >/dev/null"
 
 check_remote "node health action runs through portal" \
   "loom enter --start nodes --run-action 'node.${node_id}.health' --exit-after-render > /tmp/loom-v0-2-1-slice-07-node-health.out

@@ -100,6 +100,9 @@ func (s *Service) searchNotesLifecycles(ctx context.Context, input NotesSearchIn
 	if mode != NotesSearchModeSemantic && notesFileHydratesLane(input, false) {
 		input.lexicalBatch, err = s.loadNotesLexicalBatch(ctx, input)
 		if err != nil {
+			if input.indexed != nil && input.indexed.bm25 {
+				return NotesSearchResultSet{}, notesBM25ReadError(ctx, err)
+			}
 			return NotesSearchResultSet{}, err
 		}
 	}
@@ -153,13 +156,14 @@ func (s *Service) searchNotesLifecycles(ctx context.Context, input NotesSearchIn
 		out.RefreshingMatchesOmitted += archived.omitted
 		out.RefreshingMatchesOmittedTruncated = out.RefreshingMatchesOmittedTruncated || archived.omittedTruncated
 	}
-	if input.fileView {
-		if err := s.loadNotesFileIdentities(ctx, input, out.Results); err != nil {
-			return NotesSearchResultSet{}, err
-		}
-	}
 	if err := tx.Commit(); err != nil {
 		return NotesSearchResultSet{}, err
+	}
+	if input.fileView {
+		// Disclose only exact results still visible after the ranking snapshot.
+		if err := s.recheckNotesFileIdentities(ctx, input, out.Results); err != nil {
+			return NotesSearchResultSet{}, err
+		}
 	}
 	return out, nil
 }
@@ -180,11 +184,23 @@ func (s *Service) loadNotesVisibleObjectIDs(ctx context.Context, input NotesSear
 	input.SourceLifecycle = SourceLifecycleFilterAll
 	input.visibleObjectIDsJSON = ""
 	input.indexedNoCustody = false
+	var priorJoinLimit, admissionJoinLimit string
 	if input.candidateObjectIDsJSON != "" {
 		if err := input.readTx.QueryRowContext(ctx, `SELECT NOT EXISTS (
  SELECT 1 FROM jsonb_array_elements_text($1::jsonb) requested(id)
  JOIN knowledge.notes_custody_transitions history ON history.knowledge_object_id=requested.id)`,
 			input.candidateObjectIDsJSON).Scan(&input.indexedNoCustody); err != nil {
+			return "", err
+		}
+		// Indexed admission starts from a bounded set of exact IDs. Its
+		// source-evidence joins are written from file identity outward. Keep
+		// PostgreSQL from exhaustively reordering those joins on every hit.
+		// The surrounding reader can choose plans for ranking and hydration.
+		const boundAdmissionPlanning = `WITH existing AS MATERIALIZED (
+ SELECT current_setting('join_collapse_limit') AS value
+) SELECT value, CASE WHEN value::integer > 4
+ THEN set_config('join_collapse_limit','4',true) ELSE value END FROM existing`
+		if err := input.readTx.QueryRowContext(ctx, boundAdmissionPlanning).Scan(&priorJoinLimit, &admissionJoinLimit); err != nil {
 			return "", err
 		}
 	}
@@ -205,6 +221,11 @@ func (s *Service) loadNotesVisibleObjectIDs(ctx context.Context, input NotesSear
 	}
 	if err := rows.Err(); err != nil {
 		return "", err
+	}
+	if priorJoinLimit != admissionJoinLimit {
+		if _, err := input.readTx.ExecContext(ctx, `SELECT set_config('join_collapse_limit',$1,true)`, priorJoinLimit); err != nil {
+			return "", err
+		}
 	}
 	raw, err := json.Marshal(ids)
 	return string(raw), err
@@ -292,11 +313,13 @@ func notesPartitionMatchCount(lexical, semantic []NotesSearchResult, candidateLi
 func decodeNotesSearchCustody(raw []byte, result *NotesSearchResult) error {
 	var additional struct {
 		Freshness NotesSearchFreshness `json:"freshness"`
+		PDFPage   int                  `json:"pdf_page"`
 	}
 	if err := json.Unmarshal(raw, &additional); err != nil {
 		return err
 	}
 	result.Freshness = additional.Freshness
+	result.pdfPage = additional.PDFPage
 	custody, err := decodeNotesReadCustody(raw, result.SourcePath)
 	if err != nil {
 		return err

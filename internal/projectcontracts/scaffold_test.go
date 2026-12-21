@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
-	"loom.local/loom/internal/modules"
-	"loom.local/loom/internal/scripts"
 )
 
 func TestSupportedPresetsAreDeterministic(t *testing.T) {
@@ -299,6 +297,9 @@ func TestScaffoldPresetsUseCanonicalHumanFirstLayout(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ScaffoldProject returned error: %v", err)
 			}
+			if result.Validation.Warnings != 0 {
+				t.Fatalf("preset requires extra setup: %#v", result.Validation)
+			}
 			assertFile(t, result.ProjectRoot, CanonicalRootContractPath)
 			assertNoFile(t, result.ProjectRoot, LegacyRootContractPath)
 			assertNoFile(t, result.ProjectRoot, "policies")
@@ -338,13 +339,21 @@ func TestScaffoldRootAgentInstructionsAreGeneric(t *testing.T) {
 	if firstAgents != secondAgents {
 		t.Fatalf("root instructions must be byte-identical across projects\nfirst:\n%s\nsecond:\n%s", firstAgents, secondAgents)
 	}
+	agentText := strings.Join(strings.Fields(firstAgents), " ")
 	for _, want := range []string{
 		".loom/project.yaml", ".loom/agents/project.md", ".loom/agents/surfaces/",
 		".loom/agent-packs/repo-development/", "repository-leading agent", "never copy, update, or apply",
 		"search-loom-docs", "manage-loom-projects", "loom project validate .",
-		"loom project plan .", "canonical project sources only", "Proton Pass", "logical references",
+		"loom project plan .", "canonical project sources only", "Registration is optional",
+		"File ordinary folders by moving them", "Filing does not change project status",
+		"Every Company Basecamp write", "needs Operator's explicit approval",
+		"never mirror Company work into Personal Basecamp/knowledge",
+		"Tags, links and direct SQL curation in the dedicated Knowledge database are optional",
+		"New LOOM secrets are private to the creating OpenBao profile",
+		"another profile needs an explicit grant", "approved Proton Pass bindings",
+		"Project declarations use logical references, not secret values",
 	} {
-		if !strings.Contains(firstAgents, want) {
+		if !strings.Contains(agentText, want) {
 			t.Fatalf("root AGENTS.md missing %q:\n%s", want, firstAgents)
 		}
 	}
@@ -352,10 +361,19 @@ func TestScaffoldRootAgentInstructionsAreGeneric(t *testing.T) {
 		t.Fatalf("root AGENTS.md must not claim deferred Proton bindings are implemented:\n%s", firstAgents)
 	}
 	firstProject := readFile(t, first.ProjectRoot, ".loom/agents/project.md")
-	for _, want := range []string{"research-alpha", "main", "Lifecycle state: `draft`", "Enabled facets:", ".loom/agent-packs/repo-development/", "explicitly opt in", "Never apply or upgrade"} {
-		if !strings.Contains(firstProject, want) {
+	projectText := strings.Join(strings.Fields(firstProject), " ")
+	for _, want := range []string{
+		"research-alpha", "main", "Enabled facets:", ".loom/agent-packs/repo-development/",
+		"explicitly opt in", "Never apply or upgrade", "Run scripts, services and timers with their native owners",
+		"Optional registration is not a condition of file work", "keep indexing and bulk transfers paused",
+		"It never contains credential values or grants access to an OpenBao profile",
+	} {
+		if !strings.Contains(projectText, want) {
 			t.Fatalf("project guidance missing %q:\n%s", want, firstProject)
 		}
+	}
+	if strings.Contains(firstProject, "Lifecycle state:") {
+		t.Fatal("generated guidance must not assign a lifecycle status")
 	}
 }
 
@@ -373,7 +391,7 @@ func TestScaffoldProjectFilesAreGroupWritable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScaffoldProject returned error: %v", err)
 	}
-	for _, rel := range []string{".", "scripts", "scripts/hello_world"} {
+	for _, rel := range []string{".", "scripts"} {
 		info, err := os.Stat(filepath.Join(result.ProjectRoot, filepath.FromSlash(rel)))
 		if err != nil {
 			t.Fatalf("stat %s: %v", rel, err)
@@ -385,7 +403,7 @@ func TestScaffoldProjectFilesAreGroupWritable(t *testing.T) {
 			t.Fatalf("expected %s to be group-writable, mode=%s", rel, info.Mode())
 		}
 	}
-	for _, rel := range []string{CanonicalRootContractPath, "README.md", "scripts/hello_world/loom.script.yaml"} {
+	for _, rel := range []string{CanonicalRootContractPath, "README.md", ".loom/tools/validate-project.sh"} {
 		info, err := os.Stat(filepath.Join(result.ProjectRoot, filepath.FromSlash(rel)))
 		if err != nil {
 			t.Fatalf("stat %s: %v", rel, err)
@@ -394,7 +412,7 @@ func TestScaffoldProjectFilesAreGroupWritable(t *testing.T) {
 			t.Fatalf("expected %s to be group-writable, mode=%s", rel, info.Mode())
 		}
 	}
-	info, err := os.Stat(filepath.Join(result.ProjectRoot, "scripts", "hello_world", "run.sh"))
+	info, err := os.Stat(filepath.Join(result.ProjectRoot, ".loom", "tools", "validate-project.sh"))
 	if err != nil {
 		t.Fatalf("stat executable: %v", err)
 	}
@@ -463,7 +481,7 @@ func TestScaffoldResultCarriesDirectoryMetadata(t *testing.T) {
 	}
 }
 
-func TestScaffoldAutomationPresetWritesExpectedKits(t *testing.T) {
+func TestScaffoldAutomationPresetCreatesFoldersAndPolicies(t *testing.T) {
 	dir := t.TempDir()
 	result, err := ScaffoldProject(ScaffoldOptions{
 		Name:      "Gmail Automation",
@@ -475,10 +493,6 @@ func TestScaffoldAutomationPresetWritesExpectedKits(t *testing.T) {
 		t.Fatalf("ScaffoldProject returned error: %v", err)
 	}
 	for _, path := range []string{
-		"scripts/hello_world/loom.script.yaml",
-		"scripts/hello_world/loom.exposure.yaml",
-		"schedules/example_schedule/loom.schedule.yaml",
-		"direct_events/example_event/loom.direct_event.yaml",
 		".loom/contracts/sync.yaml",
 		".loom/contracts/backup.yaml",
 		".loom/contracts/workers.yaml",
@@ -488,17 +502,13 @@ func TestScaffoldAutomationPresetWritesExpectedKits(t *testing.T) {
 	} {
 		assertFile(t, result.ProjectRoot, path)
 	}
-	assertExecutable(t, result.ProjectRoot, "scripts/hello_world/run.sh")
-	if _, err := scripts.LoadManifest(filepath.Join(result.ProjectRoot, "scripts", "hello_world", "loom.script.yaml")); err != nil {
-		t.Fatalf("scaffolded script manifest should validate: %v", err)
-	}
-	exposure := readFile(t, result.ProjectRoot, "scripts/hello_world/loom.exposure.yaml")
-	if !strings.Contains(exposure, "wait_timeout_seconds: 120") {
-		t.Fatalf("scaffolded script exposure should wait long enough for the default job runner tick:\n%s", exposure)
-	}
+	assertDirectory(t, result.ProjectRoot, "scripts")
+	assertNoFile(t, result.ProjectRoot, "scripts/hello_world")
+	assertNoFile(t, result.ProjectRoot, "schedules")
+	assertNoFile(t, result.ProjectRoot, "direct_events")
 	contract := readFile(t, result.ProjectRoot, CanonicalRootContractPath)
-	if !strings.Contains(contract, "direct_events: true") || !strings.Contains(contract, "credentials: .loom/contracts/credentials.yaml") {
-		t.Fatalf("root contract missing expected automation fields:\n%s", contract)
+	if strings.Contains(contract, "provider_defaults:") || strings.Contains(contract, "scripts: true") || !strings.Contains(contract, "credentials: .loom/contracts/credentials.yaml") {
+		t.Fatalf("unexpected automation contract:\n%s", contract)
 	}
 	backupPolicy := readFile(t, result.ProjectRoot, ".loom/contracts/backup.yaml")
 	if !strings.Contains(backupPolicy, "- .loom/project.yaml") || strings.Contains(backupPolicy, "- loom.project.yaml") {
@@ -517,16 +527,9 @@ func TestScaffoldConnectorAndModulePresets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connector scaffold returned error: %v", err)
 	}
-	assertFile(t, connector.ProjectRoot, "connectors/example_connector/loom.connector.yaml")
-	assertFile(t, connector.ProjectRoot, "connectors/example_connector/scripts/ping/loom.script.yaml")
-	assertExecutable(t, connector.ProjectRoot, "connectors/example_connector/scripts/ping/run.sh")
-	analysis := Analyze(connector.ProjectRoot)
-	if !analysis.Report.OK {
-		t.Fatalf("connector scaffold should validate: %#v", analysis.Report.Diagnostics)
-	}
-	if len(analysis.Report.Connectors) != 1 || analysis.Report.Connectors[0].ProviderAddress != "macbook@example_connector" {
-		t.Fatalf("connector scaffold not discovered: %#v", analysis.Report.Connectors)
-	}
+	assertDirectory(t, connector.ProjectRoot, "connectors")
+	assertNoFile(t, connector.ProjectRoot, "connectors/example_connector")
+	assertNoFile(t, connector.ProjectRoot, "scripts/hello_world")
 
 	module, err := ScaffoldProject(ScaffoldOptions{
 		Name:      "Project Cockpit Module",
@@ -537,56 +540,26 @@ func TestScaffoldConnectorAndModulePresets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("module scaffold returned error: %v", err)
 	}
-	assertFile(t, module.ProjectRoot, "modules/example_module/module.json")
-	assertFile(t, module.ProjectRoot, "modules/example_module/loom.module_project.yaml")
-	if _, err := modules.LoadPackage(filepath.Join(module.ProjectRoot, "modules", "example_module")); err != nil {
-		t.Fatalf("scaffolded module package should validate: %v", err)
-	}
-	analysis = Analyze(module.ProjectRoot)
-	if !analysis.Report.OK {
-		t.Fatalf("module scaffold should validate: %#v", analysis.Report.Diagnostics)
-	}
-	if len(analysis.Report.Modules) != 1 {
-		t.Fatalf("module scaffold not discovered: %#v", analysis.Report.Modules)
-	}
-	if got := analysis.Report.Modules[0].ModuleID; got != "loom.project-cockpit-module" {
-		t.Fatalf("module id = %q", got)
-	}
-	if !analysis.Report.Modules[0].RegistrationEnabled {
-		t.Fatalf("scaffolded module should be project-registrable: %#v", analysis.Report.Modules[0])
-	}
-	if !strings.Contains(readFile(t, module.ProjectRoot, "modules/example_module/loom.module_project.yaml"), "schema_version: module_project.contract.v0.3") {
-		t.Fatal("module project wrapper should use the canonical schema version")
-	}
+	assertDirectory(t, module.ProjectRoot, "modules")
+	assertNoFile(t, module.ProjectRoot, "modules/example_module")
+	assertNoFile(t, module.ProjectRoot, "connectors/example_connector")
 }
 
-func TestScaffoldWorkflowFacetWritesDiscoverableExecutable(t *testing.T) {
-	dir := t.TempDir()
+func TestScaffoldExplicitLegacyFacetsDoNotGenerateRuntimeExamples(t *testing.T) {
 	result, err := ScaffoldProject(ScaffoldOptions{
-		Name:      "Workflow Project",
-		Slug:      "workflow-project",
+		Name:      "Explicit Legacy Facets",
 		OwnerNode: "main",
-		Facets:    []string{"workflows"},
-		Directory: dir,
+		Facets:    []string{"scripts", "workflows", "schedules", "direct_events", "services"},
+		Directory: t.TempDir(),
 	})
 	if err != nil {
-		t.Fatalf("workflow scaffold returned error: %v", err)
+		t.Fatal(err)
 	}
-	assertFile(t, result.ProjectRoot, "workflows/example_workflow/loom.workflow.yaml")
-	assertExecutable(t, result.ProjectRoot, "workflows/example_workflow/run.sh")
-	analysis := Analyze(result.ProjectRoot)
-	if !analysis.Report.OK {
-		t.Fatalf("workflow scaffold should validate: %#v", analysis.Report.Diagnostics)
-	}
-	if len(analysis.Report.Workflows) != 1 {
-		t.Fatalf("workflow scaffold not discovered: %#v", analysis.Report.Workflows)
-	}
-	workflow := analysis.Report.Workflows[0]
-	if workflow.WorkflowID != "example_workflow" || workflow.ImplementationKind != WorkflowImplementationWorkflow || !workflow.Executable {
-		t.Fatalf("unexpected scaffold workflow: %#v", workflow)
-	}
-	if workflow.ActivationStatus != WorkflowActivationStatusExecutable {
-		t.Fatalf("workflow should be executable activation candidate: %#v", workflow)
+	for _, folder := range []string{"scripts", "workflows", "schedules", "direct_events", ".loom/contracts/services"} {
+		entries, err := os.ReadDir(filepath.Join(result.ProjectRoot, folder))
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("%s should be an empty folder: %v, %v", folder, entries, err)
+		}
 	}
 }
 
@@ -605,7 +578,8 @@ func TestScaffoldExplicitFacetsOverridePreset(t *testing.T) {
 	if got := strings.Join(result.Facets, ","); got != "notes,scripts,tests" {
 		t.Fatalf("facets = %s", got)
 	}
-	assertFile(t, result.ProjectRoot, "scripts/hello_world/loom.script.yaml")
+	assertDirectory(t, result.ProjectRoot, "scripts")
+	assertNoFile(t, result.ProjectRoot, "scripts/hello_world")
 	assertNoFile(t, result.ProjectRoot, "direct_events/example_event/loom.direct_event.yaml")
 }
 
@@ -742,8 +716,8 @@ func TestAddProjectFacetsAddsScriptsWithoutOverwritingRootDocs(t *testing.T) {
 	if !containsString(result.AddedFacets, "scripts") {
 		t.Fatalf("added facets = %#v", result.AddedFacets)
 	}
-	assertFile(t, scaffold.ProjectRoot, "scripts/hello_world/loom.script.yaml")
-	assertFile(t, scaffold.ProjectRoot, "scripts/hello_world/loom.exposure.yaml")
+	assertDirectory(t, scaffold.ProjectRoot, "scripts")
+	assertNoFile(t, scaffold.ProjectRoot, "scripts/hello_world")
 	if got := readFile(t, scaffold.ProjectRoot, "README.md"); got != customReadme {
 		t.Fatalf("root README was overwritten:\n%s", got)
 	}
@@ -754,8 +728,8 @@ func TestAddProjectFacetsAddsScriptsWithoutOverwritingRootDocs(t *testing.T) {
 	if !analysis.Report.OK {
 		t.Fatalf("project should validate after adding scripts: %#v", analysis.Report.Diagnostics)
 	}
-	if len(analysis.Report.Scripts) != 1 {
-		t.Fatalf("scripts not discovered after add-facet: %#v", analysis.Report.Scripts)
+	if len(analysis.Report.Scripts) != 0 {
+		t.Fatalf("example script discovered after add-facet: %#v", analysis.Report.Scripts)
 	}
 }
 
@@ -778,14 +752,16 @@ func TestAddProjectFacetsSupportsMultipleFacets(t *testing.T) {
 	if !containsString(result.AddedFacets, "scripts") || !containsString(result.AddedFacets, "workflows") {
 		t.Fatalf("added facets = %#v", result.AddedFacets)
 	}
-	assertFile(t, scaffold.ProjectRoot, "scripts/hello_world/loom.script.yaml")
-	assertFile(t, scaffold.ProjectRoot, "workflows/example_workflow/loom.workflow.yaml")
+	assertDirectory(t, scaffold.ProjectRoot, "scripts")
+	assertNoFile(t, scaffold.ProjectRoot, "scripts/hello_world")
+	assertDirectory(t, scaffold.ProjectRoot, "workflows")
+	assertNoFile(t, scaffold.ProjectRoot, "workflows/example_workflow")
 
 	analysis := Analyze(scaffold.ProjectRoot)
 	if !analysis.Report.OK {
 		t.Fatalf("project should validate after adding multiple facets: %#v", analysis.Report.Diagnostics)
 	}
-	if len(analysis.Report.Scripts) != 1 || len(analysis.Report.Workflows) != 1 {
+	if len(analysis.Report.Scripts) != 0 || len(analysis.Report.Workflows) != 0 {
 		t.Fatalf("unexpected discovered facets: scripts=%#v workflows=%#v", analysis.Report.Scripts, analysis.Report.Workflows)
 	}
 }
@@ -914,6 +890,7 @@ func TestCleanupScaffoldExamplesRemovesUntouchedPackages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scaffold project: %v", err)
 	}
+	writeLegacyScaffoldPackages(t, scaffold.ProjectRoot)
 
 	result, err := CleanupScaffoldExamples(ScaffoldCleanupOptions{ProjectRoot: scaffold.ProjectRoot})
 	if err != nil {
@@ -955,6 +932,7 @@ func TestCleanupScaffoldExamplesSkipsEditedPackage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scaffold project: %v", err)
 	}
+	writeLegacyScaffoldPackages(t, scaffold.ProjectRoot)
 	runPath := filepath.Join(scaffold.ProjectRoot, "scripts", "hello_world", "run.sh")
 	if err := os.WriteFile(runPath, []byte("#!/usr/bin/env bash\necho edited\n"), 0o755); err != nil {
 		t.Fatalf("edit scaffold script: %v", err)
@@ -984,6 +962,7 @@ func TestCleanupScaffoldExamplesDryRunWritesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scaffold project: %v", err)
 	}
+	writeLegacyScaffoldPackages(t, scaffold.ProjectRoot)
 	result, err := CleanupScaffoldExamples(ScaffoldCleanupOptions{ProjectRoot: scaffold.ProjectRoot, DryRun: true})
 	if err != nil {
 		t.Fatalf("dry-run cleanup scaffold examples: %v", err)
@@ -1044,14 +1023,23 @@ func assertNoFile(t *testing.T, root, rel string) {
 	}
 }
 
-func assertExecutable(t *testing.T, root, rel string) {
+func writeLegacyScaffoldPackages(t *testing.T, root string, selected ...string) {
 	t.Helper()
-	info, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
+	loaded, err := LoadProject(root)
 	if err != nil {
-		t.Fatalf("expected executable %s: %v", rel, err)
+		t.Fatal(err)
 	}
-	if info.Mode()&0o111 == 0 {
-		t.Fatalf("expected %s to be executable, mode=%s", rel, info.Mode())
+	packages, err := scaffoldCleanupPackages(loaded.Contract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pkg := range packages {
+		if len(selected) != 0 && !containsString(selected, pkg.Path) {
+			continue
+		}
+		for _, file := range pkg.Files {
+			writeConnectorTestFile(t, root, file.RelativePath, string(file.Content), file.Mode)
+		}
 	}
 }
 

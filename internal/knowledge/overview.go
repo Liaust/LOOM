@@ -202,6 +202,11 @@ func (s *Service) GetNotesOverview(ctx context.Context, input NotesOverviewInput
 		return NotesOverview{}, err
 	}
 	defer tx.Rollback()
+	// This interactive metadata summary does not amortize LLVM compilation of
+	// its many live visibility predicates. Keep the setting transaction-local.
+	if _, err := tx.ExecContext(ctx, "SET LOCAL jit = off"); err != nil {
+		return NotesOverview{}, err
+	}
 	input.readTx = tx
 	rows, err := s.store.ListNotesOverviewRows(ctx, input)
 	if err != nil {

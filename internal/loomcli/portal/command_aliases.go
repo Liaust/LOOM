@@ -10,10 +10,6 @@ func ApplyCommandAlias(tokens []string) ([]string, string) {
 	}
 	if len(tokens) >= 2 && lower[0] == "list" {
 		switch lower[1] {
-		case "capabilities", "capability":
-			return append([]string{"capabilities", "list"}, tokens[2:]...), "list capabilities"
-		case "providers", "provider":
-			return append([]string{"providers", "list"}, tokens[2:]...), "list providers"
 		case "workers", "worker":
 			return append([]string{"workers", "list"}, tokens[2:]...), "list workers"
 		case "objects", "object":
@@ -47,10 +43,6 @@ func ApplyCommandAlias(tokens []string) ([]string, string) {
 			return append([]string{"object", "inspect"}, tokens[2:]...), "inspect object"
 		case "worker":
 			return append([]string{"worker", "inspect"}, tokens[2:]...), "inspect worker"
-		case "capability":
-			return append([]string{"capability", "inspect"}, tokens[2:]...), "inspect capability"
-		case "provider":
-			return append([]string{"provider", "inspect"}, tokens[2:]...), "inspect provider"
 		case "schedule":
 			return append([]string{"schedule", "inspect"}, tokens[2:]...), "inspect schedule"
 		case "job":
@@ -58,9 +50,6 @@ func ApplyCommandAlias(tokens []string) ([]string, string) {
 		case "node":
 			return append([]string{"node", "inspect"}, tokens[2:]...), "inspect node"
 		}
-	}
-	if len(tokens) >= 3 && lower[0] == "restore" && lower[1] == "project" && lower[2] == "archive" {
-		return appendFlagIfMissing(append([]string{"project", "archive", "restore"}, tokens[3:]...), "--dry-run"), "restore project archive"
 	}
 	if len(tokens) >= 2 && lower[0] == "run" {
 		switch lower[1] {
@@ -91,9 +80,6 @@ func ApplyCommandAlias(tokens []string) ([]string, string) {
 	}
 	if len(tokens) >= 3 && lower[0] == "register" && lower[1] == "main" && lower[2] == "project" {
 		return appendFlagIfMissing(append([]string{"project", "register"}, tokens[3:]...), "--backend"), "register main project"
-	}
-	if len(tokens) >= 2 && lower[0] == "archive" && lower[1] == "project" {
-		return appendFlagIfMissing(append([]string{"project", "archive"}, tokens[2:]...), "--dry-run"), "archive project"
 	}
 	if len(tokens) >= 3 && lower[0] == "create" && lower[1] == "main" && lower[2] == "project" {
 		result := append(append([]string{"project", "scaffold"}, tokens[3:]...), "--backend", "--owner-node", "main")

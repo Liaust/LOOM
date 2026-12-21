@@ -430,72 +430,88 @@ func (s Service) ingestFile(ctx context.Context, req requestctx.Context, input I
 		return IngestFileResult{}, err
 	}
 
-	eventIDs := []string{}
-	for _, eventInput := range []events.AppendInput{
-		{
-			EventType:  events.TypeObjectIngested,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    scopeID,
-			TargetKind: "object",
-			TargetID:   objectID,
-			JobID:      createdByJobID,
-			Status:     "created",
-			Result:     "ok",
-			Payload: map[string]any{
-				"object_id":   objectID,
-				"object_type": objectType,
-				"version_id":  versionID,
-				"blob_id":     blob.BlobID,
-				"hash_uri":    stored.HashURI,
-				"source_path": sourcePath,
-			},
-			VisibilityClass: "internal",
-		},
-		{
-			EventType:  events.TypeObjectVersionCreated,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    scopeID,
-			TargetKind: "object",
-			TargetID:   objectID,
-			JobID:      createdByJobID,
-			Status:     "created",
-			Result:     "ok",
-			Payload: map[string]any{
-				"object_id":      objectID,
-				"version_id":     versionID,
-				"version_number": 1,
-				"content_hash":   stored.HashURI,
-				"size_bytes":     stored.SizeBytes,
-			},
-			VisibilityClass: "internal",
-		},
-		{
-			EventType:  events.TypeObjectScopeLinked,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    scopeID,
-			TargetKind: "object",
-			TargetID:   objectID,
-			JobID:      createdByJobID,
-			Status:     "created",
-			Result:     "ok",
-			Payload: map[string]any{
-				"object_id":            objectID,
-				"object_scope_link_id": scopeLinkID,
-				"relationship_type":    relationshipType,
-				"linked_scope_id":      scopeID,
-				"is_primary":           relationshipType == "primary",
-			},
-			VisibilityClass: "internal",
-		},
-	} {
-		event, err := events.AppendTx(ctx, tx, eventInput)
-		if err != nil {
+	ownerHistory, err := objectOwnerHistoryAvailable(ctx, tx)
+	if err != nil {
+		return IngestFileResult{}, err
+	}
+	var eventIDs []string
+	if ownerHistory {
+		if err := limitRevisionLockWait(ctx, tx); err != nil {
 			return IngestFileResult{}, err
 		}
-		eventIDs = append(eventIDs, event.EventID)
+		if err := appendObjectRevision(ctx, tx, scopeID, objectID, versionID, ""); err != nil {
+			return IngestFileResult{}, err
+		}
+		if err := appendObjectRevision(ctx, tx, scopeID, objectID, "", scopeLinkID); err != nil {
+			return IngestFileResult{}, err
+		}
+	} else {
+		for _, eventInput := range []events.AppendInput{
+			{
+				EventType:  events.TypeObjectIngested,
+				EventLevel: "audit",
+				Request:    req,
+				ScopeID:    scopeID,
+				TargetKind: "object",
+				TargetID:   objectID,
+				JobID:      createdByJobID,
+				Status:     "created",
+				Result:     "ok",
+				Payload: map[string]any{
+					"object_id":   objectID,
+					"object_type": objectType,
+					"version_id":  versionID,
+					"blob_id":     blob.BlobID,
+					"hash_uri":    stored.HashURI,
+					"source_path": sourcePath,
+				},
+				VisibilityClass: "internal",
+			},
+			{
+				EventType:  events.TypeObjectVersionCreated,
+				EventLevel: "audit",
+				Request:    req,
+				ScopeID:    scopeID,
+				TargetKind: "object",
+				TargetID:   objectID,
+				JobID:      createdByJobID,
+				Status:     "created",
+				Result:     "ok",
+				Payload: map[string]any{
+					"object_id":      objectID,
+					"version_id":     versionID,
+					"version_number": 1,
+					"content_hash":   stored.HashURI,
+					"size_bytes":     stored.SizeBytes,
+				},
+				VisibilityClass: "internal",
+			},
+			{
+				EventType:  events.TypeObjectScopeLinked,
+				EventLevel: "audit",
+				Request:    req,
+				ScopeID:    scopeID,
+				TargetKind: "object",
+				TargetID:   objectID,
+				JobID:      createdByJobID,
+				Status:     "created",
+				Result:     "ok",
+				Payload: map[string]any{
+					"object_id":            objectID,
+					"object_scope_link_id": scopeLinkID,
+					"relationship_type":    relationshipType,
+					"linked_scope_id":      scopeID,
+					"is_primary":           relationshipType == "primary",
+				},
+				VisibilityClass: "internal",
+			},
+		} {
+			event, err := events.AppendTx(ctx, tx, eventInput)
+			if err != nil {
+				return IngestFileResult{}, err
+			}
+			eventIDs = append(eventIDs, event.EventID)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -595,28 +611,43 @@ func (s Service) IngestFileVersion(ctx context.Context, req requestctx.Context, 
 	`, object.ObjectID, logicalName, metadata); err != nil {
 		return IngestFileResult{}, err
 	}
-	event, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeObjectVersionCreated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    scopeID,
-		TargetKind: "object",
-		TargetID:   object.ObjectID,
-		JobID:      createdByJobID,
-		Status:     "created",
-		Result:     "ok",
-		Payload: map[string]any{
-			"object_id":      object.ObjectID,
-			"version_id":     version.ObjectVersionID,
-			"version_number": version.VersionNumber,
-			"content_hash":   stored.HashURI,
-			"size_bytes":     stored.SizeBytes,
-			"source_path":    sourcePath,
-		},
-		VisibilityClass: "internal",
-	})
+	ownerHistory, err := objectOwnerHistoryAvailable(ctx, tx)
 	if err != nil {
 		return IngestFileResult{}, err
+	}
+	var legacyEventIDs []string
+	if ownerHistory {
+		if err := limitRevisionLockWait(ctx, tx); err != nil {
+			return IngestFileResult{}, err
+		}
+		if err := appendObjectRevision(ctx, tx, scopeID, object.ObjectID, version.ObjectVersionID, ""); err != nil {
+			return IngestFileResult{}, err
+		}
+	} else {
+		event, err := events.AppendTx(ctx, tx, events.AppendInput{
+			EventType:  events.TypeObjectVersionCreated,
+			EventLevel: "audit",
+			Request:    req,
+			ScopeID:    scopeID,
+			TargetKind: "object",
+			TargetID:   object.ObjectID,
+			JobID:      createdByJobID,
+			Status:     "created",
+			Result:     "ok",
+			Payload: map[string]any{
+				"object_id":      object.ObjectID,
+				"version_id":     version.ObjectVersionID,
+				"version_number": version.VersionNumber,
+				"content_hash":   stored.HashURI,
+				"size_bytes":     stored.SizeBytes,
+				"source_path":    sourcePath,
+			},
+			VisibilityClass: "internal",
+		})
+		if err != nil {
+			return IngestFileResult{}, err
+		}
+		legacyEventIDs = []string{event.EventID}
 	}
 	if err := tx.Commit(); err != nil {
 		return IngestFileResult{}, err
@@ -635,7 +666,7 @@ func (s Service) IngestFileVersion(ctx context.Context, req requestctx.Context, 
 	if len(detail.Locations) == 0 {
 		detail.Locations = []ObjectLocation{location}
 	}
-	return IngestFileResult{Object: detail, EventIDs: []string{event.EventID}}, nil
+	return IngestFileResult{Object: detail, EventIDs: legacyEventIDs}, nil
 }
 
 func (s Service) resolveTargetScope(ctx context.Context, projectRef, scopeRef string) (string, error) {

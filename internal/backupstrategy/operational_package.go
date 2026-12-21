@@ -28,6 +28,7 @@ const (
 	OperationalManifestHashFile = "manifest.sha256"
 
 	OperationalArtifactPostgresDump  = "postgres_dump"
+	OperationalArtifactKnowledgeDump = "knowledge_dump"
 	OperationalArtifactServiceConfig = "service_configuration"
 	OperationalArtifactInstallConfig = "install_configuration"
 	OperationalArtifactReleaseConfig = "release_configuration"
@@ -98,6 +99,8 @@ type operationalArtifactSpec struct {
 // callback's presence is never treated as redaction evidence.
 type OperationalConfigRedactor func(kind string, source []byte) ([]byte, error)
 
+var knowledgeDumpSpec = operationalArtifactSpec{Kind: OperationalArtifactKnowledgeDump, Path: "knowledge.dump", MaxBytes: operationalDumpMaxBytes, Format: "postgres_custom"}
+
 type OperationalPackageCreateInput struct {
 	PackagesRoot string
 	PackageID    string
@@ -107,6 +110,7 @@ type OperationalPackageCreateInput struct {
 	// PostgresDumpWithExtensions binds privileged extension requirements to the
 	// same source snapshot as the dump. The legacy callback declares none.
 	PostgresDumpWithExtensions func(context.Context, string) ([]restoreauthority.ExtensionRequirement, error)
+	KnowledgeDump              func(context.Context, string) error
 	ServiceConfig              string
 	InstallConfig              string
 	ReleaseConfig              string
@@ -128,6 +132,15 @@ type OperationalPackageManifest struct {
 	Artifacts             []OperationalPackageArtifact            `json:"artifacts"`
 	Redaction             OperationalRedactionEvidence            `json:"redaction"`
 	SourceStabilitySHA256 string                                  `json:"source_stability_sha256"`
+}
+
+func (m OperationalPackageManifest) KnowledgeDump() (OperationalPackageArtifact, bool) {
+	for _, artifact := range m.Artifacts {
+		if artifact.Kind == OperationalArtifactKnowledgeDump {
+			return artifact, true
+		}
+	}
+	return OperationalPackageArtifact{}, false
 }
 
 type OperationalPackageArtifact struct {
@@ -307,6 +320,20 @@ func CreateOperationalPackage(ctx context.Context, input OperationalPackageCreat
 		return OperationalPackageCreateResult{}, fmt.Errorf("%w: PostgreSQL dump is not custom format", ErrOperationalPackageInvalid)
 	}
 	artifacts = append(artifacts, artifactFromInspection(operationalArtifactSpecs[0], dump, nil))
+	if input.KnowledgeDump != nil {
+		destination := filepath.Join(stage, knowledgeDumpSpec.Path)
+		if err := input.KnowledgeDump(ctx, destination); err != nil {
+			return OperationalPackageCreateResult{}, fmt.Errorf("capture Knowledge PostgreSQL dump: %w", err)
+		}
+		if err := normalizeCreatedArtifact(destination); err != nil {
+			return OperationalPackageCreateResult{}, err
+		}
+		knowledge, err := inspectStableFile(destination, knowledgeDumpSpec.MaxBytes, false)
+		if err != nil || !bytes.HasPrefix(knowledge.Prefix, []byte("PGDMP")) {
+			return OperationalPackageCreateResult{}, fmt.Errorf("%w: Knowledge dump is unavailable or not custom format", ErrOperationalPackageInvalid)
+		}
+		artifacts = append(artifacts, artifactFromInspection(knowledgeDumpSpec, knowledge, nil))
+	}
 
 	type sourceInput struct {
 		spec operationalArtifactSpec
@@ -526,7 +553,7 @@ func VerifyOperationalPackage(ctx context.Context, input OperationalPackageVerif
 		expectedEntries[spec.Path] = struct{}{}
 	}
 	for _, entry := range entries {
-		if _, ok := expectedEntries[entry.Name()]; !ok {
+		if _, ok := expectedEntries[entry.Name()]; !ok && entry.Name() != knowledgeDumpSpec.Path {
 			verification.Findings = append(verification.Findings, operationalFinding(OperationalFindingUnexpectedArtifact, entry.Name(), "package contains an undeclared entry"))
 		}
 	}
@@ -603,7 +630,13 @@ func VerifyOperationalPackage(ctx context.Context, input OperationalPackageVerif
 		redactionByKind[evidence.Kind] = evidence
 	}
 	var total int64
-	for _, spec := range operationalArtifactSpecs {
+	specs := operationalArtifactSpecs
+	if _, ok := manifest.KnowledgeDump(); ok {
+		specs = append(append([]operationalArtifactSpec(nil), specs...), knowledgeDumpSpec)
+	} else if _, err := os.Lstat(filepath.Join(packageDir, knowledgeDumpSpec.Path)); !os.IsNotExist(err) {
+		verification.Findings = append(verification.Findings, operationalFinding(OperationalFindingUnexpectedArtifact, knowledgeDumpSpec.Path, "package contains an undeclared Knowledge dump"))
+	}
+	for _, spec := range specs {
 		if err := ctx.Err(); err != nil {
 			return verification, err
 		}
@@ -635,7 +668,7 @@ func VerifyOperationalPackage(ctx context.Context, input OperationalPackageVerif
 		if inspected.Evidence.Mode != artifact.Mode || artifact.Mode != 0o600 {
 			verification.Findings = append(verification.Findings, operationalFinding(OperationalFindingArtifactModeMismatch, spec.Kind, "artifact mode does not match manifest and required 0600 mode"))
 		}
-		if spec.Kind == OperationalArtifactPostgresDump && (!bytes.HasPrefix(inspected.Prefix, []byte("PGDMP")) || artifact.Format != "postgres_custom") {
+		if spec.Format == "postgres_custom" && (!bytes.HasPrefix(inspected.Prefix, []byte("PGDMP")) || artifact.Format != "postgres_custom") {
 			verification.Findings = append(verification.Findings, operationalFinding(OperationalFindingPostgresFormat, spec.Kind, "PostgreSQL dump is not custom format"))
 		}
 		if spec.Redacted && !artifact.Redacted {
@@ -659,7 +692,7 @@ func VerifyOperationalPackage(ctx context.Context, input OperationalPackageVerif
 			if err := validateSourceEvidence(*artifact.Source); err != nil {
 				verification.Findings = append(verification.Findings, operationalFinding(OperationalFindingSourceEvidence, spec.Kind, err.Error()))
 			}
-		} else if spec.Kind != OperationalArtifactPostgresDump {
+		} else if spec.Format != "postgres_custom" {
 			verification.Findings = append(verification.Findings, operationalFinding(OperationalFindingSourceEvidence, spec.Kind, "source stability evidence is missing"))
 		}
 		if total > OperationalPackageMaxBytes-inspected.Evidence.SizeBytes {
@@ -819,8 +852,12 @@ func validateOperationalManifest(manifest OperationalPackageManifest) error {
 	if manifest.PostgresFormat != "custom" {
 		return fmt.Errorf("manifest PostgreSQL format must be custom")
 	}
-	if len(manifest.Artifacts) != len(operationalArtifactSpecs) {
-		return fmt.Errorf("manifest requires exactly %d artifacts", len(operationalArtifactSpecs))
+	expectedCount := len(operationalArtifactSpecs)
+	if _, ok := manifest.KnowledgeDump(); ok {
+		expectedCount++
+	}
+	if len(manifest.Artifacts) != expectedCount {
+		return fmt.Errorf("manifest requires exactly %d artifacts", expectedCount)
 	}
 	seen := make(map[string]struct{}, len(manifest.Artifacts))
 	for _, artifact := range manifest.Artifacts {
@@ -1326,6 +1363,9 @@ func normalizeSHA256(value string) string {
 }
 
 func operationalSpecForKind(kind string) (operationalArtifactSpec, bool) {
+	if kind == OperationalArtifactKnowledgeDump {
+		return knowledgeDumpSpec, true
+	}
 	for _, spec := range operationalArtifactSpecs {
 		if spec.Kind == kind {
 			return spec, true

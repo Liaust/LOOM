@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -46,13 +45,6 @@ type cleanupExamplePackage struct {
 	Path  string
 	Kind  string
 	Files []scaffoldFile
-}
-
-var cleanupExamplePackagePaths = map[string]string{
-	"scripts/hello_world":         "script_example_package",
-	"workflows/example_workflow":  "workflow_example_package",
-	"schedules/example_schedule":  "schedule_example_package",
-	"direct_events/example_event": "direct_event_example_package",
 }
 
 func CleanupScaffoldExamples(options ScaffoldCleanupOptions) (ScaffoldCleanupResult, error) {
@@ -104,46 +96,58 @@ func CleanupScaffoldExamples(options ScaffoldCleanupOptions) (ScaffoldCleanupRes
 }
 
 func scaffoldCleanupPackages(contract ProjectContract) ([]cleanupExamplePackage, error) {
-	facets := enabledContractFacets(contract.Facets)
-	for _, facet := range []string{"scripts", "workflows", "schedules", "direct_events"} {
-		if !containsString(facets, facet) {
-			facets = append(facets, facet)
-		}
-	}
-	data, err := scaffoldDataFromContract(contract, facets)
+	data, err := scaffoldDataFromContract(contract, enabledContractFacets(contract.Facets))
 	if err != nil {
 		return nil, err
 	}
-	files := []scaffoldFile{}
-	for _, facet := range []string{"scripts", "workflows", "schedules", "direct_events"} {
-		if err := appendFacetFiles(&files, data, facet); err != nil {
-			return nil, err
-		}
+	// These are byte-for-byte fingerprints of older scaffolds. The constructor
+	// never uses them, and cleanup still requires an exact match before removal.
+	type exampleFile struct {
+		name     string
+		template string
+		mode     fs.FileMode
 	}
-	byPath := map[string]*cleanupExamplePackage{}
-	for path, kind := range cleanupExamplePackagePaths {
-		byPath[path] = &cleanupExamplePackage{Path: path, Kind: kind, Files: []scaffoldFile{}}
+	examples := []struct {
+		path  string
+		kind  string
+		files []exampleFile
+	}{
+		{"direct_events/example_event", "direct_event_example_package", []exampleFile{
+			{"examples/expected_mapped_input.json", "{\n  \"message\": \"hello\"\n}", 0o644},
+			{"examples/payload.json", "{\n  \"id\": \"example-1\",\n  \"message\": \"hello\"\n}", 0o644},
+			{"loom.direct_event.yaml", directEventContractTemplate, 0o644},
+		}},
+		{"schedules/example_schedule", "schedule_example_package", []exampleFile{
+			{"input.example.json", "{\n  \"message\": \"scheduled run\"\n}", 0o644},
+			{"loom.schedule.yaml", scheduleContractTemplate, 0o644},
+		}},
+		{"scripts/hello_world", "script_example_package", []exampleFile{
+			{"README.md", scriptPackageReadmeTemplate, 0o644},
+			{"examples/input.example.json", "{\n  \"message\": \"hello\"\n}", 0o644},
+			{"loom.exposure.yaml", scriptExposureTemplate, 0o644},
+			{"loom.script.yaml", scriptManifestTemplate, 0o644},
+			{"run.sh", scriptRunTemplate, 0o755},
+		}},
+		{"workflows/example_workflow", "workflow_example_package", []exampleFile{
+			{"README.md", workflowReadmeTemplate, 0o644},
+			{"examples/input.example.json", "{\n  \"message\": \"hello\"\n}", 0o644},
+			{"loom.workflow.yaml", workflowContractTemplate, 0o644},
+			{"run.sh", workflowRunTemplate, 0o755},
+		}},
 	}
-	for _, file := range files {
-		for path := range cleanupExamplePackagePaths {
-			if file.RelativePath == path || strings.HasPrefix(file.RelativePath, path+"/") {
-				byPath[path].Files = append(byPath[path].Files, file)
+	packages := make([]cleanupExamplePackage, 0, len(examples))
+	for _, example := range examples {
+		pkg := cleanupExamplePackage{Path: example.path, Kind: example.kind}
+		for _, file := range example.files {
+			path := example.path + "/" + file.name
+			content, err := renderScaffoldTemplate(path, file.template, data)
+			if err != nil {
+				return nil, err
 			}
+			pkg.Files = append(pkg.Files, scaffoldFile{RelativePath: path, Content: []byte(content), Mode: file.mode})
 		}
+		packages = append(packages, pkg)
 	}
-	packages := make([]cleanupExamplePackage, 0, len(byPath))
-	for path, pkg := range byPath {
-		if len(pkg.Files) == 0 {
-			return nil, fmt.Errorf("scaffold cleanup package %s has no expected files", path)
-		}
-		sort.SliceStable(pkg.Files, func(i, j int) bool {
-			return pkg.Files[i].RelativePath < pkg.Files[j].RelativePath
-		})
-		packages = append(packages, *pkg)
-	}
-	sort.SliceStable(packages, func(i, j int) bool {
-		return packages[i].Path < packages[j].Path
-	})
 	return packages, nil
 }
 

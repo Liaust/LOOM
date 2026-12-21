@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/requestctx"
 )
@@ -146,47 +145,6 @@ func (s Service) IngestHeartbeat(ctx context.Context, req requestctx.Context, in
 		`, "node_status_history_"+ids.NewEventID(), node.NodeID, previousPresence, presence, "heartbeat", heartbeat.NodeHeartbeatID); err != nil {
 			return Heartbeat{}, err
 		}
-		if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  events.TypeNodePresenceChanged,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    req.ScopeID,
-			TargetKind: "node",
-			TargetID:   node.NodeID,
-			Status:     presence,
-			Result:     "presence_changed",
-			Payload: map[string]any{
-				"node_id":                 node.NodeID,
-				"previous_presence_state": previousPresence,
-				"next_presence_state":     presence,
-				"heartbeat_id":            heartbeat.NodeHeartbeatID,
-			},
-			VisibilityClass: "internal",
-		}); err != nil {
-			return Heartbeat{}, err
-		}
-	}
-	if previousPresence != presence || input.ReportedStatus != "ok" {
-		if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  events.TypeNodeHeartbeatReceived,
-			EventLevel: "node_activity",
-			Request:    req,
-			ScopeID:    req.ScopeID,
-			TargetKind: "node",
-			TargetID:   node.NodeID,
-			Status:     input.ReportedStatus,
-			Result:     "heartbeat_received",
-			Payload: map[string]any{
-				"node_id":           node.NodeID,
-				"node_heartbeat_id": heartbeat.NodeHeartbeatID,
-				"presence_state":    presence,
-				"inbox_backlog":     input.InboxBacklog,
-				"outbox_backlog":    input.OutboxBacklog,
-			},
-			VisibilityClass: "internal",
-		}); err != nil {
-			return Heartbeat{}, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Heartbeat{}, err
@@ -198,7 +156,7 @@ func (s Service) AuthenticateCredential(ctx context.Context, token string) (Node
 	hint := tokenHint(token)
 	rows, err := s.DB.QueryContext(ctx, `SELECT `+nodeCredentialColumns()+`, credential_hash
 		FROM security.node_auth_credentials
-		WHERE status = 'active' AND credential_hint = $1
+		WHERE status = 'active' AND credential_hint = $1 AND credential_kind <> 'workspace_client'
 		ORDER BY created_at DESC
 	`, hint)
 	if err != nil {

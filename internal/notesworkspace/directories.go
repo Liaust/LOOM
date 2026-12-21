@@ -82,12 +82,12 @@ func (s Service) ReadDirectory(ctx context.Context, collection, relative string)
 
 func validateDirectoryRequest(r Request) error {
 	if r.OperationID == "" || len(r.OperationID) > 1024 || len(r.Content) != 0 {
-		return fmt.Errorf("directory operation requires identity (at most 1024 bytes) and no content")
+		return fmt.Errorf("%w: directory operation requires identity (at most 1024 bytes) and no content", ErrInvalidOperation)
 	}
 	switch requestKind(r) {
 	case KindEdit, KindDelete:
 		if r.DestinationPath != "" || len(r.DirectoryTargets) != 0 {
-			return fmt.Errorf("directory ensure/delete cannot include a destination or descendants")
+			return fmt.Errorf("%w: directory ensure/delete cannot include a destination or descendants", ErrInvalidOperation)
 		}
 	case KindRename:
 		if err := validateDirectoryPath(r.DestinationPath); err != nil {
@@ -99,12 +99,12 @@ func validateDirectoryRequest(r Request) error {
 				return err
 			}
 			if !strings.HasPrefix(relative, r.DestinationPath+"/") || seen[pathKey(relative)] {
-				return fmt.Errorf("directory targets must be distinct collection-relative destination descendants")
+				return fmt.Errorf("%w: directory targets must be distinct collection-relative destination descendants", ErrInvalidOperation)
 			}
 			seen[pathKey(relative)] = true
 		}
 	default:
-		return fmt.Errorf("unsupported directory operation kind")
+		return fmt.Errorf("%w: unsupported directory operation kind", ErrInvalidOperation)
 	}
 	return nil
 }
@@ -131,7 +131,7 @@ func (s Service) ReceiveDirectory(ctx context.Context, request Request) (Operati
 		return Operation{}, err
 	}
 	if file.EntryKind != directoryEntry {
-		return Operation{}, fmt.Errorf("directory operation requires a directory binding")
+		return Operation{}, fmt.Errorf("%w: directory operation requires a directory binding", ErrInvalidOperation)
 	}
 	if err := validateDirectoryPath(file.RelativePath); err != nil {
 		return Operation{}, err
@@ -139,7 +139,7 @@ func (s Service) ReceiveDirectory(ctx context.Context, request Request) (Operati
 	if requestKind(request) == KindRename {
 		from, to := file.PathKey, pathKey(request.DestinationPath)
 		if from == to || strings.HasPrefix(to, from+"/") || strings.HasPrefix(from, to+"/") {
-			return Operation{}, fmt.Errorf("directory rename requires distinct, non-overlapping paths")
+			return Operation{}, fmt.Errorf("%w: directory rename requires distinct, non-overlapping paths", ErrInvalidOperation)
 		}
 	}
 	base, err := s.Store.Base(ctx, request.BaseID)
@@ -153,7 +153,7 @@ func (s Service) ReceiveDirectory(ctx context.Context, request Request) (Operati
 		return Operation{}, fmt.Errorf("directory operation requires an exact directory base")
 	}
 	if requestKind(request) != KindEdit && !base.Exists {
-		return Operation{}, fmt.Errorf("directory rename/delete requires an existing base")
+		return Operation{}, fmt.Errorf("%w: directory rename/delete requires an existing base", ErrInvalidOperation)
 	}
 	return s.Store.Receive(ctx, Operation{Request: request, File: file, Base: base, State: Pending})
 }
@@ -280,16 +280,16 @@ func applyDirectory(ctx context.Context, store Store, src Source, op Operation) 
 	var destination *sourceDirectory
 	var target string
 	if requestKind(op.Request) == KindRename {
-		if _, err := store.FileAt(ctx, op.File.CollectionID, op.DestinationKey); err == nil {
-			return pathConflict(ctx, store, op, "directory destination has an active binding", nil, true)
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return op, err
-		}
 		destination, target, err = sourceParent(src.Path, op.Request.DestinationPath, true)
 		if err != nil {
 			return op, err
 		}
 		defer destination.Close()
+		if op.PathStage != "source_observed" {
+			if err := checkRenameBinding(ctx, store, &op, nil, ""); err != nil {
+				return op, err
+			}
+		}
 	}
 	if op.PathStage == "source_observed" {
 		if destination != nil {
@@ -298,10 +298,19 @@ func applyDirectory(ctx context.Context, store Store, src Source, op Operation) 
 				return directoryConflict(ctx, store, op, "directory destination collision", err)
 			}
 			if inode != nil {
+				if err := checkRenameBinding(ctx, store, &op, nil, ""); errors.Is(err, ErrPathBusy) {
+					return pathConflict(ctx, store, op, "directory destination has an active binding", nil, true)
+				} else if err != nil {
+					return op, err
+				}
 				if err := admittedDirectoryTarget(destination, target, op); err != nil {
 					return directoryConflict(ctx, store, op, "directory destination has unacknowledged children", err)
 				}
 				op.DirectoryTargetIdentity = inode
+			} else if err := checkRenameBinding(ctx, store, &op, destination, target); errors.Is(err, errDestinationBinding) {
+				return pathConflict(ctx, store, op, err.Error(), nil, false)
+			} else if err != nil {
+				return op, err
 			}
 		}
 		op.PathStage = "observed"

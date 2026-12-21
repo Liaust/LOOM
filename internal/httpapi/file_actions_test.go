@@ -22,10 +22,10 @@ func TestFileActionsTransportAndStrictPayload(t *testing.T) {
 		{"GET", "/v1/files/actions?root=box&path=asset.bin", "", false, 403},
 		{"POST", "/v1/files/actions", valid, false, 403},
 		{"PUT", "/v1/files/actions", "", true, 405},
-		{"GET", "/v1/files/actions?root=storage&path=asset.bin", "", true, 403},
+		{"GET", "/v1/files/actions?root=storage&path=asset.bin", "", true, 404},
 		{"POST", "/v1/files/actions", `{}`, true, 400},
 		{"POST", "/v1/files/actions", strings.Replace(valid, `"rename"`, `"edit"`, 1), true, 400},
-		{"POST", "/v1/files/actions", strings.Replace(valid, `"box"`, `"storage"`, 1), true, 400},
+		{"POST", "/v1/files/actions", strings.Replace(valid, `"box"`, `"storage"`, 1), true, 404},
 		{"POST", "/v1/files/actions", strings.Replace(valid, `"desktop_action_example"`, `"desktop_note"`, 1), true, 400},
 		{"POST", "/v1/files/actions", strings.Replace(valid, `"target":"moved.bin"`, `"text":""`, 1), true, 400},
 		{"POST", "/v1/files/actions", strings.Replace(valid, `"target":"moved.bin"`, `"content":"payload"`, 1), true, 400},
@@ -61,7 +61,7 @@ func TestFileActionReceiptExactOriginalRequest(t *testing.T) {
 	if !matches(input) {
 		t.Fatal("exact receipt needs a missing original parent")
 	}
-	for _, change := range []func(*fileActionInput){func(v *fileActionInput) { v.Root = "storage" }, func(v *fileActionInput) { v.Path = "other.bin" }, func(v *fileActionInput) { v.Target = "other.bin" }, func(v *fileActionInput) { v.OperationID = "other" }, func(v *fileActionInput) { v.FileID = "other" }, func(v *fileActionInput) { v.BaseID = "other" }, func(v *fileActionInput) { v.Generation = "other" }, func(v *fileActionInput) { v.Kind = "delete" }} {
+	for _, change := range []func(*fileActionInput){func(v *fileActionInput) { v.Root = "archive" }, func(v *fileActionInput) { v.Path = "other.bin" }, func(v *fileActionInput) { v.Target = "other.bin" }, func(v *fileActionInput) { v.OperationID = "other" }, func(v *fileActionInput) { v.FileID = "other" }, func(v *fileActionInput) { v.BaseID = "other" }, func(v *fileActionInput) { v.Generation = "other" }, func(v *fileActionInput) { v.Kind = "delete" }} {
 		changed := input
 		change(&changed)
 		if matches(changed) {

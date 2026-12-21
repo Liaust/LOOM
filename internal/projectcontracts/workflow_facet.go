@@ -294,7 +294,7 @@ func validateWorkflowContractBasics(contract WorkflowContract, folderName, manif
 		add(Diagnostic{Severity: SeverityError, Code: "workflow.kind_invalid", Message: "workflow contract kind must be " + WorkflowContractKind, File: manifestPath, Field: "kind", Suggestion: "set kind: loom.workflow"})
 	}
 	if !validWorkflowSchemaVersion(contract.SchemaVersion) {
-		add(Diagnostic{Severity: SeverityError, Code: "workflow.schema_version_invalid", Message: "workflow contract schema_version must be " + WorkflowSchemaV03 + " or " + WorkflowSchemaV031, File: manifestPath, Field: "schema_version", Suggestion: "set schema_version: workflow.contract.v0.3.1 for executable workflows"})
+		add(Diagnostic{Severity: SeverityError, Code: "workflow.schema_version_invalid", Message: "workflow contract schema_version must be " + WorkflowSchemaV03 + " or " + WorkflowSchemaV031, File: manifestPath, Field: "schema_version", Suggestion: "Keep the schema version that matches the historical declaration."})
 	}
 	if contract.Workflow.ID == "" {
 		add(Diagnostic{Severity: SeverityError, Code: "workflow.id_required", Message: "workflow.id is required", File: manifestPath, Field: "workflow.id"})
@@ -318,10 +318,10 @@ func validateWorkflowContractBasics(contract WorkflowContract, folderName, manif
 	}
 	switch contract.Implementation.Kind {
 	case WorkflowImplementationPlaceholder:
-		add(Diagnostic{Severity: SeverityWarning, Code: "workflow.placeholder", Message: "workflow contract is design-only and will not create a callable workflow endpoint", File: manifestPath, Field: "implementation.kind", Suggestion: "use implementation.kind: workflow with schema_version: workflow.contract.v0.3.1 for an executable workflow package"})
+		add(Diagnostic{Severity: SeverityWarning, Code: "workflow.placeholder", Message: "workflow contract is a design reference", File: manifestPath, Field: "implementation.kind", Suggestion: "Run the workflow through its own program or service."})
 	case WorkflowImplementationWorkflow:
 		if contract.SchemaVersion != WorkflowSchemaV031 {
-			add(Diagnostic{Severity: SeverityWarning, Code: "workflow.runtime_unsupported", Message: "workflow runtime contracts require " + WorkflowSchemaV031 + "; this v0.3 contract remains reserved and non-executable", File: manifestPath, Field: "schema_version", Suggestion: "set schema_version: workflow.contract.v0.3.1 and add entrypoint/execution fields"})
+			add(Diagnostic{Severity: SeverityWarning, Code: "workflow.runtime_unsupported", Message: "workflow v0.3 contract is retained for reference", File: manifestPath, Field: "schema_version", Suggestion: "Run the workflow through its own program or service."})
 		}
 	}
 }
@@ -433,7 +433,7 @@ func validateWorkflowImplementation(item *WorkflowFacetItem, contract WorkflowCo
 		}
 	}
 	if item.ScriptCapabilityAddress == "" {
-		add(Diagnostic{Severity: SeverityWarning, Code: "workflow.script_ref_not_exposed", Message: "script-backed workflow references a script that is not exposed as a capability", File: manifestPath, Field: "implementation.script_ref", Suggestion: "enable the script exposure before activating workflow shims"})
+		add(Diagnostic{Severity: SeverityWarning, Code: "workflow.script_ref_not_exposed", Message: "historical workflow script has no recorded capability address", File: manifestPath, Field: "implementation.script_ref", Suggestion: "Run the script through its own entrypoint."})
 	}
 }
 

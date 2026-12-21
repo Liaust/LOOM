@@ -3,6 +3,7 @@ package cloudstorage
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -62,6 +63,17 @@ func (d RcloneDriver) List(ctx context.Context, prefix string) ([]RemoteEntry, e
 		return nil, err
 	}
 	return parseRcloneLSF(output), nil
+}
+
+func (d RcloneDriver) remainingBytes(ctx context.Context) *int64 {
+	output, err := d.run(ctx, rcloneOperationStatusList, "about", d.Config.RemoteURI(""), "--json")
+	var capacity struct {
+		Free *int64 `json:"free"`
+	}
+	if err != nil || len(output) > 4096 || json.Unmarshal(output, &capacity) != nil || capacity.Free == nil || *capacity.Free < 0 {
+		return nil
+	}
+	return capacity.Free
 }
 
 func (d RcloneDriver) CopyToRemote(ctx context.Context, localPath, remotePath string, opts CopyOptions) (CopyResult, error) {

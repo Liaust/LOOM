@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"loom.local/loom/internal/backupstrategy"
 )
 
 func TestPlanSnapshotRetentionKeepsLatestAndIgnoresUnknown(t *testing.T) {
@@ -157,6 +159,60 @@ func TestPlanGFSRetentionIsDeterministicAndProtectsExplicitClasses(t *testing.T)
 		t.Fatalf("explicit protected classes were not retained: %#v", plan.Kept)
 	}
 	assertGFSBuckets(t, plan)
+}
+
+func TestPlanGFSRetentionRotatesCoreWithoutPruningPairedHistory(t *testing.T) {
+	const node = "loom-main"
+	base := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
+	item := func(ref, profile string, at time.Time) SnapshotRetentionArchive {
+		return SnapshotRetentionArchive{Archive: directBorgArchiveName(node, ref, backupstrategy.DirectArchiveClassUserData),
+			Ref: ref, NodeID: node, ArchiveClass: backupstrategy.DirectArchiveClassUserData, RecoveryProfile: profile,
+			CreatedAt: at, ManifestSHA256: strings.Repeat("a", 64), Authenticated: true}
+	}
+	legacy := item("history-paired", "", base.AddDate(-3, 0, 0))
+	recent := item(backupstrategy.DirectArchiveCoreRefPrefix+"recent", backupstrategy.RecoveryProfileCoreOnly, base)
+	sameDay := item(backupstrategy.DirectArchiveCoreRefPrefix+"earlier", backupstrategy.RecoveryProfileCoreOnly, base.Add(-time.Hour))
+	oldest := item(backupstrategy.DirectArchiveCoreRefPrefix+"oldest", backupstrategy.RecoveryProfileCoreOnly, base.Add(-2*time.Hour))
+	category := item(backupstrategy.DirectArchiveCategoryCoreRefPrefix+"recent", backupstrategy.RecoveryProfileCoreOnly, base)
+	inventory := []SnapshotRetentionArchive{legacy, recent, sameDay, oldest, category}
+	plan, err := PlanGFSRetention(node, "repo", "repo-id", inventory, base)
+	if err != nil || len(plan.Kept) != 4 || len(plan.Remove) != 1 || plan.Remove[0].Archive != sameDay.Archive ||
+		plan.ArchiveGlob != directArchiveCoreRetentionGlob(node) {
+		t.Fatalf("mixed retention plan = %+v, %v", plan, err)
+	}
+	if err := validateBorgPruneGlobInventory(plan, inventory); err != nil {
+		t.Fatal(err)
+	}
+	categoryOnly := []SnapshotRetentionArchive{legacy, category}
+	categoryPlan, err := PlanGFSRetention(node, "repo", "repo-id", categoryOnly, base)
+	if err != nil || categoryPlan.ArchiveGlob != directArchiveCategoryCoreRetentionGlob(node) ||
+		len(categoryPlan.Kept) != 2 || len(categoryPlan.Remove) != 0 {
+		t.Fatalf("category rotation plan = %+v, %v", categoryPlan, err)
+	}
+	if err := validateBorgPruneGlobInventory(categoryPlan, categoryOnly); err != nil {
+		t.Fatal(err)
+	}
+	disks := item(backupstrategy.DirectArchiveFilesystemRefPrefix+"latest", backupstrategy.RecoveryProfileCoreOnly, base.Add(3*time.Hour))
+	diskEarlier := item(backupstrategy.DirectArchiveFilesystemRefPrefix+"earlier", backupstrategy.RecoveryProfileCoreOnly, base.Add(2*time.Hour))
+	diskOldest := item(backupstrategy.DirectArchiveFilesystemRefPrefix+"oldest", backupstrategy.RecoveryProfileCoreOnly, base.Add(time.Hour))
+	diskInventory := []SnapshotRetentionArchive{legacy, category, recent, disks, diskEarlier, diskOldest}
+	diskPlan, err := PlanGFSRetention(node, "repo", "repo-id", diskInventory, base.Add(4*time.Hour))
+	if err != nil || diskPlan.ArchiveGlob != directArchiveFilesystemRetentionGlob(node) || len(diskPlan.Kept) != 5 ||
+		len(diskPlan.Remove) != 1 || diskPlan.Remove[0].Archive != diskEarlier.Archive {
+		t.Fatalf("two-disk rotation plan = %+v, %v", diskPlan, err)
+	}
+	if err := validateBorgPruneGlobInventory(diskPlan, diskInventory); err != nil {
+		t.Fatal(err)
+	}
+	inventory[2].Authenticated = false
+	if err := validateBorgPruneGlobInventory(plan, inventory); err == nil {
+		t.Fatal("prune glob accepted an unauthenticated Core-looking archive")
+	}
+	inventory[2].Authenticated = true
+	inventory[2].CreatedAt = recent.CreatedAt.Add(time.Nanosecond)
+	if err := validateBorgPruneGlobInventory(plan, inventory); err == nil {
+		t.Fatal("prune glob accepted opposing choices for the same Borg timestamp")
+	}
 }
 
 func TestRoutineBorgWriterCannotDeletePruneOrCompact(t *testing.T) {

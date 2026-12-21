@@ -9,7 +9,7 @@ import (
 )
 
 func TestRealtimeTopicCreateValidatesRetentionModeLocally(t *testing.T) {
-	stdout, stderr, err := executeRootCommand(
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newRealtimeCommand),
 		"--json",
 		"realtime", "topic", "create", "test/topic",
 		"--retention", "retained",
@@ -34,7 +34,7 @@ func TestRealtimeTopicCreateValidatesRetentionModeLocally(t *testing.T) {
 }
 
 func TestRealtimeTopicCreateValidatesDeliveryClassLocally(t *testing.T) {
-	stdout, stderr, err := executeRootCommand(
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newRealtimeCommand),
 		"--json",
 		"realtime", "topic", "create", "test/topic",
 		"--retention", "retain_bounded",
@@ -59,7 +59,7 @@ func TestRealtimeTopicCreateValidatesDeliveryClassLocally(t *testing.T) {
 }
 
 func TestRealtimeTopicCreateHelpListsEnumValues(t *testing.T) {
-	stdout, stderr, err := executeRootCommand("realtime", "topic", "create", "--help")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newRealtimeCommand), "realtime", "topic", "create", "--help")
 	if err != nil {
 		t.Fatalf("realtime topic create --help returned error: %v stderr=%s", err, stderr)
 	}

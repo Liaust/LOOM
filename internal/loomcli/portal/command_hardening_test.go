@@ -157,9 +157,9 @@ func TestCommandParserEdgeCases(t *testing.T) {
 		{input: "$", wantCanonical: "loom", wantTokenCount: 0},
 		{input: "   $ health", wantCanonical: "loom health", wantTokenCount: 1},
 		{input: "$ loom health", wantCanonical: "loom health", wantTokenCount: 1},
-		{input: `$ capability call main@system.status.read '{"include":true}'`, wantCanonical: `loom capability call main@system.status.read {"include":true}`, wantTokenCount: 4},
-		{input: `$ capability call "unterminated`, wantError: "unterminated"},
-		{input: "$ list capabilities", wantCanonical: "loom capabilities list", wantAlias: "list capabilities", wantTokenCount: 2},
+		{input: `$ script run example '{"include":true}'`, wantCanonical: `loom script run example {"include":true}`, wantTokenCount: 4},
+		{input: `$ script run "unterminated`, wantError: "unterminated"},
+		{input: "$ list workers", wantCanonical: "loom workers list", wantAlias: "list workers", wantTokenCount: 2},
 		{input: "$ enter", wantCanonical: "loom enter", wantTokenCount: 1},
 		{input: "$ completion zsh", wantCanonical: "loom completion zsh", wantTokenCount: 2},
 	}
@@ -216,8 +216,6 @@ func TestCommandParserBlocksShellSyntaxShapes(t *testing.T) {
 
 func TestCommandAliasTable(t *testing.T) {
 	tests := map[string]string{
-		"list capabilities":                      "capabilities list",
-		"list providers":                         "providers list",
 		"list workers":                           "workers list",
 		"list objects":                           "object list",
 		"list schedules":                         "schedules list",
@@ -228,8 +226,6 @@ func TestCommandAliasTable(t *testing.T) {
 		"show sync status":                       "sync status",
 		"inspect object obj_1":                   "object inspect obj_1",
 		"inspect worker worker":                  "worker inspect worker",
-		"inspect capability c":                   "capability inspect c",
-		"inspect provider p":                     "provider inspect p",
 		"inspect schedule s":                     "schedule inspect s",
 		"inspect job j":                          "job inspect j",
 		"inspect node n":                         "node inspect n",
@@ -242,10 +238,7 @@ func TestCommandAliasTable(t *testing.T) {
 		"add project facet demo notes --dry-run": "project facet add demo notes --dry-run --backend",
 		"validate main project demo":             "project validate demo --backend",
 		"register main project demo":             "project register demo --backend",
-		"archive project demo":                   "project archive demo --dry-run",
-		"archive project demo --dry-run":         "project archive demo --dry-run",
 		"inspect project archive demo":           "project archive inspect demo",
-		"restore project archive demo":           "project archive restore demo --dry-run",
 		"create project demo":                    "project scaffold demo",
 		"create main project demo":               "project scaffold demo --backend --owner-node main --register",
 		"create support bundle":                  "support bundle create",
@@ -267,7 +260,6 @@ func TestCommandClassifierTable(t *testing.T) {
 		want  CommandClassification
 	}{
 		{"$ health", CommandClassInspect},
-		{"$ capabilities list", CommandClassInspect},
 		{"$ worker run main.worker_selfcheck --once", CommandClassSafeRun},
 		{"$ indexes retry index_1", CommandClassSafeRun},
 		{"$ indexes retry-failed --limit 5", CommandClassSafeRun},
@@ -280,38 +272,39 @@ func TestCommandClassifierTable(t *testing.T) {
 		{"$ mount storage", CommandClassSafeRun},
 		{"$ backup create --production", CommandClassSensitive},
 		{"$ backup restore-drill /tmp/backup", CommandClassSensitive},
-		{"$ capability call main@system.status.read", CommandClassSensitive},
 		{"$ script run script_1", CommandClassSensitive},
 		{"$ object ingest /tmp/file.md", CommandClassSensitive},
 		{"$ direct-event ingest endpoint_1", CommandClassSensitive},
-		{"$ job cancel job_1", CommandClassSensitive},
 		{"$ job acknowledge job_1", CommandClassSensitive},
 		{"$ job archive job_1", CommandClassSensitive},
 		{"$ sync deletion-request approve deletion_request_1", CommandClassSensitive},
 		{"$ sync deletion-request approve deletion_request_1 --dry-run", CommandClassSafeRun},
 		{"$ push lane", CommandClassSensitive},
-		{"$ create project demo", CommandClassSensitive},
-		{"$ create main project demo", CommandClassSensitive},
-		{"$ add facet demo notes", CommandClassSensitive},
-		{"$ add facet demo notes --dry-run", CommandClassSafeRun},
-		{"$ project facet add demo notes --backend", CommandClassSensitive},
-		{"$ project facet add demo notes --backend --dry-run", CommandClassSafeRun},
+		{"$ create project demo", CommandClassBlocked},
+		{"$ create main project demo", CommandClassBlocked},
+		{"$ add facet demo notes", CommandClassBlocked},
+		{"$ add facet demo notes --dry-run", CommandClassBlocked},
+		{"$ project facet add demo notes --backend", CommandClassBlocked},
+		{"$ project facet add demo notes --backend --dry-run", CommandClassBlocked},
 		{"$ validate main project demo", CommandClassInspect},
-		{"$ register main project demo", CommandClassSensitive},
-		{"$ project register demo --backend", CommandClassSensitive},
-		{"$ archive project demo", CommandClassSafeRun},
+		{"$ register main project demo", CommandClassBlocked},
+		{"$ project register demo --backend", CommandClassBlocked},
 		{"$ inspect project archive demo", CommandClassInspect},
-		{"$ restore project archive demo", CommandClassInspect},
 		{"$ integration auth create gmail", CommandClassSensitive},
 		{"$ setup apply --yes", CommandClassDangerous},
 		{"$ bootstrap ssh loom-main --yes", CommandClassDangerous},
 		{"$ update apply --yes", CommandClassDangerous},
 		{"$ update rollback --yes", CommandClassDangerous},
-		{"$ project archive gmail-automation --dry-run", CommandClassSafeRun},
-		{"$ project archive gmail-automation", CommandClassDangerous},
+		{"$ project archive gmail-automation --dry-run", CommandClassBlocked},
+		{"$ project archive gmail-automation", CommandClassBlocked},
 		{"$ project archive inspect gmail-automation", CommandClassInspect},
-		{"$ project archive restore gmail-automation --dry-run", CommandClassInspect},
+		{"$ project archive restore gmail-automation --dry-run", CommandClassBlocked},
 		{"$ project archive migrate-runtime gmail-automation --dry-run", CommandClassInspect},
+		{"$ project archive restore recover demo op --plan-digest digest --yes", CommandClassSensitive},
+		{"$ storage workspace plan topic id topic-one", CommandClassBlocked},
+		{"$ storage workspace restore-apply plan.json", CommandClassBlocked},
+		{"$ storage workspace inspect op", CommandClassInspect},
+		{"$ storage workspace recover op --plan-digest digest --yes", CommandClassSensitive},
 		{"$ backup contracts list", CommandClassInspect},
 		{"$ backup contracts status", CommandClassInspect},
 		{"$ backup contracts inspect field-data", CommandClassInspect},
@@ -338,7 +331,6 @@ func TestCommandClassifierTable(t *testing.T) {
 		{"$ integration disable gmail", CommandClassDangerous},
 		{"$ integration auth revoke gmail", CommandClassDangerous},
 		{"$ schedule disable sched", CommandClassDangerous},
-		{"$ provider-advertisement approve ad", CommandClassDangerous},
 		{"$ enter", CommandClassBlocked},
 		{"$ completion zsh", CommandClassBlocked},
 	}
@@ -369,19 +361,35 @@ func TestLaneRepairEffectDescribesCurrentCustodyWorkflow(t *testing.T) {
 	}
 }
 
+func TestArchiveCommandCompletionOnlyOffersSavedOperations(t *testing.T) {
+	for _, entry := range []struct {
+		input string
+		want  []string
+	}{
+		{"$ storage workspace ", []string{"inspect", "recover"}},
+		{"$ project archive restore ", []string{"recover"}},
+		{"$ project archive recover demo op --", []string{"--plan-digest", "--yes"}},
+	} {
+		found := map[string]bool{}
+		for _, suggestion := range CompleteCommand(t.Context(), nil, "", entry.input, len(entry.input)) {
+			found[suggestion.Label] = true
+		}
+		for _, want := range entry.want {
+			if !found[want] {
+				t.Fatalf("%q missing %q in %v", entry.input, want, found)
+			}
+		}
+		for _, retired := range []string{"plan", "apply", "restore-plan", "restore-apply", "--skip-storage-archive", "--dry-run"} {
+			if found[retired] {
+				t.Fatalf("%q suggests retired %q", entry.input, retired)
+			}
+		}
+	}
+}
+
 func TestCommandCompletionRankingAndFiltering(t *testing.T) {
 	client := newFakePortalClient()
 	ctx := context.Background()
-	capabilityRoots := CompleteCommand(ctx, client, "corr_test", "$ cap", len("$ cap"))
-	if !hasCommandSuggestion(capabilityRoots, "capabilities") {
-		t.Fatal("missing capabilities completion")
-	}
-	if len(capabilityRoots) < 2 || capabilityRoots[0].Kind != "command" || capabilityRoots[1].Kind != "command" {
-		t.Fatalf("short capability prefix should prefer canonical command roots: %#v", capabilityRoots)
-	}
-	if suggestions := CompleteCommand(ctx, client, "corr_test", "$ capabilities ", len("$ capabilities ")); !hasCommandSuggestion(suggestions, "list") || !hasCommandSuggestion(suggestions, "search") {
-		t.Fatalf("missing capabilities subcommands: %#v", suggestions)
-	}
 	if suggestions := CompleteCommand(ctx, client, "corr_test", "$ storage ", len("$ storage ")); !hasCommandSuggestion(suggestions, "export") || !hasCommandSuggestion(suggestions, "mount-policy") {
 		t.Fatalf("missing storage subcommands: %#v", suggestions)
 	} else if hasCommandSuggestion(suggestions, "--json") {
@@ -450,11 +458,10 @@ func TestCommandCompletionRankingAndFiltering(t *testing.T) {
 	if suggestions := CompleteCommand(ctx, client, "corr_test", "$ worker run main.worker_selfcheck --", len("$ worker run main.worker_selfcheck --")); !hasCommandSuggestion(suggestions, "--once") || !hasCommandSuggestion(suggestions, "--idempotency-key") {
 		t.Fatalf("missing worker flags: %#v", suggestions)
 	}
-	if suggestions := CompleteCommand(ctx, client, "corr_test", "$ project facet add portal-project notes --", len("$ project facet add portal-project notes --")); !hasCommandSuggestion(suggestions, "--backend") || !hasCommandSuggestion(suggestions, "--dry-run") || !hasCommandSuggestion(suggestions, "--force") || !hasCommandSuggestion(suggestions, "--no-register") {
-		t.Fatalf("missing project facet add flags: %#v", suggestions)
-	}
-	if suggestions := CompleteCommand(ctx, client, "corr_test", "$ project register portal-project --", len("$ project register portal-project --")); !hasCommandSuggestion(suggestions, "--backend") || !hasCommandSuggestion(suggestions, "--idempotency-key") {
-		t.Fatalf("missing project register flags: %#v", suggestions)
+	for _, retired := range []string{"create", "scaffold", "register", "facet", "activate", "deactivate", "apply-watch-policy"} {
+		if suggestions := CompleteCommand(ctx, client, "corr_test", "$ project ", len("$ project ")); hasCommandSuggestion(suggestions, retired) {
+			t.Fatalf("completion exposed retired %s: %#v", retired, suggestions)
+		}
 	}
 	if suggestions := CompleteCommand(ctx, client, "corr_test", "$ project ", len("$ project ")); !hasCommandSuggestion(suggestions, "repos") {
 		t.Fatalf("missing project repos completion: %#v", suggestions)
@@ -464,12 +471,6 @@ func TestCommandCompletionRankingAndFiltering(t *testing.T) {
 	}
 	if suggestions := CompleteCommand(ctx, client, "corr_test", "$ project repos status portal-project --", len("$ project repos status portal-project --")); !hasCommandSuggestion(suggestions, "--limit") || !hasCommandSuggestion(suggestions, "--after") {
 		t.Fatalf("missing project repos pagination flags: %#v", suggestions)
-	}
-	if suggestions := CompleteCommand(ctx, client, "corr_test", "$ project scaffold demo --", len("$ project scaffold demo --")); !hasCommandSuggestion(suggestions, "--backend") {
-		t.Fatalf("missing project scaffold flags: %#v", suggestions)
-	}
-	if suggestions := CompleteCommand(ctx, client, "corr_test", "$ project scaffold demo --r", len("$ project scaffold demo --r")); !hasCommandSuggestion(suggestions, "--register") {
-		t.Fatalf("missing project scaffold register flag: %#v", suggestions)
 	}
 	if suggestions := CompleteCommand(ctx, client, "corr_test", "$ support ", len("$ support ")); !hasCommandSuggestion(suggestions, "bundle") {
 		t.Fatalf("missing support subcommand completion: %#v", suggestions)
@@ -487,9 +488,6 @@ func TestCommandCompletionRankingAndFiltering(t *testing.T) {
 	if len(workerSuggestions) == 0 || workerSuggestions[0].Kind != "worker" {
 		t.Fatalf("specific worker prefix should rank live worker refs first: %#v", workerSuggestions)
 	}
-	if !hasCommandSuggestion(CompleteCommand(ctx, client, "corr_test", "$ capability inspect main@system", len("$ capability inspect main@system")), "main@system.status.read") {
-		t.Fatal("missing live capability completion")
-	}
 	if !hasCommandSuggestion(CompleteCommand(ctx, client, "corr_test", "$ project validate portal", len("$ project validate portal")), "portal-project") {
 		t.Fatal("missing live project completion")
 	}
@@ -497,18 +495,11 @@ func TestCommandCompletionRankingAndFiltering(t *testing.T) {
 		input string
 		want  string
 	}{
-		{input: "$ add", want: "add facet"},
-		{input: "$ add main", want: "add main facet"},
 		{input: "$ validate", want: "validate main project"},
-		{input: "$ register", want: "register main project"},
-		{input: "$ archive", want: "archive project"},
 		{input: "$ inspect project", want: "inspect project archive"},
-		{input: "$ restore", want: "restore project archive"},
 		{input: "$ push", want: "push lane"},
 		{input: "$ mount", want: "mount storage"},
 		{input: "$ cloud", want: "cloud"},
-		{input: "$ create", want: "create project"},
-		{input: "$ create main", want: "create main project"},
 	} {
 		if suggestions := CompleteCommand(ctx, client, "corr_test", tc.input, len(tc.input)); !hasCommandSuggestion(suggestions, tc.want) {
 			t.Fatalf("missing %q alias for %q: %#v", tc.want, tc.input, suggestions)
@@ -543,15 +534,13 @@ func TestCommandCompletionRankingAndFiltering(t *testing.T) {
 		{input: "$ database compact --dry-run=false --confirm", canonical: "loom database compact --dry-run=false --confirm", class: CommandClassDangerous},
 		{input: "$ database compact --plan /tmp/plan.json --confirm", canonical: "loom database compact --plan /tmp/plan.json --confirm", class: CommandClassDangerous},
 		{input: "$ mount storage", canonical: "loom storage mount-policy enable --local --repair", class: CommandClassSafeRun},
-		{input: "$ create project demo", canonical: "loom project scaffold demo", class: CommandClassSensitive},
-		{input: "$ create main project demo", canonical: "loom project scaffold demo --backend --owner-node main --register", class: CommandClassSensitive},
-		{input: "$ add facet demo notes", canonical: "loom project facet add demo notes --backend", class: CommandClassSensitive},
-		{input: "$ add facet demo notes --dry-run", canonical: "loom project facet add demo notes --dry-run --backend", class: CommandClassSafeRun},
+		{input: "$ create project demo", canonical: "loom project scaffold demo", class: CommandClassBlocked},
+		{input: "$ create main project demo", canonical: "loom project scaffold demo --backend --owner-node main --register", class: CommandClassBlocked},
+		{input: "$ add facet demo notes", canonical: "loom project facet add demo notes --backend", class: CommandClassBlocked},
+		{input: "$ add facet demo notes --dry-run", canonical: "loom project facet add demo notes --dry-run --backend", class: CommandClassBlocked},
 		{input: "$ validate main project demo", canonical: "loom project validate demo --backend", class: CommandClassInspect},
-		{input: "$ register main project demo", canonical: "loom project register demo --backend", class: CommandClassSensitive},
-		{input: "$ archive project demo", canonical: "loom project archive demo --dry-run", class: CommandClassSafeRun},
+		{input: "$ register main project demo", canonical: "loom project register demo --backend", class: CommandClassBlocked},
 		{input: "$ inspect project archive demo", canonical: "loom project archive inspect demo", class: CommandClassInspect},
-		{input: "$ restore project archive demo", canonical: "loom project archive restore demo --dry-run", class: CommandClassInspect},
 	} {
 		preview := BuildCommandPreview(tc.input)
 		if preview.CanonicalCommand != tc.canonical || preview.Classification != tc.class {

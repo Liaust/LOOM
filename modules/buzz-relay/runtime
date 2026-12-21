@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Sourced by the two unprivileged services. Never use a user's Podman store,
+# containers, hooks, network definitions or registry credentials.
+set -euo pipefail
+umask 077
+[[ $EUID != 0 && $STATE_DIRECTORY == /var/lib/loom-buzz-v2 && $RUNTIME_DIRECTORY == /run/loom-buzz-v2 ]]
+[[ $HOME == "$STATE_DIRECTORY/home" && $XDG_RUNTIME_DIR == "$RUNTIME_DIRECTORY" ]]
+[[ $(stat -c '%u:%a:%F' "$STATE_DIRECTORY") == "$EUID:700:directory" ]]
+export TMPDIR="$STATE_DIRECTORY/download"
+mkdir -p "$HOME/.config/containers" "$TMPDIR" "$RUNTIME_DIRECTORY/hooks"
+binary=(/nix/store/*-podman-5.8.8/bin/podman)
+[[ ${#binary[@]} == 1 && -x $binary ]]
+export PATH="$PATH:${binary%/bin/podman}/libexec/podman"
+args=(--storage-driver=overlay --root="$STATE_DIRECTORY/overlay" --runroot="$RUNTIME_DIRECTORY/layers"
+      --tmpdir="$RUNTIME_DIRECTORY/tmp" --hooks-dir="$RUNTIME_DIRECTORY/hooks"
+      --events-backend=file --cgroup-manager=cgroupfs)
+pod() { "$binary" "${args[@]}" "$@"; }
+image() { jq -er --arg key "$1" '.[$key]' images.json; }
+[[ $(pod info --format '{{.Host.Security.Rootless}} {{.Store.GraphDriverName}} {{.Store.GraphRoot}} {{.Store.RunRoot}}') == \
+  "true overlay $STATE_DIRECTORY/overlay $RUNTIME_DIRECTORY/layers" ]]
+prior=$(pod ps --all --quiet)
+[[ -z $prior ]] || { echo 'Prior container state requires reconciliation' >&2; exit 1; }
+for key in relay postgres redis silo mc; do
+  ref=$(image "$key")
+  [[ $ref =~ ^(ghcr.io/block/buzz|docker.io/library/(postgres|redis)|docker.io/pgsty/(mc|silo))@sha256:[a-f0-9]{64}$ ]]
+done
+
+check_image() {
+  local ref=$1
+  [[ $(pod image inspect "$ref" --format '{{.Digest}} {{.Os}} {{.Architecture}}') == "${ref#*@} linux amd64" ]]
+}

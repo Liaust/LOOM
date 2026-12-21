@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"loom.local/loom/internal/backup"
+	"loom.local/loom/internal/backupstrategy"
 	loomerrors "loom.local/loom/internal/errors"
 	"loom.local/loom/internal/restoreauthority"
 )
@@ -39,6 +40,7 @@ type CloudRestoreDrillInput struct {
 	TargetDatabase           string
 	ActiveDatabase           string
 	Owner                    string
+	MigrationsDir            string `json:"-"`
 	ProvenanceDatabaseURL    string `json:"-"`
 	ProvenanceTargetDatabase string
 	ProvenanceActiveDatabase string
@@ -47,9 +49,10 @@ type CloudRestoreDrillInput struct {
 	DryRun                   bool
 	Runner                   backup.CommandRunner                      `json:"-"`
 	RestoreAuthority         restoreauthority.RestoreDatabaseAuthority `json:"-"`
-	// ProvenanceRestore must perform an independent disposable provenance
-	// restore. Its absence prevents a direct archive from being reported as a
-	// successful strict restore.
+	KnowledgeDatabaseURL     string                                    `json:"-"`
+	KnowledgeRestore         backup.DirectArchiveRecoveryStep          `json:"-"`
+	// ProvenanceRestore performs the independent disposable restore required
+	// by a paired archive.
 	ProvenanceRestore backup.DirectArchiveRecoveryStep `json:"-"`
 	Now               func() time.Time                 `json:"-"`
 }
@@ -69,6 +72,7 @@ type CloudRestoreDrillResult struct {
 	DirectResult   *backup.DirectArchiveRestoreDrillResult `json:"direct_result,omitempty"`
 	StagingDir     string                                  `json:"staging_dir"`
 	FailureReceipt string                                  `json:"failure_receipt,omitempty"`
+	RestoreProof   *RestoreProof                           `json:"restore_proof,omitempty"`
 }
 
 // RestoreFailureReceipt is bounded failure evidence. It deliberately contains
@@ -188,7 +192,7 @@ func RestoreDrill(ctx context.Context, input CloudRestoreDrillInput) (CloudResto
 			result.Status = plan.Status
 			return result, nil
 		}
-		if directInput.ProvenanceRestore == nil {
+		if fetch.RecoveryProfile == "" && directInput.ProvenanceRestore == nil {
 			directInput.ProvenanceRestore = backup.NewProvenanceDirectArchiveRecoveryStep(backup.ProvenanceDirectArchiveRecoveryConfig{
 				SourceDatabase: input.ProvenanceActiveDatabase,
 				TargetDatabase: input.ProvenanceTargetDatabase,
@@ -219,6 +223,12 @@ func RestoreDrill(ctx context.Context, input CloudRestoreDrillInput) (CloudResto
 		}
 		result.DirectResult = &restored
 		result.Status = restored.Status
+		if proof := SummarizeRestoreProof(result, ref); proof.Status == RestoreProofRestored {
+			result.RestoreProof = &proof
+			if backupstrategy.IsFilesystemArchive(restored.Plan.ArchiveRef) {
+				recordVerifiedFilesystemRestore(cfg, restored)
+			}
+		}
 		return result, nil
 	}
 	restoreInput := backup.RestoreDrillInput{
@@ -271,7 +281,8 @@ func restoreFailureEvidence(fetch SnapshotFetchResult, restored backup.DirectArc
 		targetDatabase = authorityErr.Result.Database
 		summary = fmt.Sprintf("Strict restore authority failed at the %s stage.", authorityErr.Stage)
 	} else {
-		if restored.OperationalRecovery.Status == "succeeded" {
+		if restored.OperationalRecovery.Status == "succeeded" && restored.Plan.RecoveryProfile == "" &&
+			(restored.Plan.KnowledgeDumpSHA256 == "" || restored.KnowledgeRecovery.Status == "succeeded") {
 			targetClass = restoreauthority.KindProvenance
 			targetDatabase = strings.TrimSpace(input.ProvenanceTargetDatabase)
 			if targetDatabase == "" {
@@ -281,6 +292,9 @@ func restoreFailureEvidence(fetch SnapshotFetchResult, restored backup.DirectArc
 		var coded *loomerrors.Error
 		if errors.As(cause, &coded) {
 			loomCode, domain, summary = coded.Code, coded.Domain, coded.Summary
+			if coded.Code == "backup.knowledge_restore_failed" || coded.Code == "backup.knowledge_restore_required" {
+				stage, failureCode = "knowledge_restore", "knowledge_restore_failed"
+			}
 		}
 	}
 
@@ -610,12 +624,15 @@ var restoreFailureDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func directArchiveRestoreDrillInput(fetch SnapshotFetchResult, input CloudRestoreDrillInput, staging string) backup.DirectArchiveRestoreDrillInput {
 	return backup.DirectArchiveRestoreDrillInput{
-		ArchiveRoot: staging, ExpectedManifestSHA256: fetch.DirectArchiveManifestSHA256,
+		KnowledgeRestore:     input.KnowledgeRestore,
+		KnowledgeDatabaseURL: firstNonEmpty(input.KnowledgeDatabaseURL, os.Getenv("LOOM_KNOWLEDGE_RESTORE_DB_URL")),
+		ArchiveRoot:          staging, ExpectedManifestSHA256: fetch.DirectArchiveManifestSHA256,
 		ExpectedRepository: fetch.Repository, ExpectedArchive: fetch.Archive,
 		V2UserSymlinkTargets: cloneV2UserSymlinkTargets(fetch.V2UserSymlinkTargets),
 		OperationalTarget:    input.TargetDatabase, ActiveDatabase: input.ActiveDatabase,
 		Owner: input.Owner, KeepOperationalDatabase: input.KeepDatabase,
-		Runner: input.Runner, Authority: input.RestoreAuthority,
+		MigrationsDir: input.MigrationsDir,
+		Runner:        input.Runner, Authority: input.RestoreAuthority,
 		ProvenanceRestore: input.ProvenanceRestore, Now: input.Now,
 	}
 }

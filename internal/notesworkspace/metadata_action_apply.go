@@ -2,7 +2,6 @@ package notesworkspace
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 
@@ -101,13 +100,10 @@ func applyMetadataAction(ctx context.Context, store Store, src Source, op Operat
 			return op, err
 		}
 		defer target.Close()
-		if other, e := store.FileAt(ctx, op.File.CollectionID, pathKey(op.Request.DestinationPath)); e == nil && other.ID != op.File.ID {
-			if op.PathStage != "" {
-				return op, ErrPathBusy
+		if op.PathStage != "" {
+			if err := checkRenameBinding(ctx, store, &op, nil, ""); err != nil {
+				return op, err
 			}
-			return pathConflict(ctx, store, op, "destination has an active file binding", nil, false)
-		} else if e != nil && !errors.Is(e, sql.ErrNoRows) {
-			return op, e
 		}
 	}
 	expected := *op.Base.MetadataAction
@@ -139,14 +135,17 @@ func applyMetadataAction(ctx context.Context, store Store, src Source, op Operat
 			} else if !errors.Is(e, unix.ENOENT) {
 				return op, e
 			}
+			op.DestinationKey = pathKey(op.Request.DestinationPath)
+			if err := checkRenameBinding(ctx, store, &op, target, targetName); errors.Is(err, errDestinationBinding) {
+				return pathConflict(ctx, store, op, err.Error(), nil, false)
+			} else if err != nil {
+				return op, err
+			}
 		}
 		op.PathStage = "prepared"
 		op.Journal = ".loom-notes-" + identity(op.Request.OperationID)
 		physical := expected.inode()
 		op.MoveIdentity = &physical
-		if target != nil {
-			op.DestinationKey = pathKey(op.Request.DestinationPath)
-		}
 		if e = store.SaveOperation(ctx, op); e != nil {
 			return op, e
 		}

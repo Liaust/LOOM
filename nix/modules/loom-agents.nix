@@ -76,7 +76,7 @@ let
     text = builtins.readFile ../files/agents-pass-session-ensure.sh;
   };
 in {
-  imports = [ ./loom-morathustra.nix ];
+  imports = [ ./loom-morathustra.nix ./loom-agent-onepassword.nix ];
   options.loom.agents = {
     enable = lib.mkEnableOption "the shared LOOM agents account and access environment";
     protonPassPackage = lib.mkOption {
@@ -155,24 +155,122 @@ in {
           -exec ${pkgs.acl}/bin/setfacl -m u:agents:rw- '{}' +
       }
 
-      grant_agent_read_only() {
-        root="$1"
-        if [ -L "$root" ]; then
-          echo "LOOM agent-visible root must not be a symlink: $root" >&2
-          exit 1
-        fi
-        if [ ! -d "$root" ]; then
-          return
-        fi
+      walk_agent_read_only() {
+        local root="$1"
+        ${pkgs.findutils}/bin/find -P "$root" -xdev \
+          \( -path ${lib.escapeShellArg cloudKeysRoot} -o -path ${lib.escapeShellArg backupEvidenceRoot} -o ${privateExecutionPrune} -o -path ${lib.escapeShellArg morathustraRecoveryRoot} -o -path ${lib.escapeShellArg minaRecoveryRoot} -o -path ${lib.escapeShellArg nodeAgentQuiescenceRoot} -o -path ${lib.escapeShellArg nodeAgentApplicationResultsRoot} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/topics"} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/projects"} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/library"} -o ${retainedContentPrune} \) \
+          -prune -o \( \
+            -type d -exec ${pkgs.acl}/bin/setfacl -m u:agents:r-x,d:u:agents:r-x '{}' + \
+            -o ! -type d ! -type l -exec ${pkgs.acl}/bin/setfacl -m u:agents:r-- '{}' + \
+          \)
+      }
 
-        ${pkgs.findutils}/bin/find -P "$root" -xdev \
-          \( -path ${lib.escapeShellArg cloudKeysRoot} -o -path ${lib.escapeShellArg backupEvidenceRoot} -o ${privateExecutionPrune} -o -path ${lib.escapeShellArg morathustraRecoveryRoot} -o -path ${lib.escapeShellArg minaRecoveryRoot} -o -path ${lib.escapeShellArg nodeAgentQuiescenceRoot} -o -path ${lib.escapeShellArg nodeAgentApplicationResultsRoot} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/topics"} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/projects"} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/library"} -o ${retainedContentPrune} \) \
-          -prune -o -type d \
-          -exec ${pkgs.acl}/bin/setfacl -m u:agents:r-x,d:u:agents:r-x '{}' +
-        ${pkgs.findutils}/bin/find -P "$root" -xdev \
-          \( -path ${lib.escapeShellArg cloudKeysRoot} -o -path ${lib.escapeShellArg backupEvidenceRoot} -o ${privateExecutionPrune} -o -path ${lib.escapeShellArg morathustraRecoveryRoot} -o -path ${lib.escapeShellArg minaRecoveryRoot} -o -path ${lib.escapeShellArg nodeAgentQuiescenceRoot} -o -path ${lib.escapeShellArg nodeAgentApplicationResultsRoot} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/topics"} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/projects"} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/library"} -o ${retainedContentPrune} \) \
-          -prune -o ! -type d ! -type l \
-          -exec ${pkgs.acl}/bin/setfacl -m u:agents:r-- '{}' +
+      agent_read_grant_identity() {
+        local root="$1" boot_id namespace mount_id mounts inode filesystem principal actor digest
+        [ "$(${pkgs.coreutils}/bin/readlink -e -- "$root")" = "$root" ] || return 1
+        IFS= read -r boot_id < /proc/sys/kernel/random/boot_id || return 1
+        [[ "$boot_id" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 1
+        namespace="$(${pkgs.coreutils}/bin/readlink -- /proc/self/ns/mnt)" || return 1
+        principal="$(${pkgs.coreutils}/bin/id agents)" || return 1
+        actor="$(${pkgs.coreutils}/bin/id)" || return 1
+        # Identify the mount through the opened root. Include nested mounts,
+        # since a same-device bind can join the physical find walk.
+        {
+          mount_id="$(${pkgs.gawk}/bin/awk '$1 == "mnt_id:" && $2 ~ /^[0-9]+$/ { print $2; found = 1 } END { if (!found) exit 1 }' /proc/self/fdinfo/8)" || return 1
+          inode="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i:%u:%g' -- /proc/self/fd/8)" || return 1
+          filesystem="$(${pkgs.coreutils}/bin/stat -f -c %i -- /proc/self/fd/8)" || return 1
+          mounts="$(${pkgs.gawk}/bin/awk -v id="$mount_id" -v prefix="$root/" '
+            $1 == id { found = 1; print; next }
+            index($5, prefix) == 1 { print }
+            END { if (!found) exit 1 }
+          ' /proc/self/mountinfo)" || return 1
+        } 8< "$root" || return 1
+
+        # The rendered walk includes the current prunes, grants and immutable
+        # tool paths. Unrelated Nix generation changes need no new walk.
+        digest="$(
+          set -o pipefail
+          {
+            declare -f walk_agent_read_only agent_read_grant_identity agent_read_grant_root_ok grant_agent_read_only || exit 1
+            printf '%s\0' "$root" "$boot_id" "$namespace" "$mounts" "$inode" "$filesystem" "$principal" "$actor" "$BASH"
+          } | ${pkgs.coreutils}/bin/sha256sum
+        )" || return 1
+        digest="''${digest%% *}"
+        [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+        printf '%s\n' "$digest"
+      }
+
+      agent_read_grant_root_ok() {
+        local root="$1" uid="$2"
+        (
+          set -o pipefail
+          # A restrictive mask adds an effective-permissions comment, so
+          # only the exact, fully effective access and default lines match.
+          ${pkgs.acl}/bin/getfacl -cpn -- "$root" | \
+            ${pkgs.gawk}/bin/awk -v entry="user:$uid:r-x" '
+              $0 == entry { access++ }
+              $0 == "default:" entry { inherited++ }
+              END { exit !(access == 1 && inherited == 1) }
+            '
+        )
+      }
+
+      grant_agent_read_only() {
+        local root="$1" receipt_dir=/run/loom-agent-read-grants receipt
+        case "$root" in
+          /srv/loom/storage) receipt="$receipt_dir/storage" ;;
+          /var/lib/loom) receipt="$receipt_dir/state" ;;
+          *) echo "LOOM agent-visible root is not configured: $root" >&2; return 1 ;;
+        esac
+
+        if [ ! -d "$receipt_dir" ]; then
+          ${pkgs.coreutils}/bin/mkdir -m 0700 -- "$receipt_dir" || [ -d "$receipt_dir" ] || return 1
+        fi
+        if [ "$EUID" -ne 0 ] || [ -L "$receipt_dir" ] || \
+           [ "$(${pkgs.coreutils}/bin/readlink -e -- "$receipt_dir")" != "$receipt_dir" ] || \
+           [ "$(${pkgs.coreutils}/bin/stat -c '%u:%a' -- "$receipt_dir")" != "0:700" ]; then
+          echo "LOOM agent read-grant receipt directory custody is invalid" >&2
+          return 1
+        fi
+        (
+          ${pkgs.util-linux}/bin/flock -x 9 || exit 1
+          if [ ! -L "$root" ] && [ ! -e "$root" ]; then
+            ${pkgs.coreutils}/bin/rm -f -- "$receipt"
+            exit "$?"
+          fi
+          if [ -L "$root" ] || [ ! -d "$root" ] || \
+             [ "$(${pkgs.coreutils}/bin/readlink -e -- "$root")" != "$root" ]; then
+            ${pkgs.coreutils}/bin/rm -f -- "$receipt" || exit 1
+            echo "LOOM agent-visible root must be a real canonical directory: $root" >&2
+            exit 1
+          fi
+
+          identity="$(agent_read_grant_identity "$root")" || identity=
+          uid="$(${pkgs.coreutils}/bin/id -u agents)" || uid=
+          if [ -n "$identity" ] && [ -n "$uid" ] && [ ! -L "$receipt" ] && [ -f "$receipt" ] && \
+             [ "$(${pkgs.coreutils}/bin/stat -c '%u:%a:%h:%s' -- "$receipt")" = "0:600:1:65" ] && \
+             IFS= read -r recorded < "$receipt" && [ "$recorded" = "$identity" ] && \
+             agent_read_grant_root_ok "$root" "$uid" && \
+             [ "$(agent_read_grant_identity "$root")" = "$identity" ]; then
+            exit 0
+          fi
+
+          ${pkgs.coreutils}/bin/rm -f -- "$receipt" || exit 1
+          walk_agent_read_only "$root" || exit "$?"
+          [ -n "$identity" ] && [ -n "$uid" ] || exit 0
+          if [ "$(agent_read_grant_identity "$root")" != "$identity" ]; then
+            echo "LOOM agent-visible root identity changed during read grant: $root" >&2
+            exit 1
+          fi
+          # Any unverified root (including a pruned root) remains uncached.
+          agent_read_grant_root_ok "$root" "$uid" || exit 0
+          umask 077
+          temporary="$(${pkgs.coreutils}/bin/mktemp -- "$receipt.XXXXXX")" || exit 1
+          trap '${pkgs.coreutils}/bin/rm -f -- "$temporary"' EXIT
+          printf '%s\n' "$identity" > "$temporary" || exit 1
+          ${pkgs.coreutils}/bin/mv -fT -- "$temporary" "$receipt" || exit 1
+          trap - EXIT
+        ) 9< "$receipt_dir"
       }
 
       protect_workspace_archive_categories() {

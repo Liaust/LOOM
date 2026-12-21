@@ -113,7 +113,7 @@ func TestSearchCandidateNaturalQuestionRelevanceAndScopesPostgres(t *testing.T) 
 func TestSearchCandidateLiteralRoutesPostgres(t *testing.T) {
 	f := notesArchiveTestFixture(t)
 	long := strings.Repeat("x", 2100)
-	seedNotesArchiveSibling(t, f.s, f.root, "neighbour/literal.md", "# Lab identifiers\nOnly marker not_a_secret has a 50% reference. A naive literal underscores report. The co instrument works. Reference https://example.org/records/10369330688/details.")
+	seedNotesArchiveSibling(t, f.s, f.root, "neighbour/literal.md", "# Lab identifiers\nOnly marker not_a_secret has a 50% reference. A naive literal underscores report. The co instrument works. Reference https://example.org/records/90000000013/details.")
 	seedNotesArchiveSibling(t, f.s, f.root, "neighbour/decoy.md", "# Lab decoy\nA secret is not the same as the exact identifier. A 50 reference without punctuation is different.")
 	seedNotesArchiveSibling(t, f.s, f.root, "neighbour/oversize-a.md", long+"a")
 	seedNotesArchiveSibling(t, f.s, f.root, "neighbour/oversize-b.md", long+"b")
@@ -124,7 +124,7 @@ func TestSearchCandidateLiteralRoutesPostgres(t *testing.T) {
  WHERE notes_object_id IN (SELECT knowledge_object_id FROM knowledge.knowledge_objects WHERE relative_path='neighbour/literal.md')`); err != nil {
 		t.Fatal(err)
 	}
-	for _, query := range []string{"not_a_secret", `"50% reference"`, `"10369330688"`, "co", "nderscores"} {
+	for _, query := range []string{"not_a_secret", `"50% reference"`, `"90000000013"`, "co", "nderscores"} {
 		out, err := f.s.SearchNotes(t.Context(), NotesSearchInput{Query: query, Path: "neighbour/", Mode: NotesSearchModeLexical, Limit: 10})
 		found := false
 		for _, hit := range out.Results {

@@ -10,7 +10,8 @@ export class ContextMenu {
     });
   }
   close(restore=true){this.container.hidden=true;if(restore&&this.previous?.isConnected)this.previous.focus({preventScroll:true});}
-  show(actions,position){
+  show(actions,position,{label='File actions'}={}){
+    this.container.setAttribute('aria-label',label);
     this.previous=document.activeElement;this.container.replaceChildren();
     for(const action of actions){if(action.separator){this.container.append(document.createElement('hr'));continue;}
       const button=document.createElement('button');button.type='button';button.setAttribute('role','menuitem');button.append(this.icon(action.icon||'file'),document.createTextNode(action.label));if(action.danger)button.classList.add('danger');

@@ -492,8 +492,8 @@ type DeclarationStatus struct {
 	ObservedAt    string                                    `json:"observed_at"`
 }
 
-// A compact, source-declared context alongside technical readiness. Detailed
-// captured evidence belongs to the project Provenance snapshot, not this view.
+// Current source-declared context alongside technical readiness. The status
+// route can return either compact summaries or the owner's bounded excerpts.
 type DeclarationDevelopmentContext struct {
 	TruncatedFields []string                      `json:"truncated_fields,omitempty"`
 	Conversations   *DeclarationConversationIndex `json:"conversations,omitempty"`

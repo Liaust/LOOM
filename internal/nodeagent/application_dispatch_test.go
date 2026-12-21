@@ -2,19 +2,19 @@ package nodeagent
 
 import (
 	"encoding/json"
-	"loom.local/loom/internal/capabilities"
-	"loom.local/loom/internal/routing"
-	"loom.local/loom/internal/serviceregistry"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"loom.local/loom/internal/routing"
+	"loom.local/loom/internal/serviceregistry"
 )
 
-func TestApplicationDispatchExactAddressAndGrants(t *testing.T) {
+func TestApplicationDispatchExactAddress(t *testing.T) {
 	cfg := Config{NodeKey: "fixture"}
 	base := "workspace/fixture@system"
-	for _, op := range []string{"inspect", "apply", "retire", "prerequisites"} {
+	for _, op := range []string{"inspect", "retire", "prerequisites"} {
 		d := routing.RemoteDispatchPayload{ProviderAddress: base, CapabilityAddress: base + ".project.application." + op, Operation: "capability:" + base + ".project.application." + op}
 		if applicationDispatchOperation(cfg, d) != op {
 			t.Fatal("exact endpoint rejected")
@@ -24,18 +24,19 @@ func TestApplicationDispatchExactAddressAndGrants(t *testing.T) {
 			t.Fatal("other provider accepted")
 		}
 	}
-	caps := applicationCapabilities(base)
-	for _, c := range caps {
-		want := 5
-		if c.EndpointName == "project.application.inspect" || c.EndpointName == "project.application.prerequisites" {
-			want = 1
+}
+
+func TestRetiredApplicationDispatchRejectsBeforeHelper(t *testing.T) {
+	cfg := Config{NodeKey: "fixture"}
+	base := "workspace/fixture@system"
+	for _, op := range []string{"apply", "browse", "action"} {
+		address := base + ".project.application." + op
+		d := routing.RemoteDispatchPayload{ProviderAddress: base, CapabilityAddress: address, Operation: address}
+		if applicationDispatchOperation(cfg, d) != op {
+			t.Fatalf("%s must still enter the durable dispatch receipt path", op)
 		}
-		if c.ExecutionAuthorizationLevel != want {
-			t.Fatal("incorrect grant level")
-		}
-		var marker map[string]any
-		if json.Unmarshal(c.ManifestJSON, &marker) != nil || marker["explicit_authorization"] != true {
-			t.Fatal("missing exact marker")
+		if _, err := executeApplicationDispatch(t.Context(), cfg, State{}, Store{}, d); err == nil || err.Error() != "application.provisioning.retired" {
+			t.Fatalf("%s: %v", op, err)
 		}
 	}
 }
@@ -73,19 +74,5 @@ func TestApplicationPrerequisiteDispatchRejectsBeforeHelper(t *testing.T) {
 				t.Fatal("created application/runtime state")
 			}
 		})
-	}
-	for _, c := range applicationCapabilities(base) {
-		if c.EndpointName != "project.application.prerequisites" {
-			continue
-		}
-		if c.Form != capabilities.CapabilityFormQuery || c.RiskLevel != capabilities.RiskLevelLow || c.ExecutionAuthorizationLevel != 1 {
-			t.Fatal("wrong advertisement")
-		}
-		if !strings.Contains(string(c.InputSchemaJSON), serviceregistry.ApplicationPrerequisiteSchema) || strings.Contains(string(c.InputSchemaJSON), "operation_token") {
-			t.Fatal("runtime request substituted")
-		}
-		if string(c.SideEffectsJSON) != `{"side_effects":[]}` {
-			t.Fatal("query advertises application effects")
-		}
 	}
 }

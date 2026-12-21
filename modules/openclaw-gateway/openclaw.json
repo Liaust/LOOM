@@ -1,0 +1,25 @@
+{
+  "gateway": {
+    "mode": "local",
+    "port": 18789,
+    "bind": "loopback",
+    "auth": { "mode": "token", "allowTailscale": false },
+    "controlUi": { "enabled": false },
+    "uploads": { "enabled": false },
+    "tailscale": { "mode": "off" },
+    "reload": { "mode": "off" }
+  },
+  "agents": {
+    "defaults": {
+      "skipBootstrap": true
+    }
+  },
+  "plugins": { "enabled": false, "slots": { "memory": "none" } },
+  "memory": { "search": { "enabled": false } },
+  "tools": { "profile": "minimal", "deny": ["*"], "elevated": { "enabled": false } },
+  "browser": { "enabled": false },
+  "cron": { "enabled": false },
+  "discovery": { "mdns": { "mode": "off" } },
+  "telemetry": { "enabled": false },
+  "update": { "checkOnStart": false, "auto": { "enabled": false } }
+}

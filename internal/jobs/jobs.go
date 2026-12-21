@@ -3,8 +3,9 @@ package jobs
 import "strings"
 
 const (
-	TypeScriptRun   = "script_run"
-	TypeWorkflowRun = "workflow_run"
+	TypeScriptRun        = "script_run"
+	TypeApplicationBuild = "application_build"
+	TypeWorkflowRun      = "workflow_run"
 
 	StatusCreated   = "created"
 	StatusQueued    = "queued"
@@ -19,24 +20,6 @@ const (
 	FailureAttentionStatusArchived     = "archived"
 	FailureAttentionStatusAll          = "all"
 
-	RunnerStatusStarting = "starting"
-	RunnerStatusIdle     = "idle"
-	RunnerStatusRunning  = "running"
-	RunnerStatusDraining = "draining"
-	RunnerStatusOffline  = "offline"
-	RunnerStatusFailed   = "failed"
-
-	ScriptRunEnqueueOnly       = "enqueue_only"
-	ScriptRunWaitUntilStarted  = "wait_until_started"
-	ScriptRunWaitForCompletion = "wait_for_completion"
-
-	WaitResultQueued      = "queued"
-	WaitResultStarted     = "started"
-	WaitResultCompleted   = "completed"
-	WaitResultFailed      = "failed"
-	WaitResultCancelled   = "cancelled"
-	WaitResultTimedOut    = "timed_out"
-	WaitResultWaitTimeout = "wait_timeout"
 )
 
 var allowedStatuses = map[string]struct{}{
@@ -89,28 +72,6 @@ func JobNeedsFailureAttention(job Job) bool {
 		return true
 	default:
 		return job.ManualAction
-	}
-}
-
-func FailureAttentionStatusForTransition(status string) string {
-	switch status {
-	case StatusFailed, StatusTimedOut:
-		return FailureAttentionStatusActive
-	case StatusCompleted, StatusCancelled:
-		return FailureAttentionStatusArchived
-	default:
-		return ""
-	}
-}
-
-func NormalizeScriptRunMode(mode string) string {
-	switch mode {
-	case ScriptRunEnqueueOnly, ScriptRunWaitUntilStarted, ScriptRunWaitForCompletion:
-		return mode
-	case "":
-		return ScriptRunWaitForCompletion
-	default:
-		return ""
 	}
 }
 

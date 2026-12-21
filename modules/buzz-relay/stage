@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+source ./runtime
+[[ $(< /proc/self/cgroup) == 0::/system.slice/loom-buzz-images-v2.service ]]
+# The digest is independently frozen per Linux image; no signature exception
+# for a name, registry, moving tag or other registry transport. The local
+# policy is private to this service and is never placed in the host profile.
+jq '{default:[{type:"reject"}],transports:{docker:
+  ([.[] | {key:.,value:[{type:"insecureAcceptAnything"}]}] | from_entries)}}' \
+  images.json > "$HOME/.config/containers/policy.json"
+for key in redis postgres silo mc relay; do
+  ref=$(image "$key")
+  if ! pod image exists "$ref"; then
+    pod pull --quiet --tls-verify --retry=1 "$ref" >/dev/null
+  fi
+  check_image "$ref"
+  echo "Verified $key"
+done
+echo 'All five isolated images verified'

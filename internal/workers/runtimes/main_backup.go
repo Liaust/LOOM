@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,6 +46,8 @@ const (
 )
 
 type MainBackupRuntime struct {
+	// Optional owner binding for the separate Knowledge database on the Core cluster.
+	KnowledgeDatabaseURL    string
 	BoxCatalog              func() (boxregistry.Catalog, error)
 	CustodyRead             func(context.Context) (func(), error)
 	hermesPolicy            *hermesprofile.Policy
@@ -52,7 +55,6 @@ type MainBackupRuntime struct {
 	Maintenance             maintenance.Service
 	Health                  health.Service
 	DBURL                   string
-	Provenance              *provenance.Runtime
 	ProvenanceDBURL         string
 	DataDir                 string
 	ObjectStoreRoot         string
@@ -68,16 +70,26 @@ type MainBackupRuntime struct {
 const boxNotesSnapshotArtifactKind = "box_notes_snapshot"
 
 func (r MainBackupRuntime) AfterRunCompletion(ctx context.Context, run workers.WorkerRun) error {
-	if run.RunStatus != workers.RunStatusSucceeded || r.DataDir == "" {
+	if r.DataDir == "" {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	var summary struct {
-		Committed bool `json:"committed"`
+		Committed        bool `json:"committed"`
+		CapacityDeferred bool `json:"capacity_deferred"`
 	}
-	if json.Unmarshal(run.ResultSummaryJSON, &summary) != nil || !summary.Committed {
+	if json.Unmarshal(run.ResultSummaryJSON, &summary) != nil {
+		return nil
+	}
+	if run.RunStatus == workers.RunStatusFailed && summary.CapacityDeferred && !summary.Committed {
+		// The run and its shared lease have finished. Reconsider only an
+		// existing cloud-backed request, once; this is not backup retry or
+		// permission to remove a retained dependency.
+		return backupstrategy.WakePendingLocalRecoveryRetention(r.DataDir)
+	}
+	if run.RunStatus != workers.RunStatusSucceeded || !summary.Committed {
 		return nil
 	}
 	return backupstrategy.WakePendingLocalRecoveryRetention(r.DataDir)
@@ -129,6 +141,7 @@ func (p userBackupsSnapshotPlan) includesLegacy() bool {
 }
 
 type mainBackupConfig struct {
+	RecoveryProfile         string              `json:"recovery_profile,omitempty"`
 	SchemaVersion           string              `json:"schema_version"`
 	ProducerMode            string              `json:"producer_mode"`
 	OperationalPackagesRoot string              `json:"operational_packages_root"`
@@ -191,12 +204,6 @@ func NewMainBackupRuntime(db *sql.DB, maintenanceService maintenance.Service, he
 	}
 }
 
-func (r MainBackupRuntime) WithProvenance(provenanceRuntime *provenance.Runtime, databaseURL string) MainBackupRuntime {
-	r.Provenance = provenanceRuntime
-	r.ProvenanceDBURL = strings.TrimSpace(databaseURL)
-	return r
-}
-
 func (r MainBackupRuntime) WithBoxCatalog(load func() (boxregistry.Catalog, error)) MainBackupRuntime {
 	r.BoxCatalog = load
 	return r
@@ -210,7 +217,7 @@ func (r MainBackupRuntime) Describe() workers.KindDescriptor {
 	return workers.KindDescriptor{
 		WorkerKind:                   workers.KindMainBackup,
 		DisplayName:                  "Main backup",
-		Description:                  "Creates and verifies bounded operational and isolated provenance recovery packages.",
+		Description:                  "Creates and verifies operational recovery packages and any configured legacy ledger package.",
 		RuntimeOwner:                 workers.RuntimeOwnerLoomd,
 		RuntimePackage:               "loom.core.maintenance",
 		Status:                       workers.KindStatusActive,
@@ -241,7 +248,7 @@ func (r MainBackupRuntime) DefaultInstances() []workers.InstanceDescriptor {
 			WorkerKey:          "main.main_backup",
 			WorkerKind:         workers.KindMainBackup,
 			DisplayName:        "Main backup",
-			Description:        "Creates and verifies bounded operational and isolated provenance recovery packages.",
+			Description:        "Creates and verifies operational recovery packages and any configured legacy ledger package.",
 			Locality:           workers.LocalityMainOwned,
 			ConfigJSON:         r.DefaultConfig(),
 			TickPolicyJSON:     json.RawMessage(`{"schema_version":"worker_tick_policy.v0.2","mode":"manual"}`),
@@ -261,6 +268,10 @@ func (r MainBackupRuntime) ValidateConfig(ctx context.Context, config json.RawMe
 }
 
 func (r MainBackupRuntime) RunOnce(ctx context.Context, run workers.RunContext) (workers.RunResult, error) {
+	return r.runBackup(ctx, run, maintenance.Operation{})
+}
+
+func (r MainBackupRuntime) runBackup(ctx context.Context, run workers.RunContext, operation maintenance.Operation) (workers.RunResult, error) {
 	if r.CustodyRead != nil {
 		release, err := r.CustodyRead(ctx)
 		if err != nil {
@@ -295,28 +306,28 @@ func (r MainBackupRuntime) RunOnce(ctx context.Context, run workers.RunContext) 
 	if err != nil {
 		return workers.RunResult{}, err
 	}
-	if err := r.reconcileAbandonedBackupOperations(ctx, run, config); err != nil {
-		return workers.RunResult{}, err
-	}
-	operation, err := r.Maintenance.CreateOperation(ctx, maintenance.CreateOperationInput{
-		OperationKey:     "main_backup:" + run.Run.WorkerRunID,
-		WorkerInstanceID: run.Instance.WorkerInstanceID,
-		WorkerRunID:      run.Run.WorkerRunID,
-		OperationKind:    maintenance.OperationKindMainBackup,
-		Status:           maintenance.OperationRunning,
-		SubjectKind:      "node",
-		SubjectID:        run.Instance.OwnerNodeID,
-		ConfigJSON:       run.Instance.ConfigJSON,
-		Metadata:         json.RawMessage(`{"schema_version":"maintenance_operation.metadata.v1","source":"main_backup","phase":"operational_package"}`),
-	})
-	if err != nil {
-		return workers.RunResult{}, err
+	if operation.MaintenanceOperationID == "" {
+		if err := r.reconcileAbandonedBackupOperations(ctx, run, config); err != nil {
+			return workers.RunResult{}, err
+		}
+		operation, err = r.Maintenance.CreateOperation(ctx, maintenance.CreateOperationInput{
+			OperationKey:     "main_backup:" + run.Run.WorkerRunID,
+			WorkerInstanceID: run.Instance.WorkerInstanceID,
+			WorkerRunID:      run.Run.WorkerRunID,
+			OperationKind:    maintenance.OperationKindMainBackup,
+			Status:           maintenance.OperationRunning,
+			SubjectKind:      "node",
+			SubjectID:        run.Instance.OwnerNodeID,
+			ConfigJSON:       run.Instance.ConfigJSON,
+			Metadata:         json.RawMessage(`{"schema_version":"maintenance_operation.metadata.v1","source":"main_backup","phase":"operational_package"}`),
+		})
+		if err != nil {
+			return workers.RunResult{}, err
+		}
 	}
 
 	packageID := operationalPackageID(run.Run.WorkerRunID)
 	packageDir := filepath.Join(config.OperationalPackagesRoot, packageID)
-	provenancePackageID := provenanceRecoveryPackageID(run.Run.WorkerRunID)
-	provenancePackageDir := filepath.Join(config.ProvenancePackagesRoot, provenancePackageID)
 	runCtx := ctx
 	var cancel context.CancelFunc
 	if config.MaxRuntimeMS > 0 {
@@ -347,28 +358,38 @@ func (r MainBackupRuntime) RunOnce(ctx context.Context, run workers.RunContext) 
 			ErrorJSON: errorJSON,
 		})
 		_ = r.recordBackupFailure(completionCtx, operation, run.Run.WorkerRunID, packageDir, runErr)
-		return workers.RunResult{}, runErr
+		return workers.RunResult{ResultSummary: mustWorkerJSON(map[string]any{
+			"schema_version": mainBackupResultSchema, "status": maintenance.OperationFailed,
+			"committed": false, "capacity_deferred": errors.Is(runErr, backupstrategy.ErrOperationalCapacity),
+			"backup_operation_id": operation.MaintenanceOperationID,
+		})}, runErr
 	}
-	provenanceResult, runErr := r.createProvenanceRecoveryPackage(runCtx, config, provenancePackageID, operation.MaintenanceOperationID, run.Run.WorkerRunID, run.Instance.OwnerNodeID, now)
-	if runErr != nil {
-		errorJSON := errorObject("main_backup.provenance_package_failed", runErr, provenancePackageDir)
-		_, _ = r.Maintenance.CompleteOperation(completionCtx, maintenance.CompleteOperationInput{
-			OperationRef: operation.MaintenanceOperationID,
-			Status:       maintenance.OperationFailed,
-			ResultJSON: mustWorkerJSON(map[string]any{
-				"schema_version": mainBackupResultSchema, "status": maintenance.OperationFailed, "phase": mainBackupPhase,
-				"phase_status": maintenance.OperationFailed, "committed": false, "backup_operation_id": operation.MaintenanceOperationID,
-				"package_id": packageResult.Verification.PackageID, "package_dir": packageResult.Verification.PackageDir,
-				"manifest_sha256":       packageResult.Verification.ManifestSHA256,
-				"provenance_package_id": provenancePackageID, "provenance_package_dir": provenancePackageDir,
-				"provenance_manifest_sha256": "", "worker_run_id": run.Run.WorkerRunID,
-				"complete_local_user_data_generation_created": false,
-			}),
-			ErrorJSON: errorJSON,
-		})
-		_ = r.recordBackupFailure(completionCtx, operation, run.Run.WorkerRunID, provenancePackageDir, runErr)
-		return workers.RunResult{}, runErr
+	var provenanceResult provenance.RecoveryPackageResult
+	if config.RecoveryProfile != backupstrategy.RecoveryProfileCoreOnly {
+		provenancePackageID := provenanceRecoveryPackageID(run.Run.WorkerRunID)
+		provenancePackageDir := filepath.Join(config.ProvenancePackagesRoot, provenancePackageID)
+		provenanceResult, runErr = r.createProvenanceRecoveryPackage(runCtx, config, provenancePackageID, operation.MaintenanceOperationID, run.Run.WorkerRunID, run.Instance.OwnerNodeID, now)
+		if runErr != nil {
+			errorJSON := errorObject("main_backup.provenance_package_failed", runErr, provenancePackageDir)
+			_, _ = r.Maintenance.CompleteOperation(completionCtx, maintenance.CompleteOperationInput{
+				OperationRef: operation.MaintenanceOperationID,
+				Status:       maintenance.OperationFailed,
+				ResultJSON: mustWorkerJSON(map[string]any{
+					"schema_version": mainBackupResultSchema, "status": maintenance.OperationFailed, "phase": mainBackupPhase,
+					"phase_status": maintenance.OperationFailed, "committed": false, "backup_operation_id": operation.MaintenanceOperationID,
+					"package_id": packageResult.Verification.PackageID, "package_dir": packageResult.Verification.PackageDir,
+					"manifest_sha256":       packageResult.Verification.ManifestSHA256,
+					"provenance_package_id": provenancePackageID, "provenance_package_dir": provenancePackageDir,
+					"provenance_manifest_sha256": "", "worker_run_id": run.Run.WorkerRunID,
+					"complete_local_user_data_generation_created": false,
+				}),
+				ErrorJSON: errorJSON,
+			})
+			_ = r.recordBackupFailure(completionCtx, operation, run.Run.WorkerRunID, provenancePackageDir, runErr)
+			return workers.RunResult{}, runErr
+		}
 	}
+
 	verification := packageResult.Verification
 	resultData := map[string]any{
 		"schema_version":                      mainBackupResultSchema,
@@ -388,13 +409,6 @@ func (r MainBackupRuntime) RunOnce(ctx context.Context, run workers.RunContext) 
 		"operational_package_id":              verification.PackageID,
 		"operational_package_dir":             verification.PackageDir,
 		"operational_package_manifest_sha256": verification.ManifestSHA256,
-		"provenance_package_id":               provenanceResult.PackageID,
-		"provenance_package_dir":              provenanceResult.PackageDir,
-		"provenance_manifest_path":            provenanceResult.ManifestPath,
-		"provenance_manifest_sha256":          provenanceResult.ManifestSHA256,
-		"provenance_schema_head":              provenanceResult.Snapshot.SchemaHead,
-		"provenance_graph_digest":             provenanceResult.Snapshot.GraphDigest,
-		"provenance_dump_size_bytes":          provenanceResult.DumpSizeBytes,
 		"schema_head":                         verification.SchemaHead,
 		"artifact_count":                      verification.ArtifactCount,
 		"total_bytes":                         verification.TotalBytes,
@@ -403,6 +417,17 @@ func (r MainBackupRuntime) RunOnce(ctx context.Context, run workers.RunContext) 
 		"retention_applied":                   false,
 		"complete_local_user_data_generation_created": false,
 		"maintenance_evidence_status":                 maintenance.OperationSucceeded,
+	}
+	if config.RecoveryProfile == backupstrategy.RecoveryProfileCoreOnly {
+		resultData["recovery_profile"] = config.RecoveryProfile
+	} else {
+		resultData["provenance_package_id"] = provenanceResult.PackageID
+		resultData["provenance_package_dir"] = provenanceResult.PackageDir
+		resultData["provenance_manifest_path"] = provenanceResult.ManifestPath
+		resultData["provenance_manifest_sha256"] = provenanceResult.ManifestSHA256
+		resultData["provenance_schema_head"] = provenanceResult.Snapshot.SchemaHead
+		resultData["provenance_graph_digest"] = provenanceResult.Snapshot.GraphDigest
+		resultData["provenance_dump_size_bytes"] = provenanceResult.DumpSizeBytes
 	}
 	result := mustWorkerJSON(resultData)
 	manifestInfo, err := os.Stat(verification.ManifestPath)
@@ -443,41 +468,43 @@ func (r MainBackupRuntime) RunOnce(ctx context.Context, run workers.RunContext) 
 		_ = r.recordBackupFailure(completionCtx, operation, run.Run.WorkerRunID, verification.PackageDir, err)
 		return workers.RunResult{}, err
 	}
-	provenanceManifestInfo, err := os.Stat(provenanceResult.ManifestPath)
-	if err != nil {
-		evidenceErr := fmt.Errorf("stat verified provenance manifest: %w", err)
-		resultData["status"] = maintenance.OperationFailed
-		resultData["phase_status"] = maintenance.OperationSucceeded
-		resultData["maintenance_evidence_status"] = maintenance.OperationFailed
-		_, _ = r.Maintenance.CompleteOperation(completionCtx, maintenance.CompleteOperationInput{
-			OperationRef: operation.MaintenanceOperationID, Status: maintenance.OperationFailed,
-			ResultJSON: mustWorkerJSON(resultData), ErrorJSON: errorObject("main_backup.provenance_evidence_failed", evidenceErr, provenanceResult.PackageDir),
-		})
-		_ = r.recordBackupFailure(completionCtx, operation, run.Run.WorkerRunID, provenanceResult.PackageDir, evidenceErr)
-		return workers.RunResult{}, evidenceErr
-	}
-	provenanceManifestSize := provenanceManifestInfo.Size()
-	if err := r.recordMaintenanceArtifact(completionCtx, maintenance.CreateArtifactInput{
-		MaintenanceOperationID: operation.MaintenanceOperationID,
-		ArtifactKind:           maintenance.ArtifactKindBackupManifest,
-		URI:                    fileURI(provenanceResult.ManifestPath),
-		SizeBytes:              &provenanceManifestSize,
-		SHA256:                 provenanceResult.ManifestSHA256,
-		Metadata: mustWorkerJSON(map[string]any{
-			"schema_version": "main_backup.provenance_package_artifact.v1", "phase": mainBackupPhase,
-			"package_id": provenanceResult.PackageID, "package_dir": provenanceResult.PackageDir,
-			"schema_head": provenanceResult.Snapshot.SchemaHead, "graph_digest": provenanceResult.Snapshot.GraphDigest,
-		}),
-	}); err != nil {
-		resultData["status"] = maintenance.OperationFailed
-		resultData["phase_status"] = maintenance.OperationSucceeded
-		resultData["maintenance_evidence_status"] = maintenance.OperationFailed
-		_, _ = r.Maintenance.CompleteOperation(completionCtx, maintenance.CompleteOperationInput{
-			OperationRef: operation.MaintenanceOperationID, Status: maintenance.OperationFailed,
-			ResultJSON: mustWorkerJSON(resultData), ErrorJSON: errorObject("main_backup.provenance_evidence_failed", err, provenanceResult.PackageDir),
-		})
-		_ = r.recordBackupFailure(completionCtx, operation, run.Run.WorkerRunID, provenanceResult.PackageDir, err)
-		return workers.RunResult{}, err
+	if config.RecoveryProfile != backupstrategy.RecoveryProfileCoreOnly {
+		provenanceManifestInfo, err := os.Stat(provenanceResult.ManifestPath)
+		if err != nil {
+			evidenceErr := fmt.Errorf("stat verified provenance manifest: %w", err)
+			resultData["status"] = maintenance.OperationFailed
+			resultData["phase_status"] = maintenance.OperationSucceeded
+			resultData["maintenance_evidence_status"] = maintenance.OperationFailed
+			_, _ = r.Maintenance.CompleteOperation(completionCtx, maintenance.CompleteOperationInput{
+				OperationRef: operation.MaintenanceOperationID, Status: maintenance.OperationFailed,
+				ResultJSON: mustWorkerJSON(resultData), ErrorJSON: errorObject("main_backup.provenance_evidence_failed", evidenceErr, provenanceResult.PackageDir),
+			})
+			_ = r.recordBackupFailure(completionCtx, operation, run.Run.WorkerRunID, provenanceResult.PackageDir, evidenceErr)
+			return workers.RunResult{}, evidenceErr
+		}
+		provenanceManifestSize := provenanceManifestInfo.Size()
+		if err := r.recordMaintenanceArtifact(completionCtx, maintenance.CreateArtifactInput{
+			MaintenanceOperationID: operation.MaintenanceOperationID,
+			ArtifactKind:           maintenance.ArtifactKindBackupManifest,
+			URI:                    fileURI(provenanceResult.ManifestPath),
+			SizeBytes:              &provenanceManifestSize,
+			SHA256:                 provenanceResult.ManifestSHA256,
+			Metadata: mustWorkerJSON(map[string]any{
+				"schema_version": "main_backup.provenance_package_artifact.v1", "phase": mainBackupPhase,
+				"package_id": provenanceResult.PackageID, "package_dir": provenanceResult.PackageDir,
+				"schema_head": provenanceResult.Snapshot.SchemaHead, "graph_digest": provenanceResult.Snapshot.GraphDigest,
+			}),
+		}); err != nil {
+			resultData["status"] = maintenance.OperationFailed
+			resultData["phase_status"] = maintenance.OperationSucceeded
+			resultData["maintenance_evidence_status"] = maintenance.OperationFailed
+			_, _ = r.Maintenance.CompleteOperation(completionCtx, maintenance.CompleteOperationInput{
+				OperationRef: operation.MaintenanceOperationID, Status: maintenance.OperationFailed,
+				ResultJSON: mustWorkerJSON(resultData), ErrorJSON: errorObject("main_backup.provenance_evidence_failed", err, provenanceResult.PackageDir),
+			})
+			_ = r.recordBackupFailure(completionCtx, operation, run.Run.WorkerRunID, provenanceResult.PackageDir, err)
+			return workers.RunResult{}, err
+		}
 	}
 
 	if err := r.revalidateHermesRecovery(runCtx, hermesEvidence); err != nil {
@@ -502,7 +529,7 @@ func (r MainBackupRuntime) RunOnce(ctx context.Context, run workers.RunContext) 
 	}
 	_ = r.resolveBackupFailure(completionCtx, completed)
 
-	checkpoint := mustWorkerJSON(map[string]any{
+	checkpointData := map[string]any{
 		"schema_version":                      mainBackupCheckpointSchema,
 		"phase":                               mainBackupPhase,
 		"phase_status":                        maintenance.OperationSucceeded,
@@ -516,17 +543,24 @@ func (r MainBackupRuntime) RunOnce(ctx context.Context, run workers.RunContext) 
 		"package_dir":                         verification.PackageDir,
 		"manifest_sha256":                     verification.ManifestSHA256,
 		"operational_package_manifest_sha256": verification.ManifestSHA256,
-		"provenance_package_id":               provenanceResult.PackageID,
-		"provenance_package_dir":              provenanceResult.PackageDir,
-		"provenance_manifest_sha256":          provenanceResult.ManifestSHA256,
-		"provenance_schema_head":              provenanceResult.Snapshot.SchemaHead,
-		"provenance_graph_digest":             provenanceResult.Snapshot.GraphDigest,
 		"schema_head":                         verification.SchemaHead,
 		"artifact_count":                      verification.ArtifactCount,
 		"total_bytes":                         verification.TotalBytes,
 		"verification_status":                 maintenance.VerificationSucceeded,
 		"complete_local_user_data_generation_created": false,
-	})
+	}
+	provenanceCount := int64(0)
+	if config.RecoveryProfile == backupstrategy.RecoveryProfileCoreOnly {
+		checkpointData["recovery_profile"] = config.RecoveryProfile
+	} else {
+		provenanceCount = 1
+		checkpointData["provenance_package_id"] = provenanceResult.PackageID
+		checkpointData["provenance_package_dir"] = provenanceResult.PackageDir
+		checkpointData["provenance_manifest_sha256"] = provenanceResult.ManifestSHA256
+		checkpointData["provenance_schema_head"] = provenanceResult.Snapshot.SchemaHead
+		checkpointData["provenance_graph_digest"] = provenanceResult.Snapshot.GraphDigest
+	}
+	checkpoint := mustWorkerJSON(checkpointData)
 	tickPolicy, err := workers.ParseTickPolicy(run.Instance.TickPolicyJSON)
 	if err != nil {
 		return workers.RunResult{}, err
@@ -536,7 +570,7 @@ func (r MainBackupRuntime) RunOnce(ctx context.Context, run workers.RunContext) 
 		ResultSummary: result,
 		Counters: map[string]int64{
 			"operational_packages": 1,
-			"provenance_packages":  1,
+			"provenance_packages":  provenanceCount,
 			"artifacts":            int64(verification.ArtifactCount),
 			"total_bytes":          verification.TotalBytes,
 		},
@@ -570,10 +604,17 @@ func (r MainBackupRuntime) createProvenanceRecoveryPackage(ctx context.Context, 
 	}
 	creator := r.CreateProvenancePackage
 	if creator == nil {
-		if r.Provenance == nil || strings.TrimSpace(r.ProvenanceDBURL) == "" {
+		if strings.TrimSpace(r.ProvenanceDBURL) == "" {
 			return provenance.RecoveryPackageResult{}, fmt.Errorf("isolated provenance recovery producer is not configured")
 		}
-		creator = r.Provenance.CreateRecoveryPackage
+		probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		runtime, _, err := provenance.OpenRuntime(probeCtx, strings.TrimSpace(r.ProvenanceDBURL), false)
+		cancel()
+		if err != nil {
+			return provenance.RecoveryPackageResult{}, fmt.Errorf("open retained provenance database for recovery: %w", err)
+		}
+		defer runtime.Close()
+		creator = runtime.CreateRecoveryPackage
 	}
 	result, err := creator(ctx, provenance.RecoveryPackageInput{
 		PackagesRoot: config.ProvenancePackagesRoot, PackageID: packageID,
@@ -610,7 +651,78 @@ func (r MainBackupRuntime) createProvenanceRecoveryPackage(ctx context.Context, 
 	return result, nil
 }
 
+func knowledgePgDumpArgs(databaseURL, coreDatabase string) ([]string, error) {
+	const database = "loom_knowledge"
+	invalid := errors.New("Knowledge backup requires a password-free PostgreSQL URI for its separate database on one local Unix socket")
+	source, err := url.Parse(databaseURL)
+	if err != nil || (source.Scheme != "postgresql" && source.Scheme != "postgres") || source.Host != "" ||
+		source.Path != "/"+database || source.Fragment != "" || database == coreDatabase {
+		return nil, invalid
+	}
+	query, err := url.ParseQuery(source.RawQuery)
+	if err != nil {
+		return nil, invalid
+	}
+	for key, values := range query {
+		if len(values) != 1 || values[0] == "" || (key != "host" && key != "port" && key != "user" && key != "sslmode") {
+			return nil, invalid
+		}
+	}
+	user := query.Get("user")
+	if source.User != nil {
+		if _, hasPassword := source.User.Password(); hasPassword || user != "" {
+			return nil, invalid
+		}
+		user = source.User.Username()
+	}
+	socket := query.Get("host")
+	if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket || strings.ContainsAny(socket, ",\x00\r\n") ||
+		user == "" || strings.ContainsAny(user, "\x00\r\n") || (query.Has("sslmode") && query.Get("sslmode") != "disable") {
+		return nil, invalid
+	}
+	port := uint64(5432)
+	if query.Has("port") {
+		port, err = strconv.ParseUint(query.Get("port"), 10, 16)
+		if err != nil || port == 0 {
+			return nil, invalid
+		}
+	}
+	return []string{"--format=custom", "--no-password", "--host=" + socket, "--username=" + user,
+		"--port=" + strconv.FormatUint(port, 10), "--dbname=" + database}, nil
+}
+
 func (r MainBackupRuntime) createOperationalPackage(ctx context.Context, config mainBackupConfig, packageID string, now time.Time) (backupstrategy.OperationalPackageCreateResult, bool, error) {
+	knowledgeURL := strings.TrimSpace(r.KnowledgeDatabaseURL)
+	if knowledgeURL == "" {
+		knowledgeURL = strings.TrimSpace(os.Getenv("LOOM_KNOWLEDGE_DB_URL"))
+	}
+	var knowledgeDump func(context.Context, string) error
+	if knowledgeURL != "" {
+		args, err := knowledgePgDumpArgs(knowledgeURL, config.DatabaseName)
+		if err != nil {
+			return backupstrategy.OperationalPackageCreateResult{}, false, err
+		}
+		knowledgeDump = func(ctx context.Context, destination string) error {
+			command := exec.CommandContext
+			if r.ExecCommand != nil {
+				command = r.ExecCommand
+			}
+			// The native dump retains objects, views and ACL names, never
+			// cluster-wide role passwords or a copy of the active database.
+			cmd := command(ctx, config.PgDumpPath, append(args, "--file="+destination)...)
+			environment := cmd.Environ()
+			cmd.Env = []string{"PGPASSFILE=" + os.DevNull}
+			for _, entry := range environment {
+				if !strings.HasPrefix(entry, "PG") && !strings.HasPrefix(entry, "LOOM_KNOWLEDGE_DB_URL=") {
+					cmd.Env = append(cmd.Env, entry)
+				}
+			}
+			if err := cmd.Run(); err != nil {
+				return fmt.Errorf("Knowledge pg_dump failed: %w", err)
+			}
+			return nil
+		}
+	}
 	packageDir := filepath.Join(config.OperationalPackagesRoot, packageID)
 	healthReport := r.Health.Check(ctx)
 	schemaHead := healthReport.Checks.Migrations.CurrentVersion
@@ -625,6 +737,10 @@ func (r MainBackupRuntime) createOperationalPackage(ctx context.Context, config 
 		}
 		if verification.Status != maintenance.VerificationSucceeded {
 			return backupstrategy.OperationalPackageCreateResult{}, false, fmt.Errorf("%w: existing operational package %s failed exact verification", workers.ErrConflict, packageID)
+		}
+		_, hasKnowledge := verification.Manifest.KnowledgeDump()
+		if hasKnowledge != (knowledgeDump != nil) {
+			return backupstrategy.OperationalPackageCreateResult{}, false, fmt.Errorf("%w: existing package uses a different Knowledge capture contract", workers.ErrConflict)
 		}
 		retention := backupstrategy.DeferredOperationalRetention(config.OperationalPackagesRoot)
 		return backupstrategy.OperationalPackageCreateResult{
@@ -686,6 +802,7 @@ func (r MainBackupRuntime) createOperationalPackage(ctx context.Context, config 
 		PackageID:              packageID,
 		CreatedAt:              now,
 		SchemaHead:             schemaHead,
+		KnowledgeDump:          knowledgeDump,
 		PostgresDumpWithExtensions: func(ctx context.Context, destination string) ([]restoreauthority.ExtensionRequirement, error) {
 			return r.runPgDump(ctx, config, destination)
 		},
@@ -699,8 +816,11 @@ func (r MainBackupRuntime) createOperationalPackage(ctx context.Context, config 
 	if err != nil {
 		return result, false, err
 	}
-	if result.Verification.Status != maintenance.VerificationSucceeded || result.Verification.PackageID != packageID || result.Verification.SchemaHead != schemaHead {
+	if result.Verification.Status != maintenance.VerificationSucceeded || result.Verification.Manifest == nil || result.Verification.PackageID != packageID || result.Verification.SchemaHead != schemaHead {
 		return result, false, fmt.Errorf("operational package producer returned unverified or mismatched evidence")
+	}
+	if _, hasKnowledge := result.Verification.Manifest.KnowledgeDump(); hasKnowledge != (knowledgeDump != nil) {
+		return result, false, fmt.Errorf("operational package producer returned a different Knowledge capture contract")
 	}
 	return result, false, nil
 }
@@ -842,11 +962,18 @@ func (r MainBackupRuntime) parseConfig(raw json.RawMessage) (mainBackupConfig, e
 	if config.OperationalPackagesRoot, pathErr = exactRuntimePath(config.OperationalPackagesRoot, "operational_packages_root"); pathErr != nil {
 		return mainBackupConfig{}, pathErr
 	}
-	if config.ProvenancePackagesRoot, pathErr = exactRuntimePath(config.ProvenancePackagesRoot, "provenance_packages_root"); pathErr != nil {
-		return mainBackupConfig{}, pathErr
-	}
-	if cloudDirectArchivePathsOverlap(config.OperationalPackagesRoot, config.ProvenancePackagesRoot) {
-		return mainBackupConfig{}, fmt.Errorf("%w: operational and provenance package roots must not overlap", workers.ErrInvalid)
+	switch config.RecoveryProfile {
+	case "":
+		if config.ProvenancePackagesRoot, pathErr = exactRuntimePath(config.ProvenancePackagesRoot, "provenance_packages_root"); pathErr != nil {
+			return mainBackupConfig{}, pathErr
+		}
+		if cloudDirectArchivePathsOverlap(config.OperationalPackagesRoot, config.ProvenancePackagesRoot) {
+			return mainBackupConfig{}, fmt.Errorf("%w: operational and provenance package roots must not overlap", workers.ErrInvalid)
+		}
+	case backupstrategy.RecoveryProfileCoreOnly:
+		// The configured job explicitly chooses the Core-only recovery contract.
+	default:
+		return mainBackupConfig{}, fmt.Errorf("%w: unsupported main_backup recovery_profile", workers.ErrInvalid)
 	}
 	if config.ServiceConfigPath, pathErr = exactRuntimePath(config.ServiceConfigPath, "service_config_path"); pathErr != nil {
 		return mainBackupConfig{}, pathErr
@@ -917,6 +1044,7 @@ func (r MainBackupRuntime) defaultMainBackupConfig() mainBackupConfig {
 	return mainBackupConfig{
 		SchemaVersion:           mainBackupConfigSchema,
 		ProducerMode:            mainBackupProducerMode,
+		RecoveryProfile:         strings.TrimSpace(os.Getenv("LOOM_MAIN_BACKUP_RECOVERY_PROFILE")),
 		OperationalPackagesRoot: filepath.Join(r.DataDir, "backups", "operational"),
 		ProvenancePackagesRoot:  filepath.Join(r.DataDir, "backups", "provenance"),
 		ServiceConfigPath:       r.defaultServiceConfigPath(),
@@ -1765,6 +1893,9 @@ func (r MainBackupRuntime) runProvenancePgDump(ctx context.Context, config mainB
 }
 
 func (r MainBackupRuntime) recordBackupFailure(ctx context.Context, operation maintenance.Operation, workerRunID, backupDir string, cause error) error {
+	if operation.WorkerRunID == nil {
+		workerRunID = ""
+	}
 	details, err := workers.JSONObject(mustWorkerJSON(map[string]any{
 		"schema_version":      "main_backup.failure_finding.v0.2",
 		"backup_operation_id": operation.MaintenanceOperationID,
@@ -3473,6 +3604,13 @@ func mustWorkerJSON(value any) json.RawMessage {
 		return json.RawMessage(`{}`)
 	}
 	return raw
+}
+
+func boolCounter(value bool) int64 {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 func (r MainBackupRuntime) checkHermesRecovery(ctx context.Context, now time.Time) ([]hermesprofile.Evidence, error) {

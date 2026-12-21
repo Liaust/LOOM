@@ -8,10 +8,9 @@ may have their own files when useful; they are not mandatory for ordinary edits.
 
 Check the actual branch and existing edits; preserve work by other agents.
 Use a native worktree only when independent work benefits from isolation.
-Native Codex owns its threads/worktrees, including a CLI opened through ORCA.
-Use ORCA controls for ORCA-owned folder, terminal and shared-page surfaces;
-opening a worktree elsewhere does not transfer ownership. Load relevant harness
-instructions only when needed. LOOM does not manage another set of worktrees.
+The native harness owns its worktrees, threads and cleanup. Opening a
+worktree elsewhere does not transfer ownership. Load relevant instructions
+only when needed. LOOM does not manage a second set of worktrees.
 
 Git worktrees contain tracked files at the selected revision, not necessarily
 uncommitted edits. If this project's context is inside that repository it travels
@@ -28,14 +27,10 @@ ID or trusted explicit context; unknown stays unknown. Interactive coding chats
 and scheduled verification conversations are distinct. This is a handoff index,
 not transcript storage, a second session manager or proof of a Desktop project.
 
-## Context And Provenance
+## Context And Decisions
 
-Project context describes observed work and declarations. It does not approve
-deployment or make prose an accepted semantic decision. Use the installed
-Provenance skill and `loom provenance candidate register` to capture durable
-source-backed decisions during normal work, not only after a search. Inspect exact
-records and resolve contradictions. Keep candidates separate from accepted records.
-Keep actual producer/task attribution and replay receipts. Skip routine edits and
-debugging; no capture quota. Use Main's ledger rather than another host's ledger.
-Use Notes for source material and Objects for technical state, not as substitute
-decision ledgers. No CLI enrollment is needed for each ordinary new folder.
+Keep durable decisions with the project and cite the original evidence.
+Check the source before relying on a summary; distinguish proposals from
+accepted decisions. Project context alone does not authorize deployment.
+Read files directly. Use Knowledge SQL for structured facts and relationships
+when useful, not as a required second record. A folder needs no enrollment.

@@ -136,10 +136,10 @@ func (s Service) ListDueWorkers(ctx context.Context, now time.Time, limit int) (
 }
 
 func (s Service) listDueWorkers(ctx context.Context, now time.Time, limit int, lane string) ([]WorkerInstance, error) {
-	return s.listDueWorkersExcluding(ctx, now, limit, lane, nil)
+	return s.listDueWorkersExcluding(ctx, now, limit, lane, nil, nil)
 }
 
-func (s Service) listDueWorkersExcluding(ctx context.Context, now time.Time, limit int, lane string, excluded []string) ([]WorkerInstance, error) {
+func (s Service) listDueWorkersExcluding(ctx context.Context, now time.Time, limit int, lane string, excluded []string, registeredKinds *string) ([]WorkerInstance, error) {
 	if s.DB == nil {
 		return nil, fmt.Errorf("%w: database is required", ErrInvalid)
 	}
@@ -151,15 +151,17 @@ func (s Service) listDueWorkersExcluding(ctx context.Context, now time.Time, lim
 		  AND paused = false
 		  AND current_run_id IS NULL
 		  AND worker_instance_id <> ALL($11::text[])
+		  AND ($12::text[] IS NULL OR worker_kind = ANY($12::text[]))
 		  AND ($10 = '' OR $10 = `+workerLaneSQL()+`)
 		  AND (
-		      (tick_policy_json->>'mode' = $6 AND (next_run_after IS NULL OR next_run_after <= $8))
+		      (tick_policy_json->>'mode' = $6 AND (next_run_after <= $8 OR
+		        (next_run_after IS NULL AND tick_policy_json->>'run_on_startup' = 'true')))
 		      OR
 		      (tick_policy_json->>'mode' = $7 AND next_run_after IS NOT NULL AND next_run_after <= $8)
 		  )
 		ORDER BY COALESCE(next_run_after, '-infinity'::timestamptz), worker_key ASC
 		LIMIT $9
-	`, LocalityMainOwned, LifecycleRegistered, LifecycleActive, LifecycleDegraded, LifecycleFailed, TickModeInterval, TickModeDailyLocal, now.UTC(), limit, lane, textArrayLiteral(excluded))
+	`, LocalityMainOwned, LifecycleRegistered, LifecycleActive, LifecycleDegraded, LifecycleFailed, TickModeInterval, TickModeDailyLocal, now.UTC(), limit, lane, textArrayLiteral(excluded), registeredKinds)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +184,8 @@ func (s Service) nextSupervisorDeadline(ctx context.Context, lane string, now ti
 	rows, err := s.DB.QueryContext(ctx, `SELECT worker_instance_id,tick_policy_json,next_run_after
 		FROM workers.worker_instances WHERE locality=$1 AND enabled AND NOT paused
 		AND lifecycle_status IN ('registered','active','degraded','failed') AND current_run_id IS NULL
-		AND ($2='' OR $2=`+workerLaneSQL()+`)`, LocalityMainOwned, lane)
+		AND ($2='' OR $2=`+workerLaneSQL()+`)
+		AND ($3::text[] IS NULL OR worker_kind = ANY($3::text[]))`, LocalityMainOwned, lane, s.registeredKinds())
 	if err != nil {
 		return next, err
 	}
@@ -196,7 +199,7 @@ func (s Service) nextSupervisorDeadline(ctx context.Context, lane string, now ti
 		}
 		active[id] = true
 		policy, err := ParseTickPolicy(raw)
-		if err != nil || policy.Mode == TickModeManual || (policy.Mode == TickModeDailyLocal && !after.Valid) {
+		if err != nil || policy.Mode == TickModeManual || (!after.Valid && !policy.Due(now, nil)) {
 			continue
 		}
 		due := now.Add(10 * time.Millisecond)

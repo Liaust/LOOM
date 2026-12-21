@@ -99,29 +99,17 @@ func TestProductionStatusInputFromProductionInputPreservesRefs(t *testing.T) {
 	}
 }
 
-func TestProductionBootstrapPayloadRecordsProductionMode(t *testing.T) {
+func TestProductionBootstrapMetadataKeepsInstallEvidence(t *testing.T) {
 	input := NormalizeProductionInput(ProductionInput{
-		NodeKey:   "main-prod",
 		InstallID: "install_test",
 		PlanHash:  "sha256:test",
-		Metadata:  map[string]any{"source": "test"},
 	})
-
-	payload := productionBootstrapPayload(input)
+	metadata := productionMetadata(input, map[string]any{"mode": "production"})
 	for key, want := range map[string]any{
-		"mode":              "production",
-		"node_key":          "main-prod",
-		"node_kind":         "main",
-		"node_role":         "main",
-		"runtime_class":     nodeprofiles.RuntimeMainFull,
-		"setup_install_id":  "install_test",
-		"setup_plan_hash":   "sha256:test",
-		"owner_actor_key":   "owner",
-		"service_actor_key": "service:loomd",
-		"system_scope_key":  "system",
+		"mode": "production", "setup_install_id": "install_test", "setup_plan_hash": "sha256:test",
 	} {
-		if got := payload[key]; got != want {
-			t.Fatalf("payload[%q] = %#v, want %#v", key, got, want)
+		if got := metadata[key]; got != want {
+			t.Fatalf("metadata[%q] = %#v, want %#v", key, got, want)
 		}
 	}
 }

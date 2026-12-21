@@ -505,7 +505,7 @@ func (b BorgSnapshotBackend) Fetch(ctx context.Context, input SnapshotFetchInput
 			prepared.V2UserSymlinkTargets, verifyErr = verifyDirectArchiveV2BeforeFetch(ctx, runner, item.Archive, prepared)
 		} else {
 			// Keep the established v1 info/check/authenticated-list reader intact.
-			prepared, verifyErr = readAndVerifyDirectArchive(ctx, runner, cfg, item.Archive)
+			verifyErr = verifyLegacyDirectArchive(ctx, runner, item.Archive, prepared)
 		}
 		if verifyErr != nil {
 			return SnapshotFetchResult{}, fmt.Errorf("verify direct archive before fetch: %w", verifyErr)
@@ -514,7 +514,11 @@ func (b BorgSnapshotBackend) Fetch(ctx context.Context, input SnapshotFetchInput
 	}
 	extractArgs := []string{"extract", "::" + item.Archive}
 	if directPrepared != nil && directPrepared.ManifestV2 != nil {
-		extractArgs = append(extractArgs, directArchiveV2FetchPaths(*directPrepared)...)
+		if directPrepared.ManifestV2.HasFilesystems() {
+			extractArgs = append(extractArgs, "--exclude", "pf:.")
+		} else {
+			extractArgs = append(extractArgs, directArchiveV2FetchPaths(*directPrepared)...)
+		}
 	}
 	stage = "fetch_extraction"
 	out, err := runner.Run(ctx, BorgCommand{Args: extractArgs, Dir: target})
@@ -543,6 +547,7 @@ func (b BorgSnapshotBackend) Fetch(ctx context.Context, input SnapshotFetchInput
 	if directPrepared != nil {
 		if directPrepared.ManifestV2 != nil {
 			result.V2UserSymlinkTargets = cloneV2UserSymlinkTargets(directPrepared.V2UserSymlinkTargets)
+			result.RecoveryProfile = directPrepared.ManifestV2.RecoveryProfile
 		}
 		extraction, verifyErr := backupstrategy.VerifyExtractedDirectArchive(ctx, target, *directPrepared)
 		if verifyErr != nil {
@@ -556,7 +561,7 @@ func (b BorgSnapshotBackend) Fetch(ctx context.Context, input SnapshotFetchInput
 		result.Checks["remote_direct_archive"] = SnapshotStatusSucceeded
 		result.Checks["borg_extraction"] = SnapshotStatusSucceeded
 		result.Checks["extracted_direct_archive"] = extraction.Status
-		if extraction.Status == SnapshotStatusSucceeded && directPrepared.ManifestV2 != nil {
+		if extraction.Status == SnapshotStatusSucceeded && directPrepared.ManifestV2 != nil && result.RecoveryProfile == "" {
 			provenanceDir := filepath.Join(target, filepath.FromSlash(directPrepared.ManifestV2.ProvenancePackage.ArchivePath))
 			provenance, provenanceErr := maintenance.VerifyProvenanceBackupPackage(ctx, provenanceDir, directPrepared.ManifestV2.ProvenancePackage.ManifestSHA256)
 			if provenanceErr != nil {
@@ -623,10 +628,10 @@ func verifyDirectArchiveV2ArchivePaths(ctx context.Context, runner BorgCommandRu
 	for _, root := range manifest.Roots {
 		boundaries = append(boundaries, boundary{path: root.ArchivePath, kind: "directory", userRoot: true})
 	}
-	boundaries = append(boundaries,
-		boundary{path: manifest.OperationalPackage.ArchivePath, kind: "directory"},
-		boundary{path: manifest.ProvenancePackage.ArchivePath, kind: "directory"},
-	)
+	boundaries = append(boundaries, boundary{path: manifest.OperationalPackage.ArchivePath, kind: "directory"})
+	if manifest.RecoveryProfile == "" {
+		boundaries = append(boundaries, boundary{path: manifest.ProvenancePackage.ArchivePath, kind: "directory"})
+	}
 	for _, dep := range backupstrategy.AdditionalNotesRecoveryPackages(prepared) {
 		boundaries = append(boundaries, boundary{path: dep.Package.ArchivePath, kind: "directory"})
 	}
@@ -638,6 +643,7 @@ func verifyDirectArchiveV2ArchivePaths(ctx context.Context, runner BorgCommandRu
 	seenBoundaries := make(map[string]struct{}, len(boundaries))
 	seenPaths := make(map[string]struct{})
 	symlinkTargets := make(map[string]string)
+	payloadOmitted := manifest.FilesystemPayloadExcluder()
 	command := BorgCommand{Args: []string{"list", "--json-lines", "--format", "{path}{type}{mode}{linktarget}{health}", "::" + archive}}
 	err := consumeBorgStream(ctx, runner, command, func(reader io.Reader) error {
 		decoder := json.NewDecoder(reader)
@@ -676,7 +682,10 @@ func verifyDirectArchiveV2ArchivePaths(ctx context.Context, runner BorgCommandRu
 			}
 			matched := false
 			for _, declared := range boundaries {
-				if item.Path == declared.path || strings.HasPrefix(item.Path, declared.path+"/") {
+				if item.Path == declared.path || declared.path == "." || strings.HasPrefix(item.Path, declared.path+"/") {
+					if declared.userRoot && payloadOmitted(item.Path) {
+						continue
+					}
 					matched = true
 					if item.Path == declared.path {
 						if kind != declared.kind {
@@ -698,7 +707,6 @@ func verifyDirectArchiveV2ArchivePaths(ctx context.Context, runner BorgCommandRu
 						// boundary before extraction begins.
 						symlinkTargets[item.Path] = item.LinkTarget
 					}
-					break
 				}
 			}
 			if !matched {
@@ -711,7 +719,10 @@ func verifyDirectArchiveV2ArchivePaths(ctx context.Context, runner BorgCommandRu
 				}
 				targetAllowed := false
 				for _, declared := range boundaries {
-					if target == declared.path || strings.HasPrefix(target, declared.path+"/") {
+					if declared.userRoot && payloadOmitted(target) {
+						continue
+					}
+					if target == declared.path || declared.path == "." || strings.HasPrefix(target, declared.path+"/") {
 						targetAllowed = true
 						break
 					}
@@ -726,10 +737,12 @@ func verifyDirectArchiveV2ArchivePaths(ctx context.Context, runner BorgCommandRu
 	if err != nil {
 		return nil, fmt.Errorf("verify v2 direct archive path confinement: %w", err)
 	}
-	for symlinkPath := range symlinkTargets {
+	if len(symlinkTargets) != 0 {
 		for candidate := range seenPaths {
-			if strings.HasPrefix(candidate, symlinkPath+"/") {
-				return nil, fmt.Errorf("verify v2 direct archive path confinement: symlink %q is an archive ancestor of %q", symlinkPath, candidate)
+			for ancestor := path.Dir(candidate); ancestor != "."; ancestor = path.Dir(ancestor) {
+				if _, present := symlinkTargets[ancestor]; present {
+					return nil, fmt.Errorf("verify v2 direct archive path confinement: symlink %q is an archive ancestor of %q", ancestor, candidate)
+				}
 			}
 		}
 	}
@@ -756,7 +769,10 @@ func directArchiveV2FetchPaths(prepared backupstrategy.PreparedDirectArchiveMani
 	for _, root := range manifest.Roots {
 		paths = append(paths, root.ArchivePath)
 	}
-	paths = append(paths, manifest.OperationalPackage.ArchivePath, manifest.ProvenancePackage.ArchivePath)
+	paths = append(paths, manifest.OperationalPackage.ArchivePath)
+	if manifest.RecoveryProfile == "" {
+		paths = append(paths, manifest.ProvenancePackage.ArchivePath)
+	}
 	for _, dep := range backupstrategy.AdditionalNotesRecoveryPackages(prepared) {
 		paths = append(paths, dep.Package.ArchivePath)
 	}

@@ -206,11 +206,11 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text("
         return bridge.execute_saved(request, self.server, self.projects, str(self.binary), str(self.home), str(self.mina), str(self.custom))
 
     def test_saved_modes_and_exact_continuation(self):
-        thread = "00000000-0000-4000-8000-000000000002"
+        thread = "00000000-0000-7000-8000-bb0dfd54d8ad"
         self.fake('''import json, pathlib, sys
 assert "--ephemeral" not in sys.argv and "--ignore-user-config" not in sys.argv
 assert "--json" in sys.argv and "--output-schema" in sys.argv
-print(json.dumps({"type":"thread.started", "thread_id":"00000000-0000-4000-8000-000000000002"}), flush=True)
+print(json.dumps({"type":"thread.started", "thread_id":"00000000-0000-7000-8000-bb0dfd54d8ad"}), flush=True)
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps({"outcome":"needs_input","answer":"", "question":"Which folder?"}))
 ''')
         for mode in ("mina", "project", "custom"):
@@ -229,9 +229,9 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps({"outcome
         for mode, cwd in (("mina", self.project), ("project", self.mina), ("custom", self.project)):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 bridge.validate_saved(self.saved(mode, cwd=str(cwd)), self.projects, str(self.mina), str(self.custom))
-        thread = "00000000-0000-4000-8000-000000000002"
+        thread = "00000000-0000-7000-8000-bb0dfd54d8ad"
         self.fake('''import json, time
-print(json.dumps({"type":"thread.started", "thread_id":"00000000-0000-4000-8000-000000000002"}), flush=True)
+print(json.dumps({"type":"thread.started", "thread_id":"00000000-0000-7000-8000-bb0dfd54d8ad"}), flush=True)
 time.sleep(10)
 ''')
         result = self.execute_saved(self.saved(timeout_seconds=1))
@@ -283,10 +283,10 @@ time.sleep(10)
 
     def test_saved_box_binding_is_immutable(self):
         roots = self.native_box_roots()
-        thread = "00000000-0000-4000-8000-000000000002"
+        thread = "00000000-0000-7000-8000-bb0dfd54d8ad"
         request = self.saved(cwd=str(self.company), box_id="box_company")
         self.fake('''import json, pathlib, sys
-print(json.dumps({"type":"thread.started", "thread_id":"00000000-0000-4000-8000-000000000002"}), flush=True)
+print(json.dumps({"type":"thread.started", "thread_id":"00000000-0000-7000-8000-bb0dfd54d8ad"}), flush=True)
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps({"outcome":"completed","answer":"done", "question":""}))
 ''')
         result = bridge.execute_saved(request, self.server, roots, str(self.binary), str(self.home), str(self.mina), str(self.custom))
@@ -473,13 +473,13 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text("
         roots = self.native_box_roots()
         request = self.saved(cwd=self.box_context["workdir"], box_id="box_company", box_context=self.box_context)
         request["mode"] = "box"
-        thread = "00000000-0000-4000-8000-000000000002"
+        thread = "00000000-0000-7000-8000-bb0dfd54d8ad"
         self.fake('''import json, os, pathlib, sys
 assert os.environ["LOOM_BOX_ID"] == "box_company"
 assert "GH_TOKEN" not in os.environ
 assert pathlib.Path(os.environ["CODEX_HOME"]).name == ".codex"
 assert "--profile" not in sys.argv
-print(json.dumps({"type":"thread.started", "thread_id":"00000000-0000-4000-8000-000000000002"}), flush=True)
+print(json.dumps({"type":"thread.started", "thread_id":"00000000-0000-7000-8000-bb0dfd54d8ad"}), flush=True)
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps({"outcome":"completed","answer":"done", "question":""}))
 ''')
         with patch.dict(os.environ, GH_TOKEN="ambient"):

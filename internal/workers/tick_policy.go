@@ -6,8 +6,37 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 )
+
+var policyLocations = struct {
+	sync.RWMutex
+	values map[string]*time.Location
+}{values: map[string]*time.Location{}}
+
+// Timezone data is immutable for this process/deployment. Keep only successful
+// lookups, with a fixed bound rather than an unbounded configuration cache.
+func policyLocation(zone string) (*time.Location, error) {
+	policyLocations.RLock()
+	location := policyLocations.values[zone]
+	policyLocations.RUnlock()
+	if location != nil {
+		return location, nil
+	}
+	location, err := time.LoadLocation(zone)
+	if err != nil {
+		return nil, err
+	}
+	policyLocations.Lock()
+	if cached := policyLocations.values[zone]; cached != nil {
+		location = cached
+	} else if len(policyLocations.values) < 64 {
+		policyLocations.values[zone] = location
+	}
+	policyLocations.Unlock()
+	return location, nil
+}
 
 const (
 	TickModeManual     = "manual"
@@ -110,7 +139,7 @@ func ParseTickPolicy(raw json.RawMessage) (TickPolicy, error) {
 		if policy.Timezone == "" || policy.Timezone == "Local" || policy.Timezone != strings.TrimSpace(policy.Timezone) {
 			return TickPolicy{}, fmt.Errorf("%w: daily_local tick policy requires an exact IANA timezone", ErrInvalid)
 		}
-		if _, err := time.LoadLocation(policy.Timezone); err != nil {
+		if _, err := policyLocation(policy.Timezone); err != nil {
 			return TickPolicy{}, fmt.Errorf("%w: daily_local tick policy timezone %q is not loadable: %v", ErrInvalid, policy.Timezone, err)
 		}
 		return policy, nil
@@ -164,7 +193,7 @@ func (p TickPolicy) NextAfter(now time.Time) *time.Time {
 		if err != nil {
 			return nil
 		}
-		location, err := time.LoadLocation(p.Timezone)
+		location, err := policyLocation(p.Timezone)
 		if err != nil {
 			return nil
 		}

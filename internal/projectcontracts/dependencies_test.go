@@ -1,10 +1,6 @@
 package projectcontracts
 
-import (
-	"testing"
-
-	"loom.local/loom/internal/modules"
-)
+import "testing"
 
 func TestCrossFacetDependenciesClassifyTargetsAndPolicy(t *testing.T) {
 	t.Run("invalid schedule target", func(t *testing.T) {
@@ -69,63 +65,6 @@ func TestCrossFacetDependenciesClassifyTargetsAndPolicy(t *testing.T) {
 		}
 		if !hasDiagnostic(diagnostics, "watched_root.delete_mode_implicit") {
 			t.Fatalf("missing delete policy diagnostic: %#v", diagnostics)
-		}
-	})
-
-	t.Run("module provider cannot collide with script provider", func(t *testing.T) {
-		diagnostics := collectDependencyDiagnostics(ValidationReport{
-			DerivedProviders: []PlanProvider{{Kind: "scripts", CompactAddress: "main@project-smoke"}},
-			Modules: []ModuleFacetItem{{
-				Key:          "example_module",
-				ManifestPath: "modules/example_module/module.json",
-				InstallPlan:  ModuleProjectInstallPlan{TargetNode: "main"},
-				Manifest: modules.Manifest{Provides: modules.ManifestProvides{Providers: []modules.ManifestProvider{{
-					ProviderKey: "project-smoke",
-					DisplayName: "Project Smoke",
-				}}}},
-			}},
-		})
-		if !hasDiagnostic(diagnostics, "module.provider_collides_with_local_provider") {
-			t.Fatalf("missing module provider collision diagnostic: %#v", diagnostics)
-		}
-	})
-
-	t.Run("module capability cannot collide with connector capability", func(t *testing.T) {
-		diagnostics := collectDependencyDiagnostics(ValidationReport{
-			Connectors: []ConnectorFacetItem{{
-				Key:             "example_connector",
-				ProviderAddress: "main@example_connector",
-				Capabilities: []ConnectorCapabilityItem{{
-					CapabilityAddress: "main@example_connector.ping",
-				}},
-			}},
-			Modules: []ModuleFacetItem{{
-				Key:          "example_module",
-				ManifestPath: "modules/example_module/module.json",
-				InstallPlan:  ModuleProjectInstallPlan{TargetNode: "main"},
-				Manifest: modules.Manifest{Provides: modules.ManifestProvides{
-					Providers: []modules.ManifestProvider{{
-						ProviderKey: "example_connector",
-						DisplayName: "Example Connector",
-					}},
-					Capabilities: []modules.ManifestCapability{{
-						ProviderKey:                 "example_connector",
-						EndpointName:                "ping",
-						CapabilityClassNamespace:    "module.example",
-						CapabilityClassName:         "Ping",
-						DisplayName:                 "Ping",
-						Form:                        "function",
-						ExecutionAuthorizationLevel: 1,
-						RiskLevel:                   "low",
-					}},
-				}},
-			}},
-		})
-		if !hasDiagnostic(diagnostics, "module.provider_collides_with_local_provider") {
-			t.Fatalf("missing module provider collision diagnostic: %#v", diagnostics)
-		}
-		if !hasDiagnostic(diagnostics, "module.capability_collides_with_local_capability") {
-			t.Fatalf("missing module capability collision diagnostic: %#v", diagnostics)
 		}
 	})
 }

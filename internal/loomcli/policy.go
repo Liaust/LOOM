@@ -18,48 +18,8 @@ import (
 func newPolicyCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "policy",
-		Short: "Explain and inspect LOOM policy decisions",
+		Short: "Read recorded LOOM policy decisions",
 	}
-
-	explainInput := policy.DecisionInput{}
-	explainCmd := &cobra.Command{
-		Use:   "explain <operation>",
-		Short: "Explain whether an operation is allowed, denied, or needs approval",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-
-			explainInput.Operation = args[0]
-			envelope, err := client.ExplainPolicy(ctx, correlationID, explainInput)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not explain policy decision.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			if opts.plainOutput {
-				fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.Decision.Decision)
-				return nil
-			}
-			renderPolicyExplanation(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	explainCmd.Flags().StringVar(&explainInput.ActorRef, "actor", "", "actor ID or key to evaluate")
-	explainCmd.Flags().StringVar(&explainInput.OriginNodeRef, "origin-node", "", "origin node ID or key to evaluate")
-	explainCmd.Flags().StringVar(&explainInput.ScopeRef, "scope", "", "scope ID, key, or slug to evaluate")
-	explainCmd.Flags().BoolVar(&explainInput.CreateApprovalRequest, "request-approval", false, "create or reuse a pending approval request when approval is required")
-	explainCmd.Flags().StringVar(&explainInput.ApprovalReason, "approval-reason", "", "reason to store on a created approval request")
-	explainCmd.Flags().IntVar(&explainInput.ApprovalTTLSeconds, "approval-ttl-seconds", 0, "approval request TTL in seconds")
-	cmd.AddCommand(explainCmd)
 
 	decisionsCmd := &cobra.Command{
 		Use:   "decisions",
@@ -103,7 +63,7 @@ func newPolicyCommand(opts *options) *cobra.Command {
 	listCmd.Flags().StringVar(&decisionFilter.TargetNodeRef, "target-node", "", "filter by target node ID or key")
 	listCmd.Flags().StringVar(&decisionFilter.Operation, "operation", "", "filter by exact operation string")
 	listCmd.Flags().StringVar(&decisionFilter.Decision, "decision", "", "filter by allow, deny, or approval_required")
-	listCmd.Flags().StringVar(&decisionFilter.CapabilityEndpointRef, "capability", "", "filter by capability endpoint ID or compact address")
+	listCmd.Flags().StringVar(&decisionFilter.CapabilityEndpointRef, "capability", "", "filter recorded decisions by historical endpoint ID or address")
 	listCmd.Flags().StringVar(&decisionFilter.ApprovalRef, "approval", "", "filter by approval ID or key")
 	listCmd.Flags().StringVar(&decisionFilter.GrantRef, "grant", "", "filter by grant ID or key")
 	decisionsCmd.AddCommand(listCmd)
@@ -148,40 +108,19 @@ func newPolicyCommand(opts *options) *cobra.Command {
 	return cmd
 }
 
-func renderPolicyExplanation(cmd *cobra.Command, explanation policy.PolicyExplanation) {
-	renderPolicyDecision(cmd, explanation.Decision)
-	if explanation.Target.CapabilityAddress != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Capability: %s\n", explanation.Target.CapabilityAddress)
-	}
-	if explanation.Target.ProviderAddress != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Provider: %s\n", explanation.Target.ProviderAddress)
-	}
-	if explanation.Target.TargetNodeKey != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Target node: %s (%s)\n", explanation.Target.TargetNodeKey, explanation.Target.TargetNodeID)
-	}
-	if explanation.Approval != nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "Approval: %s (%s, expires %s)\n", explanation.Approval.ApprovalID, explanation.Approval.Status, explanation.Approval.ExpiresAt.UTC().Format(time.RFC3339))
-	}
-	if explanation.Grant != nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "Grant: %s (%s)\n", explanation.Grant.GrantID, explanation.Grant.Status)
-	}
-}
-
 func renderPolicyDecisionList(cmd *cobra.Command, decisions []policy.Decision) {
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "ID\tDECISION\tREASON\tOPERATION\tACTOR\tTARGET\tAUTH\tCREATED")
+	fmt.Fprintln(writer, "ID\tDECISION\tREASON\tOPERATION\tACTOR\tTARGET\tCREATED")
 	for _, decision := range decisions {
 		fmt.Fprintf(
 			writer,
-			"%s\t%s\t%s\t%s\t%s\t%s\t%s/%s\t%s\n",
+			"%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			decision.PolicyDecisionID,
 			decision.Decision,
 			decision.ReasonCode,
 			decision.Operation,
 			ptrOrDash(decision.ActorID),
 			ptrOrDash(decision.TargetNodeID),
-			intPtrOrDash(decision.ActorAuthorizationLevel),
-			intPtrOrDash(decision.ExecutionAuthorizationLevel),
 			decision.CreatedAt.UTC().Format(time.RFC3339),
 		)
 	}
@@ -203,7 +142,6 @@ func renderPolicyDecision(cmd *cobra.Command, decision policy.Decision) {
 	fmt.Fprintf(cmd.OutOrStdout(), "Capability endpoint: %s\n", ptrOrDash(decision.CapabilityEndpointID))
 	fmt.Fprintf(cmd.OutOrStdout(), "Provider: %s\n", ptrOrDash(decision.ProviderID))
 	fmt.Fprintf(cmd.OutOrStdout(), "Risk: %s\n", ptrOrDash(decision.RiskLevel))
-	fmt.Fprintf(cmd.OutOrStdout(), "Authorization: actor=%s required=%s\n", intPtrOrDash(decision.ActorAuthorizationLevel), intPtrOrDash(decision.ExecutionAuthorizationLevel))
 	fmt.Fprintf(cmd.OutOrStdout(), "Approval: %s\n", ptrOrDash(decision.ApprovalID))
 	fmt.Fprintf(cmd.OutOrStdout(), "Grant: %s\n", ptrOrDash(decision.GrantID))
 	fmt.Fprintf(cmd.OutOrStdout(), "Context hash: %s\n", decision.ContextHash)

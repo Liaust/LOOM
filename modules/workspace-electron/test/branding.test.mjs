@@ -2,13 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 
-test('Loom display name preserves the existing private data and update identities',async()=>{
+test('Loom display name uses the public example bundle identity',async()=>{
   const read=relative=>readFile(new URL(relative,import.meta.url),'utf8');
   const main=await read('../src/main.mjs'),pack=await read('../scripts/package-mac.mjs');
   assert.match(main,/app\.setName\('Loom'\)/);
-  assert.match(main,/app\.setPath\('userData',path\.join\(app\.getPath\('appData'\),'LOOM Files'\)\)/);
+  assert.match(main,/app\.setPath\('userData',path\.join\(app\.getPath\('appData'\),'LOOM Files Source'\)\)/);
   assert.match(pack,/name:'Loom',icon/);
-  assert.match(pack,/appBundleId:'com\.liaust\.loom\.workspace'/);
+  assert.match(pack,/appBundleId:'org\.example\.loom\.workspace'/);
   assert.match(await read('../renderer/index.html'),/<title>Loom<\/title>/);
 });
 

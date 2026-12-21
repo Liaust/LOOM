@@ -136,56 +136,6 @@ func TestValidateAcceptsRepositoryCandidatePack(t *testing.T) {
 	}
 }
 
-func TestValidateAcceptsArchivistSkillAndWorkspaceContract(t *testing.T) {
-	pack := loadRepositoryPack(t)
-	report := Validate(pack)
-	if !report.Valid() || report.Warnings != 0 {
-		t.Fatalf("unexpected validation report: %#v", report)
-	}
-	if report.SkillCount != 9 || report.TemplateCount != 6 {
-		t.Fatalf("unexpected repository pack counts: %#v", report)
-	}
-	if !contains(pack.Catalogue.Roles, "archivist") || !contains(pack.Catalogue.VisibilityClasses, "archivist_operations") {
-		t.Fatalf("archivist catalogue contract missing: roles=%v visibility=%v", pack.Catalogue.Roles, pack.Catalogue.VisibilityClasses)
-	}
-	set := pack.Manifest.RecommendedSkillSets["archivist"].Visibility
-	if len(set) != 1 || set[0] != "shared_provenance" {
-		t.Fatalf("archivist skill set widened: %v", set)
-	}
-}
-
-func TestArchivistSkillRoutesRetrievalWithoutOperationalSurfaceWidening(t *testing.T) {
-	pack := loadRepositoryPack(t)
-	root := filepath.Join(pack.Root.Path, "skills", "use-loom-provenance")
-	var combined strings.Builder
-	for _, relative := range []string{"SKILL.md", "references/retrieval-routing.md", "references/reconciliation.md"} {
-		payload, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(relative)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		combined.Write(payload)
-		combined.WriteByte('\n')
-	}
-	content := combined.String()
-	for _, required := range []string{
-		"loom object", "loom notes", "loom provenance", "loom project",
-		"Independent retrievals", "exact", "candidates", "manual", "--details --json",
-	} {
-		if !strings.Contains(strings.ToLower(content), strings.ToLower(required)) {
-			t.Errorf("Archivist skill omits routing/control marker %q", required)
-		}
-	}
-	for _, forbidden := range []string{
-		"loom storage ", "loom node ", "loom backup ", "loom cloud ", "loom schedule ",
-		"loom automation ", "pass-cli", "pass://", "postgres://", "postgresql://",
-		"LOOM_PROVENANCE_DB_URL",
-	} {
-		if strings.Contains(content, forbidden) {
-			t.Errorf("Archivist skill widened into forbidden command or locator %q", forbidden)
-		}
-	}
-}
-
 func TestValidateEnforcesSkillLineLimits(t *testing.T) {
 	root := copyPackFixture(t)
 	path := filepath.Join(root, "skills", "fixture-skill", "SKILL.md")

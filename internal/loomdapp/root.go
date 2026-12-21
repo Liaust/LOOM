@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,7 +21,7 @@ import (
 	"loom.local/loom/internal/agents"
 	"loom.local/loom/internal/artifacts"
 	"loom.local/loom/internal/automation"
-	"loom.local/loom/internal/backupcoverage"
+	"loom.local/loom/internal/boards"
 	"loom.local/loom/internal/bootstrap"
 	"loom.local/loom/internal/box"
 	"loom.local/loom/internal/boxregistry"
@@ -37,6 +38,7 @@ import (
 	"loom.local/loom/internal/httpapi"
 	"loom.local/loom/internal/idempotency"
 	"loom.local/loom/internal/identity"
+	"loom.local/loom/internal/inbox"
 	"loom.local/loom/internal/jobs"
 	"loom.local/loom/internal/knowledge"
 	"loom.local/loom/internal/logging"
@@ -54,8 +56,8 @@ import (
 	"loom.local/loom/internal/policy"
 	"loom.local/loom/internal/projectactivation"
 	"loom.local/loom/internal/projects"
+	"loom.local/loom/internal/projectstate"
 	"loom.local/loom/internal/projectwatch"
-	"loom.local/loom/internal/provenance"
 	"loom.local/loom/internal/realtime"
 	"loom.local/loom/internal/requestctx"
 	"loom.local/loom/internal/routing"
@@ -77,7 +79,10 @@ import (
 )
 
 type options struct {
-	config config.Overrides
+	config              config.Overrides
+	healthReportSocket  string
+	healthReportGID     int
+	healthReportSources []string
 }
 
 type storageServiceRoots struct {
@@ -86,24 +91,6 @@ type storageServiceRoots struct {
 	UserBackups             string
 	Archive                 string
 	ArchiveRuntimeManifests string
-}
-
-type mainDatabaseCloser interface {
-	Close() error
-}
-
-type provenanceRuntimeCloser interface {
-	Close()
-}
-
-func closeRuntimeDatabases(mainDB mainDatabaseCloser, provenanceRuntime provenanceRuntimeCloser) error {
-	if provenanceRuntime != nil {
-		provenanceRuntime.Close()
-	}
-	if mainDB != nil {
-		return mainDB.Close()
-	}
-	return nil
 }
 
 func runtimeStorageRoots(cfg config.Config) storageServiceRoots {
@@ -172,18 +159,25 @@ func NewRootCommand() *cobra.Command {
 	cmd.PersistentFlags().StringVar(&opts.config.BoxPath, "box-path", "", "LOOM Box path")
 	cmd.PersistentFlags().StringVar(&opts.config.BoxProfile, "box-profile", "", "LOOM Box profile")
 	cmd.PersistentFlags().StringVar(&opts.config.DBURL, "db-url", "", "PostgreSQL connection URL")
-	cmd.PersistentFlags().StringVar(&opts.config.ProvenanceDBURL, "provenance-db-url", "", "dedicated provenance PostgreSQL connection URL")
+	cmd.PersistentFlags().StringVar(&opts.config.ProvenanceDBURL, "provenance-db-url", "", "retained Provenance database URL for recovery packages")
 	cmd.PersistentFlags().StringVar(&opts.config.SocketPath, "socket", "", "Unix socket path")
 	cmd.PersistentFlags().StringVar(&opts.config.HTTPListenAddr, "http-listen-addr", "", "optional private HTTP listen address")
-	cmd.PersistentFlags().StringVar(&opts.config.ServiceAllowlist, "service-allowlist", "", "reviewed target-node service allowlist path")
+	cmd.PersistentFlags().StringVar(&opts.config.ServiceAllowlist, "service-allowlist", "", "reviewed service allowlist for project archive safeguards")
 	cmd.PersistentFlags().StringVar(&opts.config.LogLevel, "log-level", "", "log level: debug, info, warn, error")
 	cmd.PersistentFlags().StringVar(&opts.config.MigrationsDir, "migrations-dir", "", "database migrations directory")
 	cmd.PersistentFlags().StringVar(&opts.config.AutoMigrate, "auto-migrate", "", "apply migrations before serving: true or false")
 	cmd.PersistentFlags().StringVar(&opts.config.BootstrapDev, "bootstrap-dev", "", "ensure deterministic development bootstrap records: true or false")
 	cmd.PersistentFlags().StringVar(&opts.config.BootstrapMode, "bootstrap-mode", "", "bootstrap mode: none, dev, production")
 
+	cmd.PersistentFlags().StringVar(&opts.healthReportSocket, "health-report-socket", "", "optional write-only Unix socket for service health")
+	cmd.PersistentFlags().IntVar(&opts.healthReportGID, "health-report-gid", -1, "group of the write-only Health socket")
+	cmd.PersistentFlags().StringSliceVar(&opts.healthReportSources, "health-report-source", nil, "trusted report peer as uid:service[:box_id]")
+
 	cmd.AddCommand(newServeCommand(opts))
 	cmd.AddCommand(newMigrateCommand(opts))
+	cmd.AddCommand(newLegacySearchMaintenanceCommand(opts))
+	cmd.AddCommand(newSearchPassagesCommand(opts))
+	cmd.AddCommand(newProtectionCommand(opts))
 	cmd.AddCommand(newVersionCommand())
 
 	return cmd
@@ -224,10 +218,9 @@ func newServeCommand(opts *options) *cobra.Command {
 				slog.Bool("bootstrap_dev", cfg.BootstrapDev),
 				slog.String("bootstrap_mode", cfg.BootstrapMode),
 				slog.Bool("db_configured", cfg.DBURL != ""),
-				slog.Bool("provenance_db_configured", cfg.ProvenanceDBURL != ""),
 			)
 
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
 			if cfg.AutoMigrate {
@@ -247,7 +240,7 @@ func newServeCommand(opts *options) *cobra.Command {
 				}
 			}
 
-			sqlDB, err := db.OpenSQL(ctx, cfg.DBURL)
+			sqlDB, knowledgeService, err := openCoreKnowledge(ctx, cfg)
 			if err != nil {
 				logger.Error("database connection failed",
 					slog.String("component", "db"),
@@ -256,34 +249,24 @@ func newServeCommand(opts *options) *cobra.Command {
 				return err
 			}
 
-			provenanceRuntime, provenanceReadiness, err := provenance.OpenRuntime(ctx, cfg.ProvenanceDBURL, cfg.AutoMigrate)
-			logger.Info("provenance database readiness",
-				slog.String("component", "provenance"),
-				slog.String("state", string(provenanceReadiness.State)),
-				slog.String("code", string(provenanceReadiness.Code)),
-				slog.String("database", provenanceReadiness.Database),
-				slog.String("role", provenanceReadiness.Role),
-				slog.Int("applied_head", provenanceReadiness.AppliedHead),
-				slog.Int("packaged_head", provenanceReadiness.PackagedHead),
-			)
-			if err != nil {
-				_ = sqlDB.Close()
-				return err
-			}
-			provenanceFoundation, err := provenance.NewFoundationAPI(provenanceRuntime)
-			if err != nil {
-				provenanceRuntime.Close()
-				_ = sqlDB.Close()
-				return err
-			}
 			defer func() {
-				if err := closeRuntimeDatabases(sqlDB, provenanceRuntime); err != nil {
+				if err := sqlDB.Close(); err != nil {
 					logger.Error("database shutdown failed",
 						slog.String("component", "db"),
 						slog.String("error", err.Error()),
 					)
 				}
 			}()
+
+			rankedNotes, rankedAccess, err := openOptionalRankedNotesSearch(
+				sqlDB, os.Getenv("LOOM_RANKED_NOTES_SEARCH_DSN"), os.Getenv("LOOM_KNOWLEDGE_GRANTS_FILE"),
+			)
+			if err != nil {
+				logger.Error("ranked Notes search disabled: invalid local reader or missing profile grants")
+			}
+			if rankedNotes != nil {
+				defer rankedNotes.Close()
+			}
 
 			bootstrapService := bootstrap.NewService(sqlDB)
 			switch cfg.BootstrapMode {
@@ -349,10 +332,6 @@ func newServeCommand(opts *options) *cobra.Command {
 			store := objectstore.New(cfg.ObjectStore)
 			objectService := objects.NewService(sqlDB, store)
 			searchService := search.NewService(sqlDB, store, knowledge.CurrentFileBodyDocumentSQL())
-			knowledgeService := knowledge.NewService(sqlDB, knowledge.WithNotesSearchBackend(cfg.NotesSearchBackend))
-			if err := knowledgeService.PrepareNotesSearchBackend(ctx); err != nil {
-				return err
-			}
 			storageCatalogService := storagecatalog.NewService(sqlDB)
 			workspaceArchiveService, workspaceArchiveErr := workspaceArchiveRuntime(cfg, storageCatalogService, os.Getenv("CREDENTIALS_DIRECTORY"))
 			if workspaceArchiveErr != nil {
@@ -388,7 +367,10 @@ func newServeCommand(opts *options) *cobra.Command {
 			})
 			scriptService := scripts.NewService(sqlDB)
 			artifactService := artifacts.NewService(sqlDB, objectService, searchService)
-			jobService := jobs.NewService(sqlDB, cfg.DataDir, scriptService, objectService, artifactService)
+			jobService := jobs.NewService(sqlDB, scriptService, objectService, artifactService)
+			nodeService := nodes.NewService(sqlDB)
+			activityState := configureActivity(ctx, nodeService.ResolveNodeRef, cfg.NodeID, os.Getenv(activityStateDirectoryEnv), jobService, logger)
+			defer activityState.close()
 			capabilityService := capabilities.NewService(sqlDB)
 			eventService := events.NewService(sqlDB)
 			var boxes *boxregistry.Catalog
@@ -414,58 +396,25 @@ func newServeCommand(opts *options) *cobra.Command {
 			wireWorkspaceActiveLocation(sqlDB, primaryWorkspaceRoots, workspaceArchiveService)
 			policyService := policy.NewService(sqlDB)
 			maintenanceService := maintenance.NewService(sqlDB)
+			maintenanceService.NativeProtection = nativeProtectionEnabled(cfg)
+			maintenanceService.MigrationStatus = func(ctx context.Context) migrations.Result {
+				return migrations.Status(ctx, cfg.DBURL, cfg.MigrationsDir)
+			}
 			maintenanceService.RecoveryDataDir = cfg.DataDir
-			seedReq, err := requestctx.ResolveBootstrap(ctx, sqlDB, "corr_bootstrap_capabilities")
-			if err != nil {
-				logger.Error("capability registry seed context failed",
-					slog.String("component", "capabilities"),
-					slog.String("error", err.Error()),
-				)
-				return err
-			}
-			seedResult, err := capabilities.SeedMainNodeRegistry(ctx, seedReq, capabilityService)
-			if err != nil {
-				logger.Error("capability registry seed failed",
-					slog.String("component", "capabilities"),
-					slog.String("error", err.Error()),
-				)
-				return err
-			}
-			logger.Info("capability registry seed check",
-				slog.String("component", "capabilities"),
-				slog.Int("providers_created", seedResult.ProvidersCreated),
-				slog.Int("classes_created", seedResult.ClassesCreated),
-				slog.Int("endpoints_created", seedResult.EndpointsCreated),
-				slog.Int("versions_created", seedResult.VersionsCreated),
-				slog.Int("usage_documents_created", seedResult.UsageDocumentsCreated),
-			)
 			statusService := loomstatus.NewService(sqlDB, healthService)
-			runtimeRegistry := routing.NewProviderRuntimeRegistry()
-			systemAdapter := routing.NewSystemAdapter(healthService, statusService)
-			systemAdapter.AgentEvents = hermesEventAdapter{DB: sqlDB, Config: cfg}
-			if err := runtimeRegistry.Register("main@system", systemAdapter); err != nil {
-				return err
+			routingService := routing.NewService(sqlDB)
+			localNode, localNodeErr := nodeService.GetNode(ctx, cfg.NodeID)
+			healthNodeID := cfg.NodeID
+			if localNodeErr == nil {
+				healthNodeID = localNode.NodeID
 			}
-			if err := runtimeRegistry.Register("main@script-runner", routing.NewScriptRunnerAdapter(jobService, version.Current().Version)); err != nil {
-				return err
-			}
-			if err := runtimeRegistry.RegisterRuntimeExecutor(routing.NewScriptRuntimeExecutor(jobService)); err != nil {
-				return err
-			}
-			if err := runtimeRegistry.RegisterRuntimeExecutor(routing.NewWorkflowRuntimeExecutor(jobService)); err != nil {
-				return err
-			}
-			if err := runtimeRegistry.RegisterRuntimeExecutor(routing.NewCommandRuntimeExecutor()); err != nil {
-				return err
-			}
-			if err := runtimeRegistry.RegisterRuntimeExecutor(routing.NewHTTPRuntimeExecutor()); err != nil {
-				return err
-			}
-			if err := runtimeRegistry.Register("main@loom-project-cockpit", modules.NewProjectCockpitAdapter(sqlDB)); err != nil {
-				return err
-			}
-			routingService := routing.NewServiceWithRuntime(sqlDB, policyService, runtimeRegistry)
-			if localNode, err := nodes.NewService(sqlDB).GetNode(ctx, cfg.NodeID); err == nil {
+			serviceReports := health.NewServiceReports(sqlDB, healthNodeID)
+			notifyProtectionHealth, stopProtectionHealth := protectionHealthPublisher(ctx, maintenanceService, serviceReports, logger)
+			defer stopProtectionHealth()
+			maintenanceService.ProtectionCompleted = notifyProtectionHealth
+			maintenanceService.ProtectionCompleted(maintenance.OperationKindMainBackup)
+			maintenanceService.ProtectionCompleted(maintenance.OperationKindCloudSnapshotUpload)
+			if localNodeErr == nil {
 				routingService.RemoteDispatchQueued = func(target string) {
 					if target == localNode.NodeID {
 						if err := noderuntime.NewStore(filepath.Join(cfg.DataDir, "node-agent")).RequestPoll(); err != nil {
@@ -474,7 +423,7 @@ func newServeCommand(opts *options) *cobra.Command {
 					}
 				}
 			}
-			automationService := automation.NewService(sqlDB, routingService)
+			automationService := automation.NewService(sqlDB)
 			communicationService := communication.NewService(sqlDB)
 			syncService := loomsync.NewServiceWithPrivateBackupRoot(sqlDB, storageRoots.UserBackups)
 			watchedRootsService := mainwatchedroots.NewServiceWithBackupRoot(sqlDB, storageRoots.UserBackups)
@@ -500,17 +449,14 @@ func newServeCommand(opts *options) *cobra.Command {
 			}
 			dropzoneService := dropzone.NewInspectionService(mainBoxResolved.RootPath, mainBoxRuntimeState.ReadRoot)
 			realtimeService := realtime.NewService(sqlDB)
-			agentsService := agents.NewServiceWithRuntime(sqlDB, routingService, realtimeService)
+			agentsService := agents.NewService(sqlDB)
 			moduleService := modules.NewServiceWithDataDir(sqlDB, cfg.DataDir)
 			projectActivationService := projectactivation.NewService(projectactivation.Deps{
 				Applications: serviceregistry.ApplicationHelperClient{SocketPath: serviceregistry.ApplicationSocketPath},
 				Projects:     projectService,
-				Scripts:      scriptService,
-				Workflows:    jobService.Workflows,
 				Capabilities: capabilityService,
 				Automation:   automationService,
 				Modules:      moduleService,
-				Events:       eventService,
 				Allowlists:   serviceregistry.FileAllowlistResolver{Path: cfg.ServiceAllowlist},
 			})
 			projectArchiveService := storagearchive.NewProjectRuntimeService(storagearchive.ProjectRuntimeDeps{
@@ -531,48 +477,21 @@ func newServeCommand(opts *options) *cobra.Command {
 				WatchedRoots: watchedRootsService,
 				Sync:         syncService,
 			})
-			workerRegistry := workers.NewRegistry()
-			if err := workerRegistry.Register(workerruntimes.NewSelfcheckRuntime(sqlDB)); err != nil {
-				return err
+			protection := mainProtection(cfg, sqlDB, maintenanceService, healthService, logger)
+			cloudRuntime := protection.Upload
+			nativeProtection := maintenanceService.NativeProtection
+			var workerRegistry *workers.Registry
+			if !nativeProtection {
+				workerRegistry = workers.NewRegistry()
+				if err := workerRegistry.Register(protection.Backup); err != nil {
+					return err
+				}
+				if err := workerRegistry.Register(cloudRuntime); err != nil {
+					return err
+				}
 			}
-			if err := workerRegistry.Register(workerruntimes.NewPolicyExpiryRuntime(policyService)); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewRealtimeExpiryRuntime(realtimeService)); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewDBMaintenanceRuntime(sqlDB, maintenanceService, cfg.DBURL, cfg.MigrationsDir)); err != nil {
-				return err
-			}
-			custodyRead := func(ctx context.Context) (func(), error) {
-				return storagecatalog.AcquireWorkspaceCustodyReader(ctx, sqlDB)
-			}
-			mainBackupRuntime := workerruntimes.NewMainBackupRuntime(sqlDB, maintenanceService, healthService, cfg.DBURL, cfg.DataDir, cfg.ObjectStore, version.Current().Version).WithProvenance(provenanceRuntime, cfg.ProvenanceDBURL).WithBoxCatalog(cfg.BoxCatalog)
-			mainBackupRuntime.CustodyRead = custodyRead
-			if err := workerRegistry.Register(mainBackupRuntime); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewProvenanceArchivistRuntime(provenanceFoundation)); err != nil {
-				return err
-			}
-			cloudRuntime := workerruntimes.NewCloudSnapshotUploadRuntime(maintenanceService, cfg.DataDir, cfg.NodeID, backupcoverage.OptionsFromConfig(cfg))
-			cloudRuntime.CustodyRead = custodyRead
-			if err := workerRegistry.Register(cloudRuntime); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewObjectStoreIntegrityRuntime(sqlDB, maintenanceService, cfg.ObjectStore)); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewIndexerTextRuntime(searchService)); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewKnowledgeIndexerRuntime(knowledgeService).
-				WithArchiveService(workspaceArchiveService, cfg.NodeID)); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewKnowledgeRootsRuntime(knowledgeService)); err != nil {
-				return err
-			}
+			integrity := workerruntimes.NewObjectStoreIntegrityRuntime(sqlDB, maintenanceService, cfg.ObjectStore)
+			sweeper := workerruntimes.NewJobSweeperRuntime(jobService)
 			// Keep the low-frequency projection reader's large prepared plans on
 			// one stable connection instead of churning with general worker traffic.
 			projectionDB, err := db.OpenSQL(ctx, cfg.DBURL)
@@ -583,9 +502,6 @@ func newServeCommand(opts *options) *cobra.Command {
 			projectionDB.SetMaxOpenConns(1)
 			projectionDB.SetMaxIdleConns(1)
 			projectionDB.SetConnMaxLifetime(0)
-			if err := registerNotesProjection(sqlDB, cfg, knowledgeService, knowledge.NewStore(projectionDB), workerRegistry); err != nil {
-				return err
-			}
 			var visionRuntime knowledge.VisionRuntime
 			if cfg.VisionEnabled {
 				visionRuntime = knowledge.OllamaVisionRuntime{Endpoint: cfg.VisionOllamaURL, Model: cfg.VisionModel}
@@ -595,9 +511,6 @@ func newServeCommand(opts *options) *cobra.Command {
 				Model:    cfg.EmbeddingModel,
 			})
 			if err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewKnowledgeHeavyRuntimeWithRuntimes(knowledgeService, visionRuntime, embeddingRuntime)); err != nil {
 				return err
 			}
 			var notesWorkspace *notesworkspacesync.Runtime
@@ -611,63 +524,31 @@ func newServeCommand(opts *options) *cobra.Command {
 					notesWorkspace.Archives = &knowledge.WorkspaceArchiveSourceReader{Knowledge: knowledgeService, Workspace: *workspaceArchiveService, NodeKey: cfg.NodeID}
 				}
 			}
-			if err := workerRegistry.Register(workerruntimes.NotesWorkspaceRuntime{Runtime: notesWorkspace}); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewKnowledgeEmbedderRuntime(knowledgeService, embeddingRuntime)); err != nil {
-				return err
+			manualNotes := notesMaintenance{
+				db: sqlDB, logger: logger,
+				admission:  workerruntimes.NewKnowledgeIndexerRuntime(knowledgeService).WithArchiveService(workspaceArchiveService, cfg.NodeID),
+				heavy:      workerruntimes.NewKnowledgeHeavyRuntimeWithRuntimes(knowledgeService, visionRuntime, embeddingRuntime),
+				embedder:   workerruntimes.NewKnowledgeEmbedderRuntime(knowledgeService, embeddingRuntime),
+				roots:      workerruntimes.NewKnowledgeRootsRuntime(knowledgeService),
+				projection: newNotesProjection(cfg, knowledgeService, knowledge.NewStore(projectionDB)),
+				workspace:  workerruntimes.NotesWorkspaceRuntime{Runtime: notesWorkspace},
 			}
 			projectDeclarations := newProjectDeclarationService(sqlDB, func() (config.Config, error) { return config.Load(opts.config) })
-			if err := workerRegistry.Register(workerruntimes.ApplicationBuilderRuntime{Coordinator: projectDeclarations.ApplicationBuilds}); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewJobRunnerRuntime(jobService, version.Current().Version)); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewJobSweeperRuntime(jobService)); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewAutomationSchedulerRuntime(automationService)); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewDirectEventIngestRuntime(automationService)); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewAutomationDispatcherRuntime(automationService)); err != nil {
-				return err
-			}
-			if err := workerRegistry.Register(workerruntimes.NewMainDocumentsImportRuntime(mainStorageService, mainDocumentsRoot)); err != nil {
-				return err
-			}
 			workerService := workers.NewService(sqlDB, workerRegistry, logger)
-			workerSeedReq, err := requestctx.ResolveBootstrap(ctx, sqlDB, "corr_bootstrap_workers")
-			if err != nil {
-				logger.Error("worker seed context failed",
-					slog.String("component", "workers"),
-					slog.String("error", err.Error()),
-				)
-				return err
+			workerWakes := &workers.QueueWakes{}
+			var workerSeedReq requestctx.Context
+			if workerRegistry != nil {
+				workerSeedReq, err = requestctx.ResolveBootstrap(ctx, sqlDB, "corr_bootstrap_workers")
+				if err != nil {
+					return err
+				}
+				if _, err := workerService.SeedBuiltins(ctx, workerSeedReq, ""); err != nil {
+					return err
+				}
+				workerWakes = workers.NewQueueWakes()
 			}
-			workerSeedResult, err := workerService.SeedBuiltins(ctx, workerSeedReq, "")
-			if err != nil {
-				logger.Error("worker seed failed",
-					slog.String("component", "workers"),
-					slog.String("error", err.Error()),
-				)
-				return err
-			}
-			logger.Info("worker seed check",
-				slog.String("component", "workers"),
-				slog.Int("kinds_created", workerSeedResult.KindsCreated),
-				slog.Int("kinds_updated", workerSeedResult.KindsUpdated),
-				slog.Int("instances_created", workerSeedResult.InstancesCreated),
-				slog.Int("instances_updated", workerSeedResult.InstancesUpdated),
-				slog.Int("health_created", workerSeedResult.HealthCreated),
-			)
-			workerWakes := workers.NewQueueWakes()
 			workerWakes.NodeDeliveryQueued = routingService.RemoteDispatchQueued
 			if notesWorkspace != nil {
-				notesWorkspace.Wake = func() { workerWakes.SignalLocal("notes_workspace_sync") }
 				workerWakes.NotesWorkspaceQueued = notesWorkspace.InvalidateEnrollment
 				workerWakes.NotesDependencyChanged = notesWorkspace.DependencyChanged
 				if err := notesWorkspace.WatchRecovery(ctx); err != nil {
@@ -681,7 +562,6 @@ func newServeCommand(opts *options) *cobra.Command {
 				}
 				defer notesWorkspace.CloseSourceWatches()
 			}
-			nodeService := nodes.NewService(sqlDB)
 			miniDashboardService := minidashboard.DomainService{
 				Node: minidashboard.NodeIdentity{Key: cfg.NodeID, Label: "MAIN"},
 				Deps: minidashboard.DomainDependencies{
@@ -695,6 +575,9 @@ func newServeCommand(opts *options) *cobra.Command {
 						return minidashboard.NetworkStatus(ctx, nodeService, communicationService, cloudstorage.DefaultConfigPath, time.Now().UTC())
 					},
 					Activity: func(ctx context.Context) (minidashboard.ActivityState, error) {
+						if nativeProtection {
+							return minidashboard.ProtectionActivity(ctx, maintenanceService, time.Now().UTC())
+						}
 						return minidashboard.ActivityStatus(ctx, workerService, time.Now().UTC())
 					},
 				},
@@ -703,7 +586,30 @@ func newServeCommand(opts *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			originalFiles := &workspacefiles.Service{Applications: serviceregistry.ApplicationHelperClient{SocketPath: serviceregistry.ApplicationSocketPath}, ApplicationProjectBoxes: projectService.ApplicationProjectBoxes}
+			originalFiles := &workspacefiles.Service{ApplicationProjectBoxes: projectService.ApplicationProjectBoxes}
+			var filingStorage workspacefiles.Root
+			if localNodeErr == nil {
+				filingStorage = configureStorageFiling(cfg, boxes, os.Getenv(storageWritableEnv), originalFiles)
+			}
+			if path, configured := os.LookupEnv("LOOM_APPLICATION_VIEWS_FILE"); configured {
+				// Never fall back to a different reader on a broken host binding.
+				raw, err := os.ReadFile(path)
+				if err == nil && localNodeErr == nil {
+					var views *serviceregistry.NativeApplicationBrowse
+					// The configured name may be a node key. Ownership is pinned to its durable ID.
+					views, err = serviceregistry.DecodeNativeApplicationBrowse(raw, localNode.NodeID, cfg.ApplicationDataBackupRoot)
+					if err == nil {
+						originalFiles.Applications = views
+					}
+				}
+				if localNodeErr != nil {
+					logger.Error("application files disabled: local node not found")
+				} else if err != nil {
+					logger.Error("application files disabled: invalid host views")
+				}
+			} else {
+				originalFiles.Applications = serviceregistry.ApplicationHelperClient{SocketPath: serviceregistry.ApplicationSocketPath}
+			}
 			if boxes != nil {
 				for _, b := range boxes.Boxes {
 					if b.Available && b.RootRef != "" {
@@ -713,7 +619,7 @@ func newServeCommand(opts *options) *cobra.Command {
 			}
 			for _, root := range []workspacefiles.Root{
 				{Ref: "box", Label: "Workspace", Node: cfg.NodeID, SourcePath: mainBoxResolved.RootPath, Verification: "not_checked"},
-				{Ref: "storage", Label: "Storage", Node: cfg.NodeID, SourcePath: cfg.StorageRoot, ReadOnly: true, Verification: "not_checked"},
+				{Ref: "storage", Label: "Storage", Node: cfg.NodeID, SourcePath: cfg.StorageRoot, BoxID: filingStorage.BoxID, BoxKey: filingStorage.BoxKey, SourceKind: filingStorage.SourceKind, Writable: filingStorage.Writable, ReadOnly: !filingStorage.Writable, Verification: "not_checked"},
 				// Retain the old reference for already-open previews and offline pins.
 				{Ref: "archive", Label: "Storage / Archive", Node: cfg.NodeID, SourcePath: cfg.ArchiveRoot, ReadOnly: true, Verification: "not_checked"},
 			} {
@@ -726,6 +632,27 @@ func newServeCommand(opts *options) *cobra.Command {
 			}
 			defer originalFiles.Close()
 			workspaceHost := minidashboard.NewHostCollector(cfg.StorageRoot)
+			retainedStorageReady := func(ctx context.Context, target string) error {
+				backupConfig, cloudConfig := protection.Backup.DefaultConfig(), cloudRuntime.DefaultConfig()
+				if !nativeProtection {
+					backup, err := workerService.InspectWorker(ctx, "main.main_backup")
+					if err != nil {
+						return err
+					}
+					cloud, err := workerService.InspectWorker(ctx, "main.cloud_snapshot_upload")
+					if err != nil {
+						return err
+					}
+					backupConfig, cloudConfig = backup.Instance.ConfigJSON, cloud.Instance.ConfigJSON
+				}
+				var settings struct {
+					Producer string `json:"producer_mode"`
+				}
+				if json.Unmarshal(backupConfig, &settings) != nil || settings.Producer != "recovery_packages_v1" {
+					return fmt.Errorf("current operational-package backup owner required")
+				}
+				return cloudRuntime.RetainedStorageReady(ctx, cloudConfig, target)
+			}
 			retainedRelocations := &storagearchive.RetainedRelocationService{Roots: storagearchive.TrustedWorkspaceRoots{BoxRoot: mainBoxResolved.RootPath, StorageRoot: cfg.StorageRoot}, Catalog: storageCatalogService}
 			retainedRelocations.Prove = func(ctx context.Context, ref storagearchive.WorkspacePathRef, bound string, inventory storagearchive.NoFollowInventory) (storagearchive.RetainedCustodyProof, error) {
 				return retainedRelocations.ProveSupported(ctx, workspaceArchiveService, ref, bound, inventory)
@@ -737,21 +664,7 @@ func newServeCommand(opts *options) *cobra.Command {
 				if !strings.HasPrefix(plan.CustodyID, "legacy-import:") && !strings.HasPrefix(plan.CustodyID, "lane:") && !(strings.HasPrefix(plan.CustodyID, "workspace:") && workspaceArchiveService != nil && workspaceArchiveService.NamedPlacement) {
 					return fmt.Errorf("this custody kind still requires its compatible restore/member reader")
 				}
-				backup, err := workerService.InspectWorker(ctx, "main.main_backup")
-				if err != nil {
-					return err
-				}
-				var settings struct {
-					Producer string `json:"producer_mode"`
-				}
-				if json.Unmarshal(backup.Instance.ConfigJSON, &settings) != nil || settings.Producer != "recovery_packages_v1" {
-					return fmt.Errorf("legacy retained relocation requires the current operational-package backup owner")
-				}
-				cloud, err := workerService.InspectWorker(ctx, "main.cloud_snapshot_upload")
-				if err != nil {
-					return err
-				}
-				return cloudRuntime.RetainedStorageReady(ctx, cloud.Instance.ConfigJSON, plan.Destination.AbsolutePath)
+				return retainedStorageReady(ctx, plan.Destination.AbsolutePath)
 			}
 			workspacePaths := workspacePathRuntime(sqlDB, originalFiles, primaryWorkspaceRoots, cfg.NodeID, projectService, storageCatalogService, workspaceArchiveService)
 			if workspacePaths != nil {
@@ -759,21 +672,7 @@ func newServeCommand(opts *options) *cobra.Command {
 					if plan.Kind == "relocate_project" {
 						return nil
 					}
-					backup, err := workerService.InspectWorker(ctx, "main.main_backup")
-					if err != nil {
-						return err
-					}
-					var settings struct {
-						Producer string `json:"producer_mode"`
-					}
-					if json.Unmarshal(backup.Instance.ConfigJSON, &settings) != nil || settings.Producer != "recovery_packages_v1" {
-						return fmt.Errorf("current operational-package backup owner required")
-					}
-					cloud, err := workerService.InspectWorker(ctx, "main.cloud_snapshot_upload")
-					if err != nil {
-						return err
-					}
-					return cloudRuntime.RetainedStorageReady(ctx, cloud.Instance.ConfigJSON, plan.Move.Destination.AbsolutePath)
+					return retainedStorageReady(ctx, plan.Move.Destination.AbsolutePath)
 				}
 			}
 			boxWorkspacePaths := map[string]*storagearchive.WorkspacePathService{}
@@ -813,9 +712,14 @@ func newServeCommand(opts *options) *cobra.Command {
 					boxProjectArchives[binding.ID] = boundProjects
 				}
 			}
-			var contextArchiveResolvers []projectContextArchiveForBox
+			developmentInspector := projectContextDevelopmentInspector{
+				HomeBoxID: func(ctx context.Context, id string) (string, error) {
+					return projectContextHomeBoxID(ctx, projectService, id)
+				},
+				PrimaryArchive: projectArchiveService,
+			}
 			if boxes != nil {
-				contextArchiveResolvers = append(contextArchiveResolvers, func(ctx context.Context, id string) (storagearchive.ProjectRuntimeService, error) {
+				developmentInspector.ArchiveForBox = func(_ context.Context, id string) (storagearchive.ProjectRuntimeService, error) {
 					if _, err := boxes.Get(id); err != nil {
 						return storagearchive.ProjectRuntimeService{}, err
 					}
@@ -824,24 +728,32 @@ func newServeCommand(opts *options) *cobra.Command {
 						return storagearchive.ProjectRuntimeService{}, fmt.Errorf("archive Box owner is unavailable")
 					}
 					return owner, nil
+				}
+			}
+			go workerWakes.Listen(ctx, cfg.DBURL, logger)
+			if workerRegistry != nil {
+				workerSupervisor := workers.NewSupervisor(workerService, logger)
+				workerSupervisor.Wakes = workerWakes
+				go workerSupervisor.Run(ctx, workerSeedReq)
+			}
+			if cfg.NodeRole == "main" {
+				startExpiry(ctx, sqlDB, policyService, realtimeService, logger)
+				go mainStorageService.Watch(ctx, logger, func(ctx context.Context) (bool, error) {
+					return legacyIntervalReady(ctx, sqlDB, "main.main_documents_import")
 				})
 			}
-			if err := seedProjectContextRefresh(ctx, sqlDB, cfg, provenanceFoundation, workerRegistry, logger, workerSeedReq, projectArchiveService, workerWakes, contextArchiveResolvers...); err != nil {
-				return fmt.Errorf("seed project context refresh: %w", err)
-			}
-			workerSupervisor := workers.NewSupervisor(workerService, logger)
-			workerSupervisor.Wakes = workerWakes
-			go workerSupervisor.Wakes.Listen(ctx, cfg.DBURL, logger)
-			go workerSupervisor.Run(ctx, workerSeedReq)
 			workspaceSystemDisk := minidashboard.NewHostCollector(cfg.DataDir)
 			workspaceHostConfig := minidashboard.DefaultConfig()
 			workspaceHostConfig.HostStaleAfter = 30 * time.Second
 			var workspaceHostMu sync.Mutex
 			var lastWorkspaceHost minidashboard.HostSnapshot
 			var lastWorkspaceDisk minidashboard.Metric
-			server := httpapi.NewServer(httpapi.Services{
+			services := httpapi.Services{
+				RankedNotesAccess:    rankedAccess,
+				RankedNotesReader:    rankedNotes,
 				DB:                   sqlDB,
 				Health:               healthService,
+				ServiceHealth:        serviceReports,
 				Status:               statusService,
 				Bootstrap:            bootstrapService,
 				Box:                  boxService,
@@ -854,6 +766,7 @@ func newServeCommand(opts *options) *cobra.Command {
 				BoxWorkspacePaths:    boxWorkspacePaths,
 				BoxWorkspaceArchives: boxWorkspaceArchives,
 				BoxProjectArchives:   boxProjectArchives,
+				WorkspaceHostHistory: readHostHistory,
 				WorkspaceHost: func(ctx context.Context) (minidashboard.HostSnapshot, minidashboard.Metric, error) {
 					workspaceHostMu.Lock()
 					defer workspaceHostMu.Unlock()
@@ -867,12 +780,15 @@ func newServeCommand(opts *options) *cobra.Command {
 					}
 					return lastWorkspaceHost, lastWorkspaceDisk, nil
 				},
-				Idempotency:           idempotency.NewService(sqlDB),
-				Identity:              identity.NewService(sqlDB),
-				Nodes:                 nodeService,
-				Scopes:                scopes.NewService(sqlDB),
-				Events:                eventService,
-				Projects:              projectService,
+				Idempotency: idempotency.NewService(sqlDB),
+				Identity:    identity.NewService(sqlDB),
+				Nodes:       nodeService,
+				Scopes:      scopes.NewService(sqlDB),
+				Events:      eventService,
+				Projects:    projectService,
+				ProjectRepos: httpapi.ProjectRepositoryServices{State: projectstate.Service{
+					Reader: projectService, LocalNode: cfg.NodeID, ProjectDevelopment: developmentInspector,
+				}},
 				ProjectActivation:     projectActivationService,
 				ProjectWatch:          projectWatchService,
 				ProjectArchive:        projectArchiveService,
@@ -889,36 +805,87 @@ func newServeCommand(opts *options) *cobra.Command {
 					return requestctx.ResolveBootstrap(ctx, sqlDB, correlationID)
 				},
 
-				StorageCatalog:       storageCatalogService,
-				StorageFidelity:      storageFidelityService,
-				StorageRetention:     storageRetentionService,
-				MainStorage:          mainStorageService,
-				Scripts:              scriptService,
-				Jobs:                 jobService,
-				Maintenance:          maintenanceService,
-				MiniDashboard:        miniDashboardService,
-				Artifacts:            artifactService,
-				Automation:           automationService,
-				HermesSchedules:      hermesSchedules,
-				Capabilities:         capabilityService,
-				ServiceAllowlists:    serviceregistry.FileAllowlistResolver{Path: cfg.ServiceAllowlist},
-				Policy:               policyService,
-				Routing:              routingService,
-				Communication:        communicationService,
-				Sync:                 syncService,
-				WatchedRoots:         watchedRootsService,
-				Realtime:             realtimeService,
-				Agents:               agentsService,
-				Modules:              moduleService,
-				Workers:              workerService,
-				Provenance:           provenanceFoundation,
-				ProvenanceAuthorizer: httpapi.NewPolicyProvenanceAuthorizer(policyService),
-				EmbeddingRuntime:     embeddingRuntime,
-				RuntimeConfig:        cfg,
+				StorageCatalog:   storageCatalogService,
+				StorageFidelity:  storageFidelityService,
+				StorageRetention: storageRetentionService,
+				MainStorage:      mainStorageService,
+				Scripts:          scriptService,
+				Jobs:             jobService,
+
+				Activity:               activityState.reader,
+				ActivityHostNodeID:     activityState.nodeID,
+				ActivityJobOnly:        activityState.jobOnly,
+				ActivityRecorderStatus: activityState.recorderStatus,
+				WorkspaceOverviewBytes: activityState.collector.OverviewRecorder(),
+
+				Maintenance:     maintenanceService,
+				MiniDashboard:   miniDashboardService,
+				Artifacts:       artifactService,
+				Automation:      automationService,
+				HermesSchedules: hermesSchedules,
+				Capabilities:    capabilityService,
+				Policy:          policyService,
+				Routing:         routingService,
+				Communication:   communicationService,
+				Sync:            syncService,
+				WatchedRoots:    watchedRootsService,
+				Realtime:        realtimeService,
+				Agents:          agentsService,
+				Modules:         moduleService,
+				Workers:         workerService,
+				RunTextIndex: func(ctx context.Context, req requestctx.Context, config json.RawMessage) (workers.RunOnceResult, error) {
+					release, err := lockOwnerOperation(ctx, sqlDB, "main.indexer_text")
+					if err != nil {
+						return workers.RunOnceResult{}, err
+					}
+					defer release()
+					return workerruntimes.NewIndexerTextRuntime(searchService).RunManual(ctx, req, config)
+				},
+				NotesMaintenance: manualNotes,
+				RunIntegrityScan: func(ctx context.Context, req requestctx.Context, metadata json.RawMessage) (workers.RunOnceResult, error) {
+					return manualMaintenance(ctx, sqlDB, req, "main.object_store_integrity_sample", integrity.DefaultConfig(), metadata, integrity.RunOnce)
+				},
+				RunJobSweep: func(ctx context.Context, req requestctx.Context) (workers.RunOnceResult, error) {
+					return manualMaintenance(ctx, sqlDB, req, "main.job_sweeper", sweeper.DefaultConfig(), nil, sweeper.RunOnce)
+				},
+				EmbeddingRuntime: embeddingRuntime,
+				RuntimeConfig:    cfg,
 
 				ProjectDeclaration: projectDeclarations,
-			}, logger)
+			}
+			if nativeProtection {
+				services.Protection = protection
+			}
+			if notesWorkspace != nil {
+				services.NotesWorkspaceReplica = notesWorkspace.Config.Replica
+			}
+			if cfg.NodeRole == "main" {
+				services.Boards = boards.Service{DB: sqlDB}
+				services.Inbox = inbox.Store{DB: sqlDB}
+				workUID := func(key string) *uint32 {
+					raw := os.Getenv(key)
+					if raw == "" {
+						return nil
+					}
+					uid, err := strconv.ParseUint(raw, 10, 32)
+					if err != nil {
+						logger.Error("Invalid work UID", "setting", key)
+						return nil
+					}
+					value := uint32(uid)
+					return &value
+				}
+				services.WorkOperatorUID = workUID("LOOM_WORK_OPERATOR_UID")
+				services.WorkAgentsUID = workUID("LOOM_WORK_AGENTS_UID")
+				operator, agents := services.WorkOperatorUID, services.WorkAgentsUID
+				if operator != nil && agents != nil && *operator == *agents {
+					logger.Error("Work device administration requires a dedicated operator UID")
+				}
+			}
+			server := httpapi.NewServer(services, logger)
 
+			stopHealthIntake := startHealthIntake(ctx, opts, cfg, boxes, serviceReports, logger)
+			defer stopHealthIntake()
 			if err := serveConfiguredListeners(ctx, cfg, server.Handler(), logger); err != nil {
 				logger.Error("loomd stopped with error",
 					slog.String("component", "loomd"),

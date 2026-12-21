@@ -11,18 +11,17 @@ func buildIndexedNotesLexicalCandidates(input NotesSearchInput, variants []notes
 	args := notesIndexedQueryArgs(input)
 	scope := notesIndexedScopeSQL(input, &args)
 	where := `sd.source_kind IN ('knowledge_chunk','knowledge_object_metadata') AND sd.index_version='knowledge_bm25_v1'`
-	matchSource, scopeCTE, fallbackScope := "search.search_documents", "", ""
+	matchSource, scopeCTE := "search.search_documents", ""
 	if notesIndexedHasScope(input) {
 		matchSource = "scoped_documents"
 		// Preserve the scope relation without hiding its existing native indexes.
 		scopeCTE = `scoped_documents AS NOT MATERIALIZED (
- SELECT sd.search_document_id,sd.source_kind,sd.index_version,sd.notes_object_id,sd.tsv,sd.notes_fields,sd.metadata,sd.recency_at
+ SELECT sd.search_document_id,sd.source_kind,sd.index_version,sd.tsv,sd.notes_fields,sd.metadata,sd.body
  FROM search.search_documents sd
  JOIN knowledge.knowledge_objects ko ON ko.knowledge_object_id=sd.notes_object_id
  JOIN knowledge.notes_source_roots root ON root.notes_source_root_id=ko.notes_source_root_id
  WHERE ` + where + ` AND ` + scope + `),
  `
-		fallbackScope = ` JOIN scoped_documents scoped USING(search_document_id)`
 	}
 	budget := fmt.Sprint(notesIndexedBudget(input))
 	fallbackOrdinals := []string{}
@@ -36,6 +35,13 @@ func buildIndexedNotesLexicalCandidates(input NotesSearchInput, variants []notes
 		fallbackEnabled = "request.ordinal IN (" + strings.Join(fallbackOrdinals, ",") + ")"
 	}
 	pattern := `('%' || replace(replace(replace(qt.term,'!','!!'),'%','!%'),'_','!_') || '%') ESCAPE '!'`
+	phraseFilter := ""
+	if len(input.Phrases) > 0 {
+		// Exact evidence is required regardless of which indexed lane found the
+		// document. Apply it before scoring and limiting each pool. Keep the
+		// original joined-field predicate, including matches across the boundary.
+		phraseFilter = ` AND NOT EXISTS (SELECT 1 FROM query_phrases qp WHERE strpos(lower(sd.notes_fields || ' ' || sd.body),qp.phrase)=0)`
+	}
 	objectLimit := fmt.Sprintf("CASE WHEN request.lifecycle='archived' THEN request.candidate_limit ELSE %d END", notesIndexedObjectLimit(input))
 	if input.fileView {
 		objectLimit = fmt.Sprint(notesIndexedObjectCandidateLimit)
@@ -57,7 +63,7 @@ func buildIndexedNotesLexicalCandidates(input NotesSearchInput, variants []notes
  OR (SELECT count(*) FROM (SELECT 1 FROM primary_ids LIMIT ` + budget + `) bounded)<` + budget + `)
  ), literal_fallback AS MATERIALIZED (
  SELECT DISTINCT hit.search_document_id FROM literal_terms qt CROSS JOIN LATERAL (
- SELECT sd.search_document_id FROM search.search_documents sd` + fallbackScope + ` CROSS JOIN native_query nq
+ SELECT sd.search_document_id FROM ` + matchSource + ` sd CROSS JOIN native_query nq
  WHERE ` + where + ` AND (sd.notes_fields LIKE ` + pattern + ` OR lower(sd.body) LIKE ` + pattern + `)
  ORDER BY ts_rank_cd(sd.tsv,nq.query,32) DESC,sd.metadata->>'relative_path',sd.search_document_id
  LIMIT ` + budget + `
@@ -66,31 +72,24 @@ func buildIndexedNotesLexicalCandidates(input NotesSearchInput, variants []notes
  SELECT sd.search_document_id,ko.knowledge_object_id,ko.relative_path,custody.source_lifecycle,
  ts_rank_cd(sd.tsv,nq.query,32)::double precision score,false unfiltered
  FROM (SELECT search_document_id FROM primary_ids UNION SELECT search_document_id FROM literal_fallback) hit
- JOIN ` + matchSource + ` sd USING(search_document_id)
+ JOIN search.search_documents sd USING(search_document_id)
  JOIN knowledge.knowledge_objects ko ON ko.knowledge_object_id=sd.notes_object_id
  JOIN knowledge.notes_source_roots root ON root.notes_source_root_id=ko.notes_source_root_id
  JOIN knowledge.notes_object_custody custody ON custody.knowledge_object_id=ko.knowledge_object_id
- CROSS JOIN native_query nq WHERE ` + scope + `
- AND NOT EXISTS (SELECT 1 FROM query_phrases qp WHERE NOT (
- sd.tsv @@ phraseto_tsquery('simple',qp.phrase) OR
- sd.notes_fields LIKE ('%' || replace(replace(replace(qp.phrase,'!','!!'),'%','!%'),'_','!_') || '%') ESCAPE '!'
- OR EXISTS (SELECT 1 FROM search.search_documents phrase_document
- WHERE phrase_document.search_document_id=sd.search_document_id
- AND strpos(lower(phrase_document.body),qp.phrase)>0)
- OR EXISTS (SELECT 1 FROM all_query_terms qt WHERE qt.key<>qt.term)))
+ CROSS JOIN native_query nq WHERE ` + scope + phraseFilter + `
  ), requests AS (SELECT * FROM ` + notesIndexedRequests(variants, notesIndexedBudget(input)) + `),
  unfiltered_fallback AS MATERIALIZED (
  SELECT request.ordinal,hit.* FROM requests request CROSS JOIN native_query nq CROSS JOIN LATERAL (
  SELECT sd.search_document_id,ko.knowledge_object_id,ko.relative_path,custody.source_lifecycle,
  ts_rank_cd(sd.tsv,nq.fallback_query,32)::double precision score,true unfiltered
- FROM ` + matchSource + ` sd
+ FROM search.search_documents sd
  JOIN knowledge.knowledge_objects ko ON ko.knowledge_object_id=sd.notes_object_id
  JOIN knowledge.notes_source_roots root ON root.notes_source_root_id=ko.notes_source_root_id
  JOIN knowledge.notes_object_custody custody ON custody.knowledge_object_id=ko.knowledge_object_id
  WHERE ` + where + ` AND ` + scope + ` AND custody.source_lifecycle=request.lifecycle
  AND nq.query<>nq.fallback_query AND sd.tsv @@ nq.fallback_query AND NOT sd.tsv @@ nq.query
  AND NOT EXISTS (SELECT 1 FROM primary_ids primary_hit WHERE primary_hit.search_document_id=sd.search_document_id)
- AND ` + fallbackEnabled + `
+ AND ` + fallbackEnabled + phraseFilter + `
  ORDER BY score DESC,ko.relative_path,sd.search_document_id LIMIT request.candidate_limit
  ) hit
  ), indexed_scores AS MATERIALIZED (
@@ -119,7 +118,6 @@ func buildIndexedNotesLexicalCandidates(input NotesSearchInput, variants []notes
  WHERE ` + notesObservedSourcePresentSQL("ko") + ` AND ` + notesPublishedVersionSQL("ko", "kc", "kov", false, false) + `
  AND (sd.source_kind='knowledge_object_metadata' OR kc.knowledge_chunk_id IS NOT NULL)
  AND (NOT pool.require_current OR ` + notesPublicationCurrentSQL("ko", "kov") + `)
- AND NOT EXISTS (SELECT 1 FROM query_phrases qp WHERE strpos(lower(sd.notes_fields || ' ' || sd.body),qp.phrase)=0)
  AND NOT EXISTS (SELECT 1 FROM all_query_terms qt WHERE strpos(qt.term,'_')>0
  AND NOT COALESCE((sd.metadata->'tags') ? qt.term,false) AND strpos(lower(sd.notes_fields || ' ' || sd.body),qt.term)=0)
  ) SELECT status.ordinal,COALESCE(result.search_document_id,''),COALESCE(result.knowledge_object_id,''),status.truncated,COALESCE(result.score,0),COALESCE(result.unfiltered,false)

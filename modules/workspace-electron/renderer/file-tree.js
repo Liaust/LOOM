@@ -1,22 +1,29 @@
 import { DirectoryTree } from './tree-model.js';
 import { TreeSelection, treeEntryKey } from './tree-selection.js';
-import {isBoxRef,isWritableBox} from '../src/box-roots.mjs';
-import {visibleExplorerEntries} from './explorer-visibility.js';
+import {isWritableBox,isWritableFileRoot} from '../src/box-roots.mjs';
+import {visibleExplorerEntries,explorerVisibilityMode} from './explorer-visibility.js';
 const internal='application/x-loom-entry';
+function indent(row,depth,offset=0){
+  const padding=5+(depth-1)*15;
+  row.style.paddingLeft=`${padding+offset}px`;
+  // Keep a usable label at arbitrary depth; the explorer already scrolls.
+  row.style.minWidth=`${padding+130}px`;
+}
 export const fileDropEffect=(source,destination,roots=[])=>{
-  const writable=ref=>isWritableBox(roots.find(root=>root.ref===ref)||ref==='box'&&{ref:'box'});
-  if(source==='mac')return destination==='mac'?'move':writable(destination)?'copy':null;
-  if(isBoxRef(source)&&isBoxRef(destination))return source===destination&&writable(source)?'move':null;
-  return ['box','storage'].includes(source)&&['box','storage'].includes(destination)?'move':null;
+  const target=roots.find(root=>root.ref===destination)||destination==='box'&&{ref:'box'};
+  if(source==='mac')return destination==='mac'?'move':isWritableBox(target)?'copy':null;
+  return source===destination&&isWritableFileRoot(target)?'move':null;
 };
 
 export class FileTree {
-  constructor(container, { loader, roots, selected, openFile, selectFolder, contextMenu, command, icon, icons, decorate,dropFiles,dropEntry,hideReadmeAgents=false,onScopes }) {
+  constructor(container, { loader, roots, selected, openFile, selectFolder, contextMenu, command, icon, icons, decorate,dropFiles,dropEntry,visibilityMode='off',onScopes }) {
     this.container = container;
     this.model = new DirectoryTree(loader);
     this.selection = new TreeSelection();
+    this.selectionIdentity = '[]';
+    this.selectionRevision = 0;
     this.rowEntries = new WeakMap();
-    this.hideReadmeAgents = hideReadmeAgents === true;
+    this.visibilityMode = explorerVisibilityMode(visibilityMode).id;
     container.setAttribute('aria-multiselectable', 'true');
     Object.assign(this, { roots, selected, openFile, selectFolder, contextMenu, command, icon, icons, decorate, dropEntry,onScopes });
     if(dropFiles||dropEntry){
@@ -34,16 +41,17 @@ export class FileTree {
     }
   }
 
-  setHideReadmeAgents(hidden) {
-    const value = hidden === true;
-    if (this.hideReadmeAgents === value) return;
-    this.hideReadmeAgents = value;
+  setVisibilityMode(mode) {
+    const value = explorerVisibilityMode(mode).id;
+    if (this.visibilityMode === value) return;
+    this.visibilityMode = value;
     this.render();
   }
 
   render() {
     const focused = this.container.contains(document.activeElement) ? document.activeElement.dataset.treeKey : null;
     const scroll = this.container.scrollTop;
+    const horizontal = this.container.scrollLeft;
     const renderNode = (root, entry, depth, isRoot = false) => {
       if(entry.root_ref){root=entry.source||this.roots().find(r=>r.ref===entry.root_ref)||root;entry={name:entry.name,relative_path:'',kind:'directory'};isRoot=true;}
       const relative = entry.relative_path;
@@ -56,7 +64,7 @@ export class FileTree {
       const item = { root: root.ref, path: relative, directory, isRoot, ...(entry.member ? { member: entry.member } : {}) };
       this.rowEntries.set(row, item);
       row.className = `tree-row${isRoot ? ' tree-root' : ''}`;
-      row.style.paddingLeft=`${5+Math.min(depth-1,6)*7}px`;
+      indent(row,depth);
       row.setAttribute('role', 'treeitem');
       row.setAttribute('aria-level', String(depth));
       row.setAttribute('aria-label', isRoot ? `${root.label} ${root.node === 'mac' ? 'Mac' : 'Main'}` : entry.name);
@@ -65,14 +73,16 @@ export class FileTree {
       row.dataset.root = root.ref;
       row.dataset.path = relative;
       row.dataset.directory = String(directory);
-      if(!isRoot&&this.dropEntry&&(isWritableBox(root)||['storage','mac'].includes(root.ref))){row.draggable=true;row.ondragstart=event=>{this.dragSource={root:root.ref,box_id:root.box_id,path:relative,directory};event.dataTransfer.effectAllowed=root.ref==='mac'?'copyMove':'move';event.dataTransfer.setData(internal,JSON.stringify(this.dragSource));};row.ondragend=()=>{this.dragSource=null;};}
+      if(!isRoot&&this.dropEntry&&(isWritableFileRoot(root)||root.ref==='mac')){row.draggable=true;row.ondragstart=event=>{this.dragSource={root:root.ref,box_id:root.box_id,path:relative,directory,kind:entry.kind,revision:entry.revision};event.dataTransfer.effectAllowed=root.ref==='mac'?'copyMove':'move';event.dataTransfer.setData(internal,JSON.stringify(this.dragSource));};row.ondragend=()=>{this.dragSource=null;};}
       row.tabIndex = -1;
       row.dataset.tooltip = `${root.rootLabel||root.label}/${relative}`;
       const chevron = directory ? this.icon(expanded ? 'chevron-down' : 'chevron-right') : document.createElement('span');
       chevron.classList.add('tree-chevron');
       const symbol = isRoot ? root.source_kind?.startsWith('application_data')?'database':root.node === 'mac' ? 'hard-drive' : root.ref === 'archive' ? 'archive' : 'server' : archive?'file-archive':directory ? expanded ? 'folder-open' : 'folder' : /\.pdf$/i.test(entry.name) ? 'file-type' : 'file-text';
       const label = document.createElement('span'); label.className = 'tree-label'; label.textContent = entry.name;
-      row.append(chevron, this.icon(symbol), label);
+      const entryIcon=this.icon(symbol);
+      if(!isRoot){entryIcon.dataset.fileIcon='true';entryIcon.dataset.fileName=entry.name;entryIcon.dataset.fileDirectory=String(directory);entryIcon.dataset.fileExpanded=String(expanded);}
+      row.append(chevron, entryIcon, label);
       if (!directory && this.decorate) row.append(this.decorate(entry));
       if (isRoot) { const location = document.createElement('small'); location.textContent = root.node === 'mac' ? 'Mac' : 'Main'; row.append(location); }
       row.onclick = event => this.activate(row, event);
@@ -87,21 +97,21 @@ export class FileTree {
       group.append(row);
       if (expanded) {
         const entries = branch.page?.entries || [];
-        const visibleEntries = visibleExplorerEntries(entries, this.hideReadmeAgents);
+        const visibleEntries = visibleExplorerEntries(entries, this.visibilityMode);
         const children = document.createElement('div'); children.className = 'tree-children'; children.setAttribute('role', 'group');
-        if(this.creation?.root===root.ref&&this.creation.path===relative)children.append(this.creationRow());
+        if(this.creation?.root===root.ref&&this.creation.path===relative)children.append(this.creationRow(depth+1));
         for (const child of visibleEntries) children.append(renderNode(root, child, depth + 1));
         if (branch.error) {
           const retry = document.createElement('button'); retry.className = 'tree-message tree-retry'; retry.textContent = 'Could not load · retry'; retry.dataset.tooltip = branch.error;
-          retry.onclick = () => this.load(root.ref, relative, { refresh: true }); children.append(retry);
+          indent(retry,depth+1,43);retry.onclick = () => this.load(root.ref, relative, { refresh: true }); children.append(retry);
         } else if (branch.pending && !branch.page) {
-          const loading = document.createElement('div'); loading.className = 'tree-message'; loading.textContent = 'Loading'; children.append(loading);
+          const loading = document.createElement('div'); loading.className = 'tree-message'; loading.textContent = 'Loading';indent(loading,depth+1,43); children.append(loading);
         } else if (branch.page && !visibleEntries.length && !branch.page.has_more) {
-          const empty = document.createElement('div'); empty.className = 'tree-message'; empty.textContent = entries.length ? 'No visible files' : 'Empty folder'; children.append(empty);
+          const empty = document.createElement('div'); empty.className = 'tree-message'; empty.textContent = entries.length ? 'No visible files' : 'Empty folder';indent(empty,depth+1,43); children.append(empty);
         }
         if (branch.page?.has_more) {
           const more = document.createElement('button'); more.className = 'tree-message tree-more'; more.textContent = branch.pending ? 'Loading' : 'Load more'; more.disabled = Boolean(branch.pending);
-          more.onclick = () => this.load(root.ref, relative, { more: true }); children.append(more);
+          indent(more,depth+1,43);more.onclick = () => this.load(root.ref, relative, { more: true }); children.append(more);
         }
         group.append(children);
       }
@@ -120,6 +130,7 @@ export class FileTree {
     (focus || selected || rows[0])?.setAttribute('tabindex', '0');
     if (focused) (focus || selected || rows[0])?.focus({ preventScroll: true });
     this.container.scrollTop = scroll;
+    this.container.scrollLeft = horizontal;
     if(this.creation&&(this.creation.focus||editing)){const input=this.container.querySelector('.tree-create-input');input?.focus({preventScroll:true});if(creationSelection)input?.setSelectionRange(...creationSelection);else input?.scrollIntoView({block:'nearest'});this.creation.focus=false;}
   }
 
@@ -142,8 +153,9 @@ export class FileTree {
     this.container.querySelector('.tree-create-input')?.closest('.tree-create')?.remove();
     return true;
   }
-  creationRow(){
+  creationRow(depth=2){
     const value=this.creation,row=document.createElement('div');row.className='tree-create';row.append(this.icon(value.directory?'folder':'file-text'));
+    indent(row,depth,19);
     const input=document.createElement('input');input.className='tree-create-input';input.value=value.name;input.placeholder=value.placeholder;input.setAttribute('aria-label',value.directory?'New folder name':'New file name');input.disabled=Boolean(value.busy);input.spellcheck=false;input.oninput=()=>{value.name=input.value;};
     input.onblur=()=>queueMicrotask(()=>{if(!this.namingPointer&&this.creation===value&&this.container.querySelector('.tree-create-input')!==document.activeElement)this.cancelEmptyCreate();});
     input.onkeydown=async event=>{
@@ -164,6 +176,11 @@ export class FileTree {
   selectedEntries() { return this.selection.entries(); }
 
   updateSelection() {
+    const identity=JSON.stringify(this.selectedEntries().map(treeEntryKey));
+    if(identity!==this.selectionIdentity){
+      this.selectionIdentity=identity;
+      this.selectionRevision++;
+    }
     for (const row of this.container.querySelectorAll('[role=treeitem]')) {
       const selected = this.selection.has(this.rowEntries.get(row));
       row.setAttribute('aria-selected', String(selected));

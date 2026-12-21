@@ -1,0 +1,239 @@
+#!/run/current-system/sw/bin/bash -p
+# Root-owned runtime rules for the private Buzz listener on Main.
+
+fail() {
+  printf 'loom-buzz-edge-route: %s\n' "$*" >&2
+  exit 1
+}
+
+valid_address() {
+  local address_pattern='^10\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.([1-9][0-9]{0,2})$'
+  [[ $1 =~ $address_pattern ]] &&
+    ((BASH_REMATCH[1] <= 255 && BASH_REMATCH[2] <= 255 &&
+      BASH_REMATCH[3] >= 2 && BASH_REMATCH[3] <= 254))
+}
+
+configure() {
+  [[ $# == 4 ]] || fail 'usage: loom-buzz-edge-route {install|check|withdraw} MAIN_IPV4 MAC_IPV4 PHONE_IPV4'
+  action=$1
+  case $action in install|check|withdraw) ;; *) fail 'unknown action' ;; esac
+
+  main_address=$2 mac_address=$3 phone_address=$4
+  valid_address "$main_address" && valid_address "$mac_address" && valid_address "$phone_address" &&
+    [[ ${main_address%.*} == "${mac_address%.*}" &&
+       ${main_address%.*} == "${phone_address%.*}" &&
+       $main_address != "$mac_address" && $main_address != "$phone_address" &&
+       $mac_address != "$phone_address" ]] ||
+    fail 'use three distinct canonical host addresses on one private 10.x.y.0/24, excluding the hub'
+
+  owner=loom-buzz-edge-route-
+  owner_comment='(^|[[:blank:]])--comment[[:blank:]]+"?'${owner}'([^"[:blank:]]*)'
+}
+
+trusted_tool() {
+  local name=$1 path store_bin='^/nix/store/[a-z0-9]{32}-[^/]+/s?bin/'
+  path=$(type -P "$name") || fail "$name is missing from the system PATH"
+  [[ $path == "/run/current-system/sw/bin/$name" || $path =~ ${store_bin}${name}$ ]] ||
+    fail "$name must come from the system profile or the supplied Nix systemd PATH"
+  printf '%s\n' "$path"
+}
+
+system_iptables() { "$iptables_command" "$@"; }
+system_ip() { "$ip_command" "$@"; }
+
+require_address() {
+  local addresses interface family address ignored
+  addresses=$(system_ip -o -4 address show dev wg0 up) || fail 'cannot inspect wg0'
+  while read -r ignored interface family address ignored; do
+    [[ $interface == wg0 && $family == inet && $address == "$main_address/24" ]] && return 0
+  done <<< "$addresses"
+  fail 'Main address is missing from active wg0'
+}
+
+rule() {
+  local name=$1 operation=$2 peer table chain
+  local -a match target
+  shift 2
+  case $name in
+    mac-*) peer=$mac_address ;;
+    phone-*) peer=$phone_address ;;
+  esac
+  case $name in
+    mac-dnat|phone-dnat)
+      table=nat chain=PREROUTING
+      match=(-i wg0 -s "$peer/32" -d "$main_address/32" -p tcp -m tcp --dport 443)
+      target=(-j DNAT --to-destination "$main_address:9443")
+      ;;
+    mac-allow|phone-allow)
+      table=filter chain=nixos-fw
+      match=(-i wg0 -s "$peer/32" -d "$main_address/32" -p tcp -m tcp --dport 9443
+             -m conntrack --ctdir ORIGINAL --ctorigdst "$main_address/32" --ctorigdstport 443)
+      target=(-j ACCEPT)
+      ;;
+    deny)
+      table=filter chain=nixos-fw
+      match=(-d "$main_address/32" -p tcp -m tcp --dport 9443)
+      target=(-j DROP)
+      ;;
+    *) fail 'invalid internal rule name' ;;
+  esac
+  system_iptables -w 5 -t "$table" "$operation" "$chain" "$@" "${match[@]}" \
+    -m comment --comment "$owner$name" "${target[@]}"
+}
+
+contains_rule() { [[ $present == *" $1 "* ]]; }
+
+# List a whole table to detect owner comments on the wrong chain as well as
+# modified rules and duplicates. Use -C to verify the exact matches and target.
+scan_table() {
+  local table=$1 chain=$2 header=$3
+  shift 3
+  local listing line name candidate order previous_order=0 chain_seen=0
+  local chain_rules=0 owned_rules=0 first_input=
+  listing=$(system_iptables -w 5 -t "$table" -S) || fail "cannot inspect the $table table"
+  while IFS= read -r line; do
+    [[ $line == "$header" ]] && chain_seen=1
+    if [[ -z $first_input && $line == '-A INPUT '* ]]; then
+      first_input=$line
+    fi
+    if [[ $line == "-A $chain "* ]]; then
+      ((chain_rules += 1))
+    fi
+    [[ $line =~ $owner_comment ]] || continue
+    name=${BASH_REMATCH[2]}
+    order=0
+    for candidate; do
+      ((order += 1))
+      [[ $candidate == "$name" ]] && break
+    done
+    if [[ $line != "-A $chain "* || $candidate != "$name" ]] || contains_rule "$name"; then
+      fail "unexpected or duplicate Buzz rule in the $table table"
+    fi
+    rule "$name" -C || fail "existing $name rule does not match the requested route"
+    ((owned_rules += 1))
+    if [[ $action != withdraw ]] && ((chain_rules != owned_rules || order <= previous_order)); then
+      fail "Buzz rules are not in the expected leading order in $chain"
+    fi
+    previous_order=$order
+    present+="$name "
+  done <<< "$listing"
+
+  ((chain_seen)) || fail "missing expected $table chain $chain"
+  if [[ $table == filter && $action != withdraw && $first_input != '-A INPUT -j nixos-fw' ]]; then
+    fail 'INPUT must jump to nixos-fw before any other rule'
+  fi
+}
+
+inspect() {
+  present=' '
+  scan_table filter nixos-fw '-N nixos-fw' mac-allow phone-allow deny
+  scan_table nat PREROUTING '-P PREROUTING ACCEPT' mac-dnat phone-dnat
+}
+
+require_complete() {
+  [[ $present == ' mac-allow phone-allow deny mac-dnat phone-dnat ' ]] ||
+    fail 'route is incomplete'
+}
+
+ensure_rule() {
+  local name=$1 preceding position=1
+  shift
+  contains_rule "$name" && return 0
+  for preceding; do
+    if contains_rule "$preceding"; then
+      ((position += 1))
+    fi
+  done
+  # Record the attempt before calling iptables so a signal can still unwind it.
+  additions="$name $additions"
+  rule "$name" -I "$position" || fail "could not install $name rule"
+  present+="$name "
+}
+
+rollback() {
+  local status=$? name table listing
+  trap - EXIT
+  trap '' HUP INT TERM
+  # Reverse installation order: if removal of a redirect is uncertain, keep
+  # its filter protection and let the next check or withdrawal resolve it.
+  for name in $additions; do
+    if rule "$name" -C 2>/dev/null; then
+      if rule "$name" -D; then
+        continue
+      fi
+    else
+      table=filter
+      [[ $name != *-dnat ]] || table=nat
+      if listing=$(system_iptables -w 5 -t "$table" -S) &&
+         [[ $listing != *"$owner$name"* ]]; then
+        continue
+      fi
+    fi
+    printf 'loom-buzz-edge-route: rollback incomplete at %s rule\n' "$name" >&2
+    break
+  done
+  exit "$status"
+}
+
+remove_rule() {
+  local name=$1
+  if contains_rule "$name"; then
+    rule "$name" -D || fail "could not withdraw $name rule"
+  fi
+}
+
+run_route() {
+  if [[ $action != withdraw ]]; then
+    require_address
+  fi
+  inspect
+  case $action in
+    install)
+      additions=
+      trap rollback EXIT
+      trap 'exit 1' HUP INT TERM
+      # Block the listener first, then admit exactly the two translated flows
+      # before directing either peer's HTTPS packets to it.
+      ensure_rule deny mac-allow phone-allow
+      ensure_rule mac-allow
+      ensure_rule phone-allow mac-allow
+      ensure_rule mac-dnat
+      ensure_rule phone-dnat mac-dnat
+      inspect
+      require_complete
+      trap - EXIT HUP INT TERM
+      ;;
+    check) require_complete ;;
+    withdraw)
+      remove_rule mac-dnat
+      remove_rule phone-dnat
+      remove_rule mac-allow
+      remove_rule phone-allow
+      remove_rule deny
+      inspect
+      [[ $present == ' ' ]] || fail 'owned rules remain after withdrawal'
+      ;;
+  esac
+}
+
+main() {
+  set -euo pipefail
+  export LC_ALL=C
+  umask 077
+  [[ $EUID == 0 ]] || fail 'requires root'
+  configure "$@"
+  iptables_command=$(trusted_tool iptables)
+  flock_command=$(trusted_tool flock)
+  if [[ $action != withdraw ]]; then
+    ip_command=$(trusted_tool ip)
+  fi
+  # Serialize this helper's multi-rule operations independently of xtables'
+  # per-command lock. The lock lives in root-controlled, volatile storage.
+  exec 9>>/run/loom-buzz-edge-route.lock
+  "$flock_command" -w 10 9 || fail 'could not lock the route'
+  run_route
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

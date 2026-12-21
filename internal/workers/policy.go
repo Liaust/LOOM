@@ -76,8 +76,8 @@ func (s Service) SetWorkerPolicy(ctx context.Context, req requestctx.Context, wo
 	if instance.Locality != LocalityMainOwned {
 		return SetWorkerPolicyResult{}, fmt.Errorf("%w: worker %s locality %s is not supported by policy control", ErrInvalid, instance.WorkerKey, instance.Locality)
 	}
-	if err := validateManualOnlyWorkerPolicy(instance.WorkerKind, desiredJSON); err != nil {
-		return SetWorkerPolicyResult{}, err
+	if instance.LifecycleStatus == LifecycleRetired {
+		return SetWorkerPolicyResult{}, fmt.Errorf("%w: worker %s is retired", ErrInvalid, instance.WorkerKey)
 	}
 
 	now := time.Now().UTC()

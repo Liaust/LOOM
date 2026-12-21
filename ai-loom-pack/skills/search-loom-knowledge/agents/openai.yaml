@@ -1,4 +1,4 @@
 interface:
   display_name: "Search LOOM Knowledge"
-  short_description: "Find source passages and qualified decisions"
-  default_prompt: "Use $search-loom-knowledge to find missing source or qualified context, expanding detail when the task needs it."
+  short_description: "Find structured facts, relationships and source passages"
+  default_prompt: "Use $search-loom-knowledge for a scoped lookup in the dedicated Knowledge database or its original sources. Do not start indexing or curate records as part of a lookup."

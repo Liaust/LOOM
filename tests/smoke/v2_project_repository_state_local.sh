@@ -106,11 +106,7 @@ start_postgres() {
   fi
   POSTGRES_STARTED=true
   "$PG_BIN/createdb" -h "$PG_SOCKET" -U postgres loom_main
-  "$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$PG_SOCKET" -U postgres -d postgres \
-    -c 'CREATE ROLE loom_provenance LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;' >/dev/null
-  "$PG_BIN/createdb" -h "$PG_SOCKET" -U postgres -O loom_provenance loom_provenance
-  "$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$PG_SOCKET" -U postgres -d postgres \
-    -c 'REVOKE CONNECT ON DATABASE loom_main FROM PUBLIC; GRANT CONNECT ON DATABASE loom_main TO postgres;' >/dev/null
+
 }
 
 start_daemon() {
@@ -137,7 +133,6 @@ start_daemon() {
     LOOM_BOX_PATH="$RUNTIME_ROOT/box" \
     LOOM_SOCKET_PATH="$SOCKET_PATH" \
     LOOM_DB_URL="$MAIN_DB_URL" \
-    LOOM_PROVENANCE_DB_URL="$PROVENANCE_DB_URL" \
     LOOM_MIGRATIONS_DIR="$ROOT/migrations" \
     LOOM_AUTO_MIGRATE=true \
     LOOM_BOOTSTRAP_MODE=dev \
@@ -182,7 +177,6 @@ loom() {
     LOOM_BOX_PATH="$RUNTIME_ROOT/box" \
     LOOM_SOCKET_PATH="$SOCKET_PATH" \
     LOOM_DB_URL="$MAIN_DB_URL" \
-    LOOM_PROVENANCE_DB_URL="$PROVENANCE_DB_URL" \
     LOOM_MIGRATIONS_DIR="$ROOT/migrations" \
     LOOM_BOOTSTRAP_MODE=dev \
     "$LOOM_BIN" --socket "$SOCKET_PATH" --json "$@"
@@ -278,8 +272,7 @@ mkdir -p \
 log 'starting a smoke-owned PostgreSQL 17 + pgvector cluster'
 start_postgres
 MAIN_DB_URL="postgresql://postgres@/loom_main?host=$PG_SOCKET"
-PROVENANCE_DB_URL="postgresql://loom_provenance@/loom_provenance?host=$PG_SOCKET"
-pass 'disposable PostgreSQL cluster and isolated databases are ready'
+pass 'disposable PostgreSQL and Main database are ready'
 
 log 'building disposable loom and loomd binaries'
 (cd "$ROOT" && go build -o "$LOOM_BIN" ./cmd/loom && go build -o "$LOOMD_BIN" ./cmd/loomd)
@@ -298,36 +291,24 @@ main_schema_head="$(
   "$PG_BIN/psql" -X -Aqt "$MAIN_DB_URL" \
     -c 'SELECT max(version_id) FROM public.goose_db_version WHERE is_applied'
 )"
-[[ "$main_schema_head" == 62 ]] \
-  || fail "main database schema head is $main_schema_head, want 62"
+main_expected_head="$(find "$ROOT/migrations" -name "[0-9]*.sql" -exec basename {} \; | sort | tail -n 1 | awk -F_ '{print $1 + 0}')"
+[[ "$main_schema_head" == "$main_expected_head" ]] \
+  || fail "main database schema head is $main_schema_head, want $main_expected_head"
 vector_version="$(
   "$PG_BIN/psql" -X -Aqt "$MAIN_DB_URL" \
     -c "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
 )"
 [[ -n "$vector_version" ]] || fail 'main database does not have the pgvector extension'
-provenance_schema_head="$(
-  "$PG_BIN/psql" -X -Aqt -h "$PG_SOCKET" -U postgres -d loom_provenance \
-    -c 'SELECT max(version) FROM provenance.schema_migrations'
-)"
-[[ "$provenance_schema_head" == 6 ]] \
-  || fail "provenance database schema head is $provenance_schema_head, want 6"
 main_has_provenance="$(
   "$PG_BIN/psql" -X -Aqt "$MAIN_DB_URL" \
     -c "SELECT CASE WHEN to_regnamespace('provenance') IS NULL THEN 'no' ELSE 'yes' END"
 )"
 [[ "$main_has_provenance" == no ]] || fail 'main database contains a provenance schema'
-provenance_has_projects="$(
-  "$PG_BIN/psql" -X -Aqt -h "$PG_SOCKET" -U postgres -d loom_provenance \
-    -c "SELECT CASE WHEN to_regnamespace('projects') IS NULL THEN 'no' ELSE 'yes' END"
+provenance_db_count="$(
+  "$PG_BIN/psql" -X -Aqt "$MAIN_DB_URL" -c "SELECT count(*) FROM pg_database WHERE datname = 'loom_provenance'"
 )"
-[[ "$provenance_has_projects" == no ]] || fail 'provenance database contains a projects schema'
-set +e
-"$PG_BIN/psql" -X -Aqt -h "$PG_SOCKET" -U loom_provenance -d loom_main \
-  -c 'SELECT 1' >"$TMP_ROOT/provenance-main-connect.out" 2>"$TMP_ROOT/provenance-main-connect.err"
-cross_database_status=$?
-set -e
-[[ "$cross_database_status" -ne 0 ]] || fail 'provenance role connected to the main database'
-pass 'PostgreSQL 17, pgvector, main head 62, provenance head 6, and database isolation passed'
+[[ "$provenance_db_count" == 0 ]] || fail 'Main startup created the withdrawn database'
+pass 'PostgreSQL 17, pgvector and Main startup without the ledger verified'
 
 loom box init --path "$RUNTIME_ROOT/box" --profile main >"$TMP_ROOT/box-init.json"
 jq -e '.status_after.state == "ok" and .status_after.initialized == true' \

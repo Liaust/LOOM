@@ -2,20 +2,20 @@ package httpapi
 
 import (
 	"context"
-	"database/sql/driver"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
-	"time"
 
 	"loom.local/loom/internal/box"
 	"loom.local/loom/internal/boxregistry"
-	"loom.local/loom/internal/ids"
+	"loom.local/loom/internal/idempotency"
 	pc "loom.local/loom/internal/projectcontracts"
 	"loom.local/loom/internal/projects"
 )
@@ -44,22 +44,20 @@ func TestProjectScaffoldBoxForeignSlugAndIfNotExistsCannotReplayBeforeScope(t *t
 	db, store := newHTTPStorageFakeDB(t)
 	defer db.Close()
 	s.services.Projects = projects.NewService(db)
-	stub := &provenanceIdempotencyStub{decision: "replay"}
+	stub := &scaffoldIdempotencyStub{decision: "replay"}
 	s.services.Idempotency = stub
 	store.expect("p.metadata->>'home_box_id' IN", nil)
 	r := httptest.NewRequest("POST", "/?box=company", strings.NewReader(`{"name":"Same","slug":"same","if_not_exists":true}`)).WithContext(context.WithValue(t.Context(), localFileTransportKey{}, true))
-	r.Header.Set("Idempotency-Key", "foreign-receipt")
+	r.Header.Set(idempotency.Header, "foreign-receipt")
 	w := httptest.NewRecorder()
 	s.handleProjectsInBox(w, r)
 	if w.Code != 409 || stub.beginInput.Key != "" {
 		t.Fatalf("receipt replay preceded scope check: %d %s", w.Code, w.Body.String())
 	}
-	now := time.Now()
-	store.expect("FROM projects.projects p", nil, []driver.Value{ids.NewProjectID(), "scope", "scope:personal", "same", "Same", "", "actor", "actor", nil, nil, nil, "active", "normal", "normal", []byte(`{}`), []byte(`{}`), []byte(`{}`), []byte(`{}`), []byte(`{}`), []byte(`{"home_box_id":"box_personal"}`), now, now})
 	r = httptest.NewRequest("POST", "/?box=company", strings.NewReader(`{"name":"Same","mode":"declaration"}`)).WithContext(context.WithValue(t.Context(), localFileTransportKey{}, true))
 	w = httptest.NewRecorder()
 	s.handleProjectScaffoldsInBox(w, r)
-	if w.Code != 409 {
+	if w.Code != http.StatusGone {
 		t.Fatalf("foreign slug accepted before source creation: %d %s", w.Code, w.Body.String())
 	}
 	if _, err := os.Stat(filepath.Join(company, "Projects", "same")); !os.IsNotExist(err) {
@@ -108,7 +106,7 @@ func TestProjectScaffoldBoxRejectsForeignReplayAndUnavailableRegistryBeforeWrite
 		r := httptest.NewRequest("POST", "/?box=company", strings.NewReader(string(raw))).WithContext(context.WithValue(t.Context(), localFileTransportKey{}, true))
 		w := httptest.NewRecorder()
 		s.handleProjectScaffoldsInBox(w, r)
-		if w.Code != 400 && w.Code != 503 {
+		if w.Code != http.StatusGone {
 			t.Fatalf("unexpected response: %d %s", w.Code, w.Body.String())
 		}
 		if _, err := os.Stat(filepath.Join(company, "Projects", "same")); !os.IsNotExist(err) {
@@ -118,4 +116,43 @@ func TestProjectScaffoldBoxRejectsForeignReplayAndUnavailableRegistryBeforeWrite
 			t.Fatal("foreign project was created")
 		}
 	}
+}
+
+type scaffoldIdempotencyStub struct {
+	mu         sync.Mutex
+	decision   string
+	beginInput idempotency.BeginInput
+	completed  bool
+	failed     bool
+	response   json.RawMessage
+}
+
+func (stub *scaffoldIdempotencyStub) Begin(_ context.Context, input idempotency.BeginInput) (idempotency.BeginResult, error) {
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	stub.beginInput = input
+	decision := stub.decision
+	if decision == "" {
+		decision = idempotency.DecisionNew
+	}
+	return idempotency.BeginResult{Decision: decision, Record: idempotency.Record{
+		IdempotencyID: "idem_test", Key: input.Key, ActorID: input.ActorID,
+		NodeID: input.NodeID, ResponseSnapshot: append(json.RawMessage(nil), stub.response...),
+	}}, nil
+}
+
+func (stub *scaffoldIdempotencyStub) Complete(_ context.Context, _ string, _, _ string, snapshot any) error {
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	stub.completed = true
+	stub.response, _ = json.Marshal(snapshot)
+	return nil
+}
+
+func (stub *scaffoldIdempotencyStub) Fail(_ context.Context, _ string, _ string, snapshot any) error {
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	stub.failed = true
+	stub.response, _ = json.Marshal(snapshot)
+	return nil
 }

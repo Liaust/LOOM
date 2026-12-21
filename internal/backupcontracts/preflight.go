@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"loom.local/loom/internal/communication"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/filepolicy"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/nodes"
@@ -169,9 +168,6 @@ func (s PreflightService) createAttempt(ctx context.Context, req requestctx.Cont
 	if _, err := s.DB.ExecContext(ctx, `UPDATE backup.protected_folder_preflights SET communication_message_id = $2, updated_at = now() WHERE protected_folder_preflight_id = $1`, preflightID, message.CommunicationMessageID); err != nil {
 		return PreflightRecord{}, err
 	}
-	if _, err := events.NewService(s.DB).Append(ctx, events.AppendInput{EventType: events.TypeBackupPreflightRequested, EventLevel: "audit", Request: req, TargetKind: "backup_preflight", TargetID: preflightID, Status: PreflightStatusPending, Payload: map[string]any{"node_id": nodeID, "requested_path": requestedPath, "communication_message_id": message.CommunicationMessageID}}); err != nil {
-		return PreflightRecord{}, err
-	}
 	return s.Get(ctx, preflightID)
 }
 
@@ -267,12 +263,9 @@ func (s PreflightService) ProjectAcknowledgement(ctx context.Context, ack commun
 		if err != nil {
 			return err
 		}
-		changed, _ := outcome.RowsAffected()
+
 		if err := s.requireProjectionTarget(ctx, outcome, payload.PreflightID, PreflightStatusCompleted); err != nil {
 			return err
-		}
-		if changed > 0 {
-			return s.recordCompletionEvent(ctx, ack, payload.PreflightID, PreflightStatusCompleted)
 		}
 		return nil
 	}
@@ -281,27 +274,11 @@ func (s PreflightService) ProjectAcknowledgement(ctx context.Context, ack commun
 	if err != nil {
 		return err
 	}
-	changed, _ := outcome.RowsAffected()
+
 	if err := s.requireProjectionTarget(ctx, outcome, payload.PreflightID, PreflightStatusFailed); err != nil {
 		return err
 	}
-	if changed > 0 {
-		return s.recordCompletionEvent(ctx, ack, payload.PreflightID, PreflightStatusFailed)
-	}
 	return nil
-}
-
-func (s PreflightService) recordCompletionEvent(ctx context.Context, ack communication.AckResult, preflightID, status string) error {
-	correlationID := ""
-	if ack.Message.CorrelationID != nil {
-		correlationID = *ack.Message.CorrelationID
-	}
-	req, err := requestctx.ResolveBootstrap(ctx, s.DB, correlationID)
-	if err != nil {
-		return err
-	}
-	_, err = events.NewService(s.DB).Append(ctx, events.AppendInput{EventType: events.TypeBackupPreflightCompleted, EventLevel: "audit", Request: req, TargetKind: "backup_preflight", TargetID: preflightID, Status: status, Payload: map[string]any{"node_id": ack.Message.NodeID, "communication_message_id": ack.Message.CommunicationMessageID, "ack_status": ack.Ack.AckStatus}})
-	return err
 }
 
 func (s PreflightService) ValidateForContract(ctx context.Context, preflightID string, contract Contract) error {

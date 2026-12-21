@@ -34,36 +34,36 @@ func decodeDatabaseCompactPlan(raw json.RawMessage) (DatabaseCompactResult, bool
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return DatabaseCompactResult{}, false, nil
 	}
-	var direct DatabaseCompactResult
-	if err := json.Unmarshal(raw, &direct); err == nil && (direct.Status != "" || direct.PlanHash != "" || !direct.CutoffAt.IsZero()) {
-		computed := databaseCompactPlanHash(direct)
-		if direct.PlanHash != "" && direct.PlanHash != computed {
-			return DatabaseCompactResult{}, false, fmt.Errorf("%w: database compact plan hash mismatch", ErrInvalid)
-		}
-		direct.PlanHash = computed
-		direct.PlanID = databaseCompactPlanID(direct.PlanHash)
-		return direct, true, nil
+	var payload struct {
+		DatabaseCompactResult
+		Data *DatabaseCompactResult `json:"data"`
 	}
-	var envelope struct {
-		Data DatabaseCompactResult `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &envelope); err != nil {
+	if err := json.Unmarshal(raw, &payload); err != nil {
 		return DatabaseCompactResult{}, false, fmt.Errorf("%w: database compact plan is invalid JSON: %w", ErrInvalid, err)
 	}
-	if envelope.Data.Status == "" && envelope.Data.PlanHash == "" && envelope.Data.CutoffAt.IsZero() {
-		return DatabaseCompactResult{}, false, fmt.Errorf("%w: database compact plan payload is missing data", ErrInvalid)
+	plan := payload.DatabaseCompactResult
+	if payload.Data != nil && plan.Status == "" {
+		plan = *payload.Data
 	}
-	computed := databaseCompactPlanHash(envelope.Data)
-	if envelope.Data.PlanHash != "" && envelope.Data.PlanHash != computed {
+	if plan.PlanVersion != databaseCompactPlanVersion || plan.Status != "dry_run" || !plan.DryRun || plan.MutatesDatabase {
+		return DatabaseCompactResult{}, false, fmt.Errorf("%w: supply a current database retention dry-run plan", ErrInvalid)
+	}
+	if plan.PlanHash != databaseCompactPlanHash(plan) {
 		return DatabaseCompactResult{}, false, fmt.Errorf("%w: database compact plan hash mismatch", ErrInvalid)
 	}
-	envelope.Data.PlanHash = computed
-	envelope.Data.PlanID = databaseCompactPlanID(envelope.Data.PlanHash)
-	return envelope.Data, true, nil
+	plan.PlanID = databaseCompactPlanID(plan.PlanHash)
+	return plan, true, nil
 }
 
 func databaseCompactPlanHash(result DatabaseCompactResult) string {
 	type fingerprint struct {
+		PlanVersion             string                       `json:"plan_version"`
+		DatabaseKey             string                       `json:"database_key"`
+		SchemaFingerprint       string                       `json:"schema_fingerprint"`
+		Probes                  []DatabaseRetentionProbe     `json:"probes"`
+		References              []DatabaseRetentionReference `json:"references"`
+		EstimatedReusableBytes  int64                        `json:"estimated_reusable_bytes"`
+		Recommendation          string                       `json:"recommendation"`
 		RecentSuccessDays       int                          `json:"recent_success_days"`
 		CutoffAt                string                       `json:"cutoff_at"`
 		AllowedTables           []string                     `json:"allowed_tables,omitempty"`
@@ -76,6 +76,13 @@ func databaseCompactPlanHash(result DatabaseCompactResult) string {
 		AuditCriticalExclusions []DatabaseRetentionExclusion `json:"audit_critical_exclusions,omitempty"`
 	}
 	raw, _ := json.Marshal(fingerprint{
+		PlanVersion:             result.PlanVersion,
+		DatabaseKey:             result.DatabaseKey,
+		SchemaFingerprint:       result.SchemaFingerprint,
+		Probes:                  result.Probes,
+		References:              result.References,
+		EstimatedReusableBytes:  result.EstimatedReusableBytes,
+		Recommendation:          result.Recommendation,
 		RecentSuccessDays:       result.RecentSuccessDays,
 		CutoffAt:                result.CutoffAt.UTC().Format("2006-01-02T15:04:05.000000000Z07:00"),
 		AllowedTables:           append([]string{}, result.AllowedTables...),

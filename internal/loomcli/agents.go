@@ -25,9 +25,6 @@ func newAgentCommand(opts *options) *cobra.Command {
 	cmd.AddCommand(newAgentWorkContextCommand(opts))
 	cmd.AddCommand(newAgentWorkContextsCommand(opts))
 	cmd.AddCommand(newAgentToolViewCommand(opts))
-	cmd.AddCommand(newAgentToolsCommand(opts))
-	cmd.AddCommand(newAgentToolCommand(opts))
-	cmd.AddCommand(newAgentCallCommand(opts))
 	cmd.AddCommand(newAgentWorklogCommand(opts))
 	cmd.AddCommand(newAgentToolCallCommand(opts))
 	cmd.AddCommand(newAgentPackCommand(opts))
@@ -238,11 +235,11 @@ func newAgentWorkContextsCommand(opts *options) *cobra.Command {
 func newAgentToolViewCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "tool-view",
-		Short: "Inspect LOOM agent tool views",
+		Short: "Inspect historical LOOM agent tool views",
 	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "inspect <tool-view-id>",
-		Short: "Inspect a bounded LOOM tool view",
+		Short: "Read a retained LOOM tool view by ID",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			correlationID := correlation.Normalize(opts.correlationID)
@@ -265,140 +262,6 @@ func newAgentToolViewCommand(opts *options) *cobra.Command {
 			return nil
 		},
 	})
-	return cmd
-}
-
-func newAgentToolsCommand(opts *options) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "tools",
-		Short: "Search agent-visible LOOM tools",
-	}
-	searchInput := agents.ToolSearchInput{}
-	includeRequestable := true
-	searchCmd := &cobra.Command{
-		Use:   "search --work-context <work-context-ref> <query>",
-		Short: "Search compact tool candidates for an agent work context",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			searchInput.Query = args[0]
-			searchInput.IncludeRequestable = &includeRequestable
-			envelope, err := client.SearchAgentTools(ctx, correlationID, searchInput)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not search agent tools.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderAgentToolSearchResult(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	searchCmd.Flags().StringVar(&searchInput.WorkContextRef, "work-context", "", "agent work context ID or key")
-	searchCmd.Flags().IntVar(&searchInput.Limit, "limit", 10, "maximum number of compact candidates to return")
-	searchCmd.Flags().BoolVar(&includeRequestable, "include-requestable", true, "include capabilities that require approval")
-	searchCmd.Flags().BoolVar(&searchInput.IncludeRedacted, "include-redacted", false, "reserved; hidden capabilities are not revealed")
-	searchCmd.Flags().StringVar(&searchInput.Form, "form", "", "filter by capability form")
-	searchCmd.Flags().StringVar(&searchInput.ProviderRef, "provider", "", "filter by provider ID, key, or compact address")
-	searchCmd.Flags().StringVar(&searchInput.ScopeRef, "scope", "", "filter by scope ID, key, or slug")
-	cmd.AddCommand(searchCmd)
-	return cmd
-}
-
-func newAgentToolCommand(opts *options) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "tool",
-		Short: "Inspect selected agent-visible LOOM tools",
-	}
-	inspectInput := agents.ToolInspectInput{}
-	inspectCmd := &cobra.Command{
-		Use:   "inspect --work-context <work-context-ref> <tool-ref>",
-		Short: "Inspect one selected tool and retrieve its exact schema",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			inspectInput.ToolRef = args[0]
-			envelope, err := client.InspectAgentTool(ctx, correlationID, inspectInput)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not inspect agent tool.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderAgentToolInspection(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	inspectCmd.Flags().StringVar(&inspectInput.WorkContextRef, "work-context", "", "agent work context ID or key")
-	inspectCmd.Flags().StringVar(&inspectInput.Query, "query", "", "optional query used to choose usage-document sections")
-	inspectCmd.Flags().StringVar(&inspectInput.UsageSectionLabel, "usage-section", "", "optional usage-document section label")
-	inspectCmd.Flags().IntVar(&inspectInput.MaxSections, "max-sections", 3, "maximum usage-document sections to return")
-	inspectCmd.Flags().IntVar(&inspectInput.MaxCharsPerSection, "max-chars-per-section", 800, "maximum characters per usage-document section")
-	cmd.AddCommand(inspectCmd)
-	return cmd
-}
-
-func newAgentCallCommand(opts *options) *cobra.Command {
-	input := agents.AgentToolCallInput{}
-	var inputText string
-	var inputFile string
-	cmd := &cobra.Command{
-		Use:   "call --work-context <work-context-ref> <tool-ref>",
-		Short: "Call an agent-visible LOOM tool",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			input.ToolRef = args[0]
-			rawInput, err := readCapabilityInput(inputText, inputFile)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("agent_tool.input_invalid", "agents", "input", "Agent tool input is invalid.", err))
-			}
-			input.Input = rawInput
-			envelope, err := client.CallAgentTool(ctx, correlationID, input)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not call agent tool.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			if opts.plainOutput {
-				fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.AgentToolCallID)
-				return nil
-			}
-			renderAgentToolCallOutcome(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	cmd.Flags().StringVar(&input.WorkContextRef, "work-context", "", "agent work context ID or key")
-	cmd.Flags().StringVar(&inputText, "input", "", "agent tool input JSON object")
-	cmd.Flags().StringVar(&inputFile, "input-file", "", "path to agent tool input JSON object")
-	cmd.Flags().BoolVar(&input.RequestApproval, "request-approval", false, "create an approval request when approval is required")
-	cmd.Flags().StringVar(&input.ApprovalReason, "approval-reason", "", "approval reason to store if approval is requested")
-	cmd.Flags().StringVar(&input.IdempotencyKey, "idempotency-key", "", "retry key for this agent tool call")
 	return cmd
 }
 
@@ -491,7 +354,7 @@ func requireAgentWorkContext(ref string) error {
 func newAgentToolCallCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "tool-call",
-		Short: "Inspect LOOM agent tool calls",
+		Short: "Inspect historical LOOM agent tool calls",
 	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "inspect <agent-tool-call-id>",
@@ -602,67 +465,6 @@ func renderAgentToolViewDetail(cmd *cobra.Command, detail agents.ToolViewDetail)
 		)
 	}
 	_ = writer.Flush()
-}
-
-func renderAgentToolSearchResult(cmd *cobra.Command, result agents.ToolSearchResult) {
-	fmt.Fprintf(cmd.OutOrStdout(), "Agent work context: %s\n", result.AgentWorkContextID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Tool view: %s\n", result.ToolViewID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Query: %s\n", result.Query)
-	if result.Message != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Message: %s\n", result.Message)
-	}
-	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "TOOL\tCAPABILITY\tVISIBILITY\tAUTH\tAPPROVAL\tMATCH")
-	for _, candidate := range result.Candidates {
-		auth := "-"
-		if candidate.ExecutionAuthorizationLevel != nil {
-			auth = fmt.Sprintf("%d", *candidate.ExecutionAuthorizationLevel)
-		}
-		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			candidate.ToolName,
-			candidate.CapabilityAddress,
-			candidate.VisibilityState,
-			auth,
-			candidate.ApprovalHint,
-			compactText(candidate.MatchedUseSummary, 80),
-		)
-	}
-	_ = writer.Flush()
-}
-
-func renderAgentToolInspection(cmd *cobra.Command, inspection agents.ToolInspection) {
-	fmt.Fprintf(cmd.OutOrStdout(), "Tool: %s\n", inspection.ToolSchema.Name)
-	fmt.Fprintf(cmd.OutOrStdout(), "Entry: %s\n", inspection.Entry.ToolViewEntryID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Kind: %s\n", inspection.Entry.EntryKind)
-	fmt.Fprintf(cmd.OutOrStdout(), "Visibility: %s\n", inspection.PolicyHint.VisibilityState)
-	fmt.Fprintf(cmd.OutOrStdout(), "Approval: %s\n", dashIfEmpty(inspection.PolicyHint.ApprovalHint))
-	if inspection.ToolSchema.Loom.CapabilityAddress != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Capability: %s\n", inspection.ToolSchema.Loom.CapabilityAddress)
-	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Call via: %s\n", inspection.ToolSchema.Loom.CallVia)
-	fmt.Fprintf(cmd.OutOrStdout(), "Usage sections: %d\n", len(inspection.UsageSections))
-	for _, section := range inspection.UsageSections {
-		fmt.Fprintf(cmd.OutOrStdout(), "- %s / %s: %s\n", section.Title, section.SectionLabel, compactText(section.Excerpt, 120))
-	}
-}
-
-func renderAgentToolCallOutcome(cmd *cobra.Command, outcome agents.AgentToolCallOutcome) {
-	fmt.Fprintf(cmd.OutOrStdout(), "Agent tool call: %s\n", outcome.AgentToolCallID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Status: %s\n", outcome.Status)
-	fmt.Fprintf(cmd.OutOrStdout(), "Tool: %s\n", outcome.ToolViewEntry.ToolName)
-	if outcome.ToolViewEntry.CapabilityAddress != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Capability: %s\n", outcome.ToolViewEntry.CapabilityAddress)
-	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Route: %s\n", dashIfEmpty(outcome.RouteID))
-	fmt.Fprintf(cmd.OutOrStdout(), "Capability call: %s\n", dashIfEmpty(outcome.CapabilityCallID))
-	fmt.Fprintf(cmd.OutOrStdout(), "Policy decision: %s\n", dashIfEmpty(outcome.PolicyDecisionID))
-	fmt.Fprintf(cmd.OutOrStdout(), "Approval: %s\n", dashIfEmpty(outcome.ApprovalID))
-	if outcome.ReasonCode != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Reason: %s\n", outcome.ReasonCode)
-	}
-	if outcome.NextActionHint != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Next: %s\n", outcome.NextActionHint)
-	}
 }
 
 func renderAgentToolCall(cmd *cobra.Command, call agents.AgentToolCall) {

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HOST="${LOOM_WORKSPACE_HOST:-loom-workspace}"
-REMOTE_DIR="${LOOM_WORKSPACE_REMOTE_DIR:-/home/loomworkspace/loom/current}"
+HOST="${LOOM_WORKSPACE_HOST:-}"
+REMOTE_DIR="${LOOM_WORKSPACE_REMOTE_DIR:-}"
 
 usage() {
   cat <<USAGE
@@ -18,8 +18,8 @@ Commands:
   v0-5-hardware-smoke        Run the v0.5 simulated hardware SSH installer smoke test.
 
 Environment:
-  LOOM_WORKSPACE_HOST        SSH host alias. Default: loom-workspace
-  LOOM_WORKSPACE_REMOTE_DIR  Remote checkout path. Default: /home/loomworkspace/loom/current
+  LOOM_WORKSPACE_HOST        SSH host alias. Required for remote operations.
+  LOOM_WORKSPACE_REMOTE_DIR  Remote checkout path. Required for sync or run.
 USAGE
 }
 
@@ -39,7 +39,7 @@ ssh_remote() {
 
 cmd_sync() {
   ssh_remote "mkdir -p '$REMOTE_DIR'"
-  rsync -az --delete \
+  rsync -az \
     --exclude '.git/' \
     --exclude 'result' \
     --exclude '.direnv/' \
@@ -73,6 +73,14 @@ main() {
   if [[ -n "$command" ]]; then
     shift
   fi
+  case "$command" in
+    ""|help|--help|-h) ;;
+    *)
+      [[ "$HOST" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$ ]] || { echo "Set LOOM_WORKSPACE_HOST to an SSH alias." >&2; exit 2; }
+      if [[ "$command" != ssh ]]; then
+        [[ "$REMOTE_DIR" =~ ^/[a-zA-Z0-9_-][a-zA-Z0-9_./-]*$ && "$REMOTE_DIR" != *..* ]] || { echo "Set LOOM_WORKSPACE_REMOTE_DIR to an absolute checkout path." >&2; exit 2; }
+      fi ;;
+  esac
   case "$command" in
     ssh)
       ssh "$HOST" "$@"

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"loom.local/loom/internal/projectstate"
-	"loom.local/loom/internal/repostate"
 	"loom.local/loom/internal/requestctx"
 	"loom.local/loom/internal/response"
 )
@@ -37,8 +36,6 @@ type ProjectRepositoryReadAuthorizer interface {
 
 type ProjectRepositoryServices struct {
 	State           ProjectRepositoryStateObserver
-	Provenance      projectstate.ProvenanceProjectObserver
-	RepositoryState repostate.ProvenanceProjector
 	Authorizer      ProjectRepositoryReadAuthorizer
 	RequestResolver ProjectRepositoryRequestResolver
 }

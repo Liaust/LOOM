@@ -18,6 +18,8 @@ type Preset struct {
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
 	Facets      []string `json:"facets"`
+	// These are ordinary folders without a corresponding LOOM declaration.
+	directories []string
 }
 
 var scaffoldPresets = []Preset{
@@ -33,18 +35,21 @@ var scaffoldPresets = []Preset{
 	},
 	{
 		Name:        PresetAutomation,
-		Description: "Automation project with scripts, schedules, direct events, tests, secrets, and policies.",
-		Facets:      []string{"notes", "scripts", "schedules", "direct_events", "tests", "secrets", "sync_policy", "backup_policy", "worker_policy", "portal"},
+		Description: "Automation folders for scripts and tests, with notes and policy files.",
+		Facets:      []string{"notes", "tests", "secrets", "sync_policy", "backup_policy", "worker_policy", "portal"},
+		directories: []string{"scripts"},
 	},
 	{
 		Name:        PresetConnector,
-		Description: "Connector project for reusable provider namespaces and script-backed capabilities.",
-		Facets:      []string{"notes", "scripts", "connectors", "docs", "tests", "secrets", "sync_policy", "backup_policy", "worker_policy", "portal"},
+		Description: "Connector folders for native clients, scripts, docs, and tests.",
+		Facets:      []string{"notes", "docs", "tests", "secrets", "sync_policy", "backup_policy", "worker_policy", "portal"},
+		directories: []string{"scripts", "connectors"},
 	},
 	{
 		Name:        PresetModule,
-		Description: "Module project for larger LOOM expansion packages.",
-		Facets:      []string{"notes", "repos", "connectors", "modules", "docs", "tests", "sync_policy", "backup_policy", "worker_policy", "portal"},
+		Description: "Module folders for code, repositories, connectors, docs, and tests.",
+		Facets:      []string{"notes", "repos", "docs", "tests", "sync_policy", "backup_policy", "worker_policy", "portal"},
+		directories: []string{"connectors", "modules"},
 	},
 }
 

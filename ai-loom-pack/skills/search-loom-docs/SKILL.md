@@ -1,71 +1,39 @@
 ---
 name: search-loom-docs
-description: Find and cite release-matched LOOM documentation when a user asks how LOOM works, whether a command or workflow exists, or whether behavior is current, deferred, or historical.
+description: Find the right LOOM command for files, Inbox filing, shared Boards and agent handoffs, or check current documentation against installed behavior.
 ---
 
-# Search LOOM Docs
+# Working in LOOM
 
-Use known commands directly and local `--help` for unfamiliar syntax. Load this
-skill when a LOOM workflow or architecture needs explanation beyond that help,
-or current-versus-historical support is unclear. It is not needed for ordinary
-known-file lookup. This skill is inspect-only: it finds authoritative guidance
-and verifies claims, but does not perform the workflow being researched.
+Start with the requested result. Use known tools directly; this inspect-only
+guide is for choosing a route, not a required step or permission to act.
 
-## Trigger Boundary
+| What you have | Where to start |
+|---|---|
+| A path or repository | Read its instructions and edit the original with normal tools. No project registration, indexing or task required. Use Files to relocate a folder with an existing managed binding. |
+| A filename without a path | Search the likely folder with `rg --files`, or use `loom files roots --json` then `loom files find NAME --root ROOT --json`. |
+| A topic or passage | Use `loom notes search` and check the original (`search-loom-knowledge`). No match does not prove absence. Use the dedicated Knowledge database for maintained facts when useful. |
+| A person's capture | In the intended Box, `loom inbox list --box BOX --unfiled --json` or `loom inbox show ID --box BOX --json`. Check the result links before filing. |
+| A board task or handoff | `loom work task show T42 --json` with the actual ID. Without one, filter by board, text, assignee or unanswered question. Continue that task, not a copy. |
+| A service, session, schedule or external account | Use its native tool. `loom connections list --json` describes configured connections, not permission. For agent credentials see `use-loom-1password`. |
 
-Use this skill for LOOM command discovery, path or architecture questions,
-current-versus-future checks, and source-backed explanations. Do not use it as
-a substitute for a project, storage, node, incident, or credential workflow.
+MINA, Tyler, Codex and OpenClaw use the same boards for Personal and Company work.
+A Box's captures and source files do not become shared just because a task is.
+Use `loom work --help --json` and the [handoff and filing examples](references/shared-boards.md).
+Keep standing Basecamp capture and existing items in their own account.
 
-## Source-Of-Truth Order
+If context is unclear, `loom auth whoami --json` identifies the runtime;
+`loom box context --json` explains workspace scope. Follow the current
+workspace's instructions and account rules. Do not borrow another profile.
 
-1. The current scope's `AGENTS.md` and repository/project instructions.
-2. Current CLI help for the installed `loom` executable, for command syntax.
-3. The release-matched public corpus resolved by `loom docs`, for explanation.
-4. Runtime evidence when a question is about observed deployed state.
-5. Development plans only when the task is development work or public docs
-   explicitly mark behavior deferred.
-6. Historical notes only for rationale, never as current operating guidance.
+## When you need documentation
 
-When sources disagree, follow the narrower current instruction and report the
-mismatch. Public docs explain supported user behavior; development plans may
-describe work that is not shipped.
+Check installed `loom --help --json` or the subcommand's help for syntax.
+For explanation use `loom docs search`, then `loom docs show` on the relevant
+page. Check `loom docs status` if the corpus is missing or mismatched.
+See [docs workflow](references/docs-workflow.md) for examples.
 
-## Workflow
-
-1. Restate the question as a small search query.
-2. Run `loom docs status` if corpus source or health is uncertain.
-3. Search with `loom docs search` and prefer a verified page matching the
-   user's audience and task.
-4. Inspect the exact page or heading with `loom docs inspect`.
-5. Follow related-page edges only when the first page does not settle the
-   question.
-6. Verify unfamiliar or conflicting command syntax with local `--help`; known
-   supported commands need no repeated help lookup.
-7. Answer with the document title, repository-relative path, and status.
-
-Read [the docs workflow](references/docs-workflow.md) for concrete commands and
-interpretation rules.
-
-## Current Versus Future
-
-Treat `status: verified` as reviewed against the page's `source_scope`, not as a
-promise that every node is healthy. Treat `draft` cautiously. Treat `deferred`
-as unavailable unless runtime evidence and newer public docs prove otherwise.
-Never convert an implementation slice, architecture aspiration, or historical
-example into a current command.
-
-## Output Contract
-
-Return:
-
-- the direct answer;
-- title, path, and status of each controlling page;
-- the exact verified command, if any;
-- any runtime prerequisite or owner-node distinction;
-- explicit uncertainty or deferral;
-- the next operational skill when action is requested.
-
-Do not invent flags, quote large portions of a page, expose private development
-material to an end user, or claim that finding instructions grants authority to
-run them.
+Answer the question directly. Cite the controlling page or command when
+useful. Distinguish observed runtime behavior from plans, draft or deferred
+pages and historical records. Report a mismatch rather than recommending
+a retired command.

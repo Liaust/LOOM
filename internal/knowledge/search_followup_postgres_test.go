@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,6 +120,16 @@ func testNotesFollowupHistorical(t *testing.T) {
 		t.Fatalf("initial passage: %+v %v", before, err)
 	}
 	reader := startNotesArchivePublicReader(t, f)
+	currentPassageURL := func(tuple NotesPassageInput) string {
+		query := url.Values{"object_id": {tuple.KnowledgeObjectID}, "version_id": {tuple.KnowledgeObjectVersionID},
+			"source_hash": {tuple.SourceHash}, "source_lifecycle": {string(tuple.SourceLifecycle)}, "require_current": {"true"}}
+		return "passages/" + tuple.KnowledgeChunkID + "?" + query.Encode()
+	}
+	var apiPassage NotesPassage
+	reader.api(t, currentPassageURL(saved), nil, http.StatusOK, &apiPassage)
+	if apiPassage.Historical || apiPassage.NotesPassageInput != saved || apiPassage.Text != before.Text {
+		t.Fatal("current-only HTTP read changed the initial citation")
+	}
 	var apiSearch NotesSearchResultSet
 	reader.api(t, "search", NotesSearchInput{Query: "cobalt observatory", SourceCategory: "notes", Mode: NotesSearchModeLexical}, http.StatusOK, &apiSearch)
 	if len(apiSearch.Results) != 1 || apiSearch.Results[0].PassageFollowup == nil || *apiSearch.Results[0].PassageFollowup != saved {
@@ -165,14 +176,35 @@ func testNotesFollowupHistorical(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	strict := saved
+	strict.RequireCurrent = true
+	if _, err := s.GetNotesPassage(t.Context(), strict); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unadmitted source update passed current-only admission: %v", err)
+	}
+	reader.api(t, currentPassageURL(saved), nil, http.StatusNotFound, nil)
+	pending, err := s.GetNotesPassage(t.Context(), saved)
+	if err != nil || !pending.Historical || pending.Text != before.Text || pending.NotesPassageInput != saved || pending.ChunkHash != before.ChunkHash {
+		t.Fatalf("refresh changed the retained historical citation: %v", err)
+	}
+	if _, err := s.store.db.Exec(`UPDATE sync.replicas SET freshness_state='stale' WHERE replica_id=$1`, e.ReplicaID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.GetNotesPassage(t.Context(), saved); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("unadmitted source update did not revoke saved tuple: %v", err)
+		t.Fatalf("missing fresh replica did not revoke saved tuple: %v", err)
+	}
+	if _, err := s.store.db.Exec(`UPDATE sync.replicas SET freshness_state='fresh' WHERE replica_id=$1`, e.ReplicaID); err != nil {
+		t.Fatal(err)
 	}
 	reconcileBoxSyncedFixture(t, s, roots)
 	advanceBoxSyncedFixture(t, s)
 	current := notesFollowupExpected(t, s, object.KnowledgeObjectID, SourceLifecycleFilterActive)
 	if current.SourceHash != hash || current.KnowledgeObjectVersionID == saved.KnowledgeObjectVersionID {
 		t.Fatal("v2 fixture did not advance")
+	}
+	reader.api(t, currentPassageURL(saved), nil, http.StatusNotFound, nil)
+	reader.api(t, currentPassageURL(current), nil, http.StatusOK, &apiPassage)
+	if apiPassage.Historical || apiPassage.NotesPassageInput != current {
+		t.Fatal("current-only HTTP read did not follow the newly admitted citation")
 	}
 	// No source payload is accessible during the read proof. Database-retained
 	// text must suffice; there is no source or latest-body rescue path.

@@ -3,11 +3,12 @@ import {Decoration,EditorView,WidgetType} from '@codemirror/view';
 import {syntaxTree} from '@codemirror/language';
 import katex from 'katex';
 import {frontmatter} from './frontmatter.js';
+import {parsedMarkdownText} from './markdown-presentation.js';
 import {bindNavigation} from './navigation-intent.js';
 
 const overlaps=(state,from,to)=>state.selection.ranges.some(r=>r.from<=to&&r.to>=from);
 export function richSpans(state,tree){
-  const spans=[],excluded=[],metadata=frontmatter(state.doc.toString());
+  const text=parsedMarkdownText(state.doc,tree),spans=[],excluded=[],metadata=frontmatter(text);
   if(metadata.present&&metadata.error&&!metadata.end)return [];
   if(metadata.end)excluded.push([0,metadata.end]);
   tree.iterate({enter(node){
@@ -15,7 +16,7 @@ export function richSpans(state,tree){
     if(['FencedCode','CodeBlock','InlineCode','HTMLBlock','HTMLTag','Link'].includes(node.name)){excluded.push([node.from,node.to]);return false;}
     if(node.name==='Table'){spans.push({from:node.from,to:node.to,kind:'table',block:true});excluded.push([node.from,node.to]);return false;}
   }});
-  const text=state.doc.toString(),math=/(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$|(?<![\\$])\$(?![\s$])([^\n$]*?\S)(?<!\\)\$(?![\d$])/g;
+  const math=/(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$|(?<![\\$])\$(?![\s$])([^\n$]*?\S)(?<!\\)\$(?![\d$])/g;
   for(const match of text.matchAll(math)){
     const from=match.index,to=from+match[0].length;
     if(excluded.some(([a,b])=>from<b&&to>a)||match[0].length>20000)continue;

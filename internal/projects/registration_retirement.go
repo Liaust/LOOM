@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/requestctx"
 )
 
@@ -117,7 +116,8 @@ func (s Service) RetireProjectRegistration(ctx context.Context, req requestctx.C
 	if _, err = tx.ExecContext(ctx, `UPDATE scopes.scopes SET status='archived', updated_at=now() WHERE scope_id=$1`, in.ScopeID); err != nil {
 		return Project{}, err
 	}
-	if _, err = events.AppendTx(ctx, tx, events.AppendInput{EventType: events.TypeProjectArchived, EventLevel: "audit", Request: req, ScopeID: in.ScopeID, TargetKind: "project", TargetID: in.ProjectID, Status: "archived", Result: "ok", Payload: map[string]any{"evidence_kind": "retained_registration_disposition", "archive_state": json.RawMessage(in.State)}}); err != nil {
+	if err := recordProjectRegistrationAction(ctx, tx, req, in.RegistrationID, in.ScopeID,
+		"retired", map[string]any{"archive_state": json.RawMessage(in.State)}); err != nil {
 		return Project{}, err
 	}
 	p, err = scanProject(tx.QueryRowContext(ctx, projectSelectSQL()+` WHERE p.project_id=$1`, in.ProjectID))

@@ -62,6 +62,12 @@ func (b tcpBoundary) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.reject(w, r, http.StatusForbidden, "transport.local_required")
 		return
 	}
+	if workspaceClientRoute(r.Method, r.URL.Path) {
+		// The typed adapter performs independent device authentication and grants.
+		// Node tokens and transport headers still confer no original-file access.
+		b.next.ServeHTTP(w, r)
+		return
+	}
 	if r.Method == http.MethodPost && nodeProtocolPath(r.URL.Path) {
 		// These existing handlers authenticate their typed node credential (or
 		// create a pending enrollment, which does not grant access).
@@ -105,7 +111,7 @@ func nodeProtocolPath(path string) bool {
 	switch path {
 	case "/v1/node-agent/enroll", "/v1/node-agent/heartbeat",
 		"/v1/node-agent/poll", "/v1/node-agent/ack",
-		"/v1/node-agent/providers/advertise", "/v1/node-agent/capability-result",
+		"/v1/node-agent/capability-result",
 		"/v1/node-agent/sync/batches", "/v1/node-agent/sync/object-upload",
 		"/v1/node-agent/sync/private-backup", "/v1/node-agent/sync/deletion-request",
 		"/v1/node-agent/watched-roots/report", "/v1/node-agent/watched-roots/backup-batches":

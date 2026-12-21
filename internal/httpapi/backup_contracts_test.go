@@ -2,8 +2,6 @@ package httpapi
 
 import (
 	"bytes"
-	"context"
-	"database/sql"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -13,14 +11,12 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
-
 	"loom.local/loom/internal/backupcontracts"
-	"loom.local/loom/internal/bootstrap"
 	"loom.local/loom/internal/box"
 	"loom.local/loom/internal/communication"
 	"loom.local/loom/internal/config"
 	"loom.local/loom/internal/response"
+	"loom.local/loom/internal/testpg"
 )
 
 func TestBackupContractsEndpointListsAndInspectsBoxContracts(t *testing.T) {
@@ -195,29 +191,12 @@ func TestBackupContractIgnorePolicyMigrationDryRunUsesCompatibleAPI(t *testing.T
 }
 
 func TestBackupContractPreflightEndpointsRemainPendingForOfflineNodePostgres(t *testing.T) {
-	dbURL := os.Getenv("LOOM_TEST_DB_URL")
-	if dbURL == "" {
-		t.Skip("LOOM_TEST_DB_URL is not set")
-	}
-	db, err := sql.Open("pgx", dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	ctx := context.Background()
-	if _, err := bootstrap.NewService(db).EnsureDevBootstrap(ctx); err != nil {
-		t.Fatal(err)
-	}
+	db, _ := testpg.New(t)
+	ctx := t.Context()
 	const nodeID = "node_pf_http"
 	if _, err := db.ExecContext(ctx, `INSERT INTO nodes.nodes (node_id, node_key, display_name, node_kind, node_role, runtime_class, status, presence_state) VALUES ($1, 'preflight-http', 'Preflight HTTP', 'workstation', 'workspace', 'workspace', 'active', 'offline') ON CONFLICT (node_id) DO UPDATE SET status = 'active', presence_state = 'offline'`, nodeID); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_, _ = db.ExecContext(ctx, `DELETE FROM backup.protected_folder_preflights WHERE target_node_id = $1 AND retry_of_preflight_id IS NOT NULL`, nodeID)
-		_, _ = db.ExecContext(ctx, `DELETE FROM backup.protected_folder_preflights WHERE target_node_id = $1`, nodeID)
-		_, _ = db.ExecContext(ctx, `DELETE FROM communication.messages WHERE node_id = $1`, nodeID)
-		_, _ = db.ExecContext(ctx, `DELETE FROM nodes.nodes WHERE node_id = $1`, nodeID)
-	})
 	server := NewServer(Services{DB: db}, slog.Default()).Handler()
 	body := bytes.NewBufferString(`{"node_ref":"preflight-http","path":"/Users/test/Documents","idempotency_key":"http-preflight-test"}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/backup/contracts/preflights", body)
@@ -250,32 +229,13 @@ func TestBackupContractPreflightEndpointsRemainPendingForOfflineNodePostgres(t *
 }
 
 func TestBackupContractMutationQueuesOwnerNodeReconciliationPostgres(t *testing.T) {
-	dbURL := os.Getenv("LOOM_TEST_DB_URL")
-	if dbURL == "" {
-		t.Skip("LOOM_TEST_DB_URL is not set")
-	}
-	db, err := sql.Open("pgx", dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	ctx := context.Background()
-	if _, err := bootstrap.NewService(db).EnsureDevBootstrap(ctx); err != nil {
-		t.Fatal(err)
-	}
+	db, _ := testpg.New(t)
+	ctx := t.Context()
 	const nodeID = "node_pf_http_reconcile"
 	if _, err := db.ExecContext(ctx, `INSERT INTO nodes.nodes (node_id, node_key, display_name, node_kind, node_role, runtime_class, status, presence_state) VALUES ($1, 'http-reconcile', 'HTTP Reconcile', 'workstation', 'workspace', 'workspace', 'active', 'offline') ON CONFLICT (node_id) DO UPDATE SET status = 'active'`, nodeID); err != nil {
 		t.Fatal(err)
 	}
 	boxRoot := initializedBackupContractBox(t)
-	t.Cleanup(func() {
-		_, _ = db.ExecContext(ctx, `DELETE FROM box.watch_root_registrations WHERE box_root_path = $1`, boxRoot)
-		_, _ = db.ExecContext(ctx, `DELETE FROM scopes.scopes WHERE metadata->>'box_root_path' = $1`, boxRoot)
-		_, _ = db.ExecContext(ctx, `DELETE FROM backup.protected_folder_preflights WHERE target_node_id = $1`, nodeID)
-		_, _ = db.ExecContext(ctx, `DELETE FROM communication.message_acks WHERE node_id = $1`, nodeID)
-		_, _ = db.ExecContext(ctx, `DELETE FROM communication.messages WHERE node_id = $1`, nodeID)
-		_, _ = db.ExecContext(ctx, `DELETE FROM nodes.nodes WHERE node_id = $1`, nodeID)
-	})
 	server := NewServer(Services{DB: db, Box: box.NewService(db), RuntimeConfig: config.Config{BoxPath: boxRoot, BoxProfile: box.ProfileMain, NodeID: "main", NodeRole: "main"}}, slog.Default()).Handler()
 	target := t.TempDir()
 	sourcePath := filepath.Join(target, "source.txt")
@@ -357,6 +317,15 @@ func TestBackupContractMutationQueuesOwnerNodeReconciliationPostgres(t *testing.
 	if deleted.Data.Contract.Key != "http-folder" || !deleted.Data.NodeApplyQueued {
 		t.Fatalf("delete lifecycle=%#v", deleted.Data)
 	}
+	var queued bool
+	var revision int64
+	if err := db.QueryRowContext(ctx, `
+		SELECT node_apply_queued, desired_revision FROM backup.contract_control_receipts
+		WHERE contract_key = 'http-folder' AND action = 'delete'
+	`).Scan(&queued, &revision); err != nil || !queued || revision != deleted.Data.DesiredRevision {
+		t.Fatalf("delete receipt lost the queued revision: %d / %t, %v", revision, queued, err)
+	}
+
 	for _, path := range []string{sourcePath, retainedBackupPath} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("API deletion touched retained data %s: %v", path, err)

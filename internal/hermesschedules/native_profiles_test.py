@@ -39,17 +39,22 @@ class NativeProfilesTest(unittest.TestCase):
             import hermes_yaml as yaml
             self.assertEqual(yaml.safe_load((profile / "profile.yaml").read_text())["display_name"], "My project reader")
             schedule = dict(operation="reconcile", source=source, project_id="project_test", resource="review", expected_revision="absent", expected_id="", token="schedule", input_hash=owner.digest("schedule"), spec=dict(profile=first["id"], schedule="every 60m", prompt="Read notes", skills=[], status="paused", workdir=directory))
-            created = owner.execute(jobs, home, source, schedule)[0]
+            with self.assertRaisesRegex(ValueError, "schedule declarations are retired"):
+                owner.execute(jobs, home, source, schedule)
+            local = dict(source, profile=first["id"])
+            schedule["source"] = local
+            del schedule["spec"]["profile"]
+            created = owner.scoped_schedule(jobs, profile, local, schedule, lambda: None)[0]
             self.assertEqual(created["profile"], first["id"])
             self.assertTrue(created["paused"])
             codex = copy.deepcopy(schedule)
             codex.update(resource="coding", token="codex", input_hash=owner.digest("codex"))
             codex["spec"]["codex"] = dict(model="gpt-6-astra", timeout_seconds=90, sandbox="read-only")
-            dispatched = owner.execute(jobs, home, source, codex)[0]
+            dispatched = owner.scoped_schedule(jobs, profile, local, codex, lambda: None)[0]
             script = owner.strict_jobs(profile)[-1]
             self.assertTrue(script["no_agent"])
             self.assertTrue((profile / "scripts" / script["script"]).is_file())
-            self.assertEqual(owner.execute(jobs, home, source, codex), [dispatched])
+            self.assertEqual(owner.scoped_schedule(jobs, profile, local, codex, lambda: None), [dispatched])
             event = dict(operation="dispatch_event", source=source, project_id="project_test", profile="researcher",
                          event=dict(event_id="event_one", event_type="job.failed", job_id="job_one", project_id="project_test", created_at="2026-10-17T07:00:00Z"))
             admitted = owner.execute(jobs, home, source, event)

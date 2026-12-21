@@ -23,6 +23,7 @@ const (
 )
 
 type BorgCommand struct {
+	utc      bool
 	Args     []string
 	Dir      string
 	Progress func(BorgProgress)
@@ -161,6 +162,9 @@ func (r BorgCommandRunner) Run(ctx context.Context, command BorgCommand) ([]byte
 	execFunc := r.Exec
 	if execFunc == nil {
 		execFunc = defaultBorgExec
+	}
+	if command.utc {
+		env = append(env, "TZ=UTC")
 	}
 	operationName := command.Name()
 	command = command.withCommonArgs(cfg)

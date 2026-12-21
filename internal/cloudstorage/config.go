@@ -70,7 +70,34 @@ type SnapshotsConfig struct {
 	Borg    BorgConfig `json:"borg,omitempty"`
 }
 
+type BorgRootSelection string
+
+const (
+	BorgCategoryRoots BorgRootSelection = "category_roots"
+	BorgWholeRoots    BorgRootSelection = "whole_roots"
+	BorgFilesystems   BorgRootSelection = "filesystems"
+)
+
+func (selection *BorgRootSelection) UnmarshalJSON(raw []byte) error {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return err
+	}
+	switch BorgRootSelection(value) {
+	case BorgCategoryRoots, BorgWholeRoots, BorgFilesystems:
+		*selection = BorgRootSelection(value)
+		return nil
+	default:
+		return fmt.Errorf("snapshots.borg.root_selection must be category_roots, whole_roots or filesystems")
+	}
+}
+
 type BorgConfig struct {
+	// Opt in only when the configured rclone remote shares the Borg storage quota.
+	ReportProviderCapacity   bool                `json:"report_provider_capacity,omitempty"`
+	FilesystemRoots          []string            `json:"filesystem_roots,omitempty"`
+	FilesystemExclusions     []string            `json:"filesystem_exclusions,omitempty"`
+	RootSelection            BorgRootSelection   `json:"root_selection,omitempty"`
 	Binary                   string              `json:"binary,omitempty"`
 	HostID                   string              `json:"host_id,omitempty"`
 	Repository               string              `json:"repository,omitempty"`
@@ -231,6 +258,11 @@ func NormalizeConfig(input Config) (Config, error) {
 	}
 	if strings.TrimSpace(cfg.Snapshots.Backend) == "" {
 		cfg.Snapshots.Backend = DefaultSnapshotBackend
+	}
+	switch cfg.Snapshots.Borg.RootSelection {
+	case "", BorgCategoryRoots, BorgWholeRoots, BorgFilesystems:
+	default:
+		return Config{}, fmt.Errorf("snapshots.borg.root_selection must be category_roots, whole_roots or filesystems")
 	}
 	if strings.TrimSpace(cfg.Snapshots.Borg.Binary) == "" {
 		cfg.Snapshots.Borg.Binary = DefaultBorgBinary

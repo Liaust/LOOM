@@ -14,13 +14,13 @@ import (
 func TestQueueWakesCoalesceAndKeepLanesIndependent(t *testing.T) {
 	w := NewQueueWakes()
 	for i := 0; i < 100; i++ {
-		w.signal(KindJobRunner)
+		w.signal(KindKnowledgeIndexer)
 	}
-	if len(w.jobs) != 1 || len(w.notes) != 0 || len(w.background) != 0 {
-		t.Fatal("job hints leaked or did not coalesce")
+	if len(w.channel("knowledge")) != 1 || len(w.channel("notes")) != 0 || len(w.channel("background")) != 0 {
+		t.Fatal("knowledge hints leaked or did not coalesce")
 	}
 	w.catchUp()
-	if len(w.jobs) != 1 || len(w.notes) != 1 || len(w.background) != 1 {
+	if len(w.channel("knowledge")) != 1 || len(w.channel("notes")) != 1 || len(w.channel("background")) != 1 {
 		t.Fatal("catch-up did not wake every lane")
 	}
 	if err := NotifyQueueTx(t.Context(), nil, "secret/path\n"); err == nil {
@@ -32,7 +32,7 @@ func TestQueueWakesInvalidateOnlyTheChangedKind(t *testing.T) {
 	w := NewQueueWakes()
 	w.signal("notes_projection")
 	w.signal("notes_projection")
-	<-w.background
+	<-w.channel("background")
 	probes := map[string]time.Time{"projection": time.Now(), "indexer": time.Now()}
 	kinds := map[string]string{"projection": "notes_projection", "indexer": KindKnowledgeIndexer}
 	invalidateWorkerProbes(probes, kinds, w.take("background"))
@@ -81,21 +81,21 @@ func TestQueueWakeCommitRollbackAndReconnectPostgres(t *testing.T) {
 			t.Fatal("queue wake not delivered")
 		}
 	}
-	wait(w.jobs)
-	wait(w.notes)
-	wait(w.background)
+	wait(w.channel("knowledge"))
+	wait(w.channel("notes"))
+	wait(w.channel("background"))
 	tx, err := db.BeginTx(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := NotifyQueueTx(t.Context(), tx, KindJobRunner); err != nil {
+	if err := NotifyQueueTx(t.Context(), tx, KindKnowledgeIndexer); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case <-w.jobs:
+	case <-w.channel("knowledge"):
 		t.Fatal("rollback emitted a wake")
 	case <-time.After(100 * time.Millisecond):
 	}
@@ -103,29 +103,29 @@ func TestQueueWakeCommitRollbackAndReconnectPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := NotifyQueueTx(t.Context(), tx, KindJobRunner); err != nil {
+	if err := NotifyQueueTx(t.Context(), tx, KindKnowledgeIndexer); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	wait(w.jobs)
+	wait(w.channel("knowledge"))
 	// Only this disposable database's dedicated listener is interrupted.
 	var stopped bool
 	if err := db.QueryRowContext(t.Context(), `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
 		WHERE datname=current_database() AND application_name='loom-worker-wake' AND pid<>pg_backend_pid() LIMIT 1`).Scan(&stopped); err != nil || !stopped {
 		t.Fatalf("listener interruption: %v %v", stopped, err)
 	}
-	wait(w.background) // Disconnect catch-up.
-	wait(w.jobs)
-	wait(w.notes)
-	wait(w.background) // LISTEN-before-catch-up after reconnect.
-	wait(w.jobs)
-	wait(w.notes)
-	if _, err := db.ExecContext(t.Context(), `SELECT pg_notify('loom_worker_wake','job_runner')`); err != nil {
+	wait(w.channel("background")) // Disconnect catch-up.
+	wait(w.channel("knowledge"))
+	wait(w.channel("notes"))
+	wait(w.channel("background")) // LISTEN-before-catch-up after reconnect.
+	wait(w.channel("knowledge"))
+	wait(w.channel("notes"))
+	if _, err := db.ExecContext(t.Context(), `SELECT pg_notify('loom_worker_wake','knowledge_indexer')`); err != nil {
 		t.Fatal(err)
 	}
-	wait(w.jobs)
+	wait(w.channel("knowledge"))
 }
 
 type readinessTestRuntime struct {
@@ -194,15 +194,47 @@ func TestSupervisorReadinessSkipsIdleWithoutWritesPostgres(t *testing.T) {
 	}
 }
 
+func TestSupervisorNullNonStartupIntervalHasNoImmediateDeadlinePostgres(t *testing.T) {
+	_ = wakePostgresDB(t)
+	db, _, instance, registry := workerPolicyPostgresFixture(t)
+	service := NewService(db, registry, nil)
+	now := time.Now().UTC()
+	if _, err := db.Exec(`UPDATE workers.worker_instances SET tick_policy_json='{"mode":"interval","interval_seconds":60,"run_on_startup":false}',next_run_after=NULL WHERE worker_instance_id=$1`, instance.WorkerInstanceID); err != nil {
+		t.Fatal(err)
+	}
+	due, err := service.listDueWorkersExcluding(t.Context(), now, 200, "", nil, service.registeredKinds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if workerInstanceInSet(due, instance.WorkerInstanceID) {
+		t.Fatal("null non-startup interval was selected despite policy refusing execution")
+	}
+	deadline, err := service.nextSupervisorDeadline(t.Context(), "", now, time.Minute, map[string]time.Time{})
+	if err != nil || deadline.Before(now.Add(time.Second)) {
+		t.Fatal("non-runnable worker created a hot deadline", deadline, err)
+	}
+	if _, err = db.Exec(`UPDATE workers.worker_instances SET tick_policy_json='{"mode":"interval","interval_seconds":60,"run_on_startup":true}' WHERE worker_instance_id=$1`, instance.WorkerInstanceID); err != nil {
+		t.Fatal(err)
+	}
+	due, err = service.listDueWorkersExcluding(t.Context(), now, 200, "", nil, service.registeredKinds())
+	if err != nil || !workerInstanceInSet(due, instance.WorkerInstanceID) {
+		t.Fatal("explicit startup work was suppressed", err)
+	}
+	deadline, err = service.nextSupervisorDeadline(t.Context(), "", now, time.Minute, map[string]time.Time{})
+	if err != nil || deadline.After(now.Add(time.Second)) {
+		t.Fatal("explicit startup work lost prompt scheduling", deadline, err)
+	}
+}
+
 func TestQueueWakeAdvancesOnlyEligibleIdleDeadlinePostgres(t *testing.T) {
 	_ = wakePostgresDB(t)
-	db, req, instance, _ := workerPolicyPostgresFixture(t, KindJobRunner)
+	db, req, instance, _ := workerPolicyPostgresFixture(t, KindKnowledgeIndexer)
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	idle := now.Add(time.Minute)
 	if _, err := db.Exec(`UPDATE workers.worker_instances SET tick_policy_json='{"mode":"interval","interval_seconds":60}',next_run_after=$2 WHERE worker_instance_id=$1`, instance.WorkerInstanceID, idle); err != nil {
 		t.Fatal(err)
 	}
-	r := &readinessTestRuntime{testRuntime: newTestRuntime(KindJobRunner)}
+	r := &readinessTestRuntime{testRuntime: newTestRuntime(KindKnowledgeIndexer)}
 	registry := NewRegistry()
 	if err := registry.Register(r); err != nil {
 		t.Fatal(err)
@@ -210,7 +242,7 @@ func TestQueueWakeAdvancesOnlyEligibleIdleDeadlinePostgres(t *testing.T) {
 	s := NewSupervisor(NewService(db, registry, nil), nil)
 	wake := func() {
 		t.Helper()
-		if err := s.Service.refreshQueueWakeDeadlines(t.Context(), map[string]bool{KindJobRunner: true}, now, "jobs"); err != nil {
+		if _, err := s.Service.refreshQueueWakeDeadlines(t.Context(), map[string]bool{KindKnowledgeIndexer: true}, now, "knowledge"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -228,7 +260,7 @@ func TestQueueWakeAdvancesOnlyEligibleIdleDeadlinePostgres(t *testing.T) {
 	}
 	r.ready = true
 	wake()
-	result, err := s.runDueOnce(t.Context(), req, now, "jobs")
+	result, err := s.runDueOnce(t.Context(), req, now, "knowledge")
 	if err != nil || result.Started != 1 {
 		t.Fatalf("committed ready work waited for idle interval: %+v %v", result, err)
 	}

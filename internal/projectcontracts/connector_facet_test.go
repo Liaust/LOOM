@@ -24,50 +24,26 @@ func TestConnectorFacetDiscoversScriptBackedConnector(t *testing.T) {
 	if len(connector.Capabilities) != 1 || connector.Capabilities[0].CapabilityAddress != "main@example_connector.ping" {
 		t.Fatalf("connector capabilities = %#v", connector.Capabilities)
 	}
-	if connector.ActivationStatus != ConnectorActivationStatusPending {
+	if connector.ActivationStatus != ConnectorActivationStatusRetired {
 		t.Fatalf("activation status = %q", connector.ActivationStatus)
 	}
-	actionNames := map[string]bool{}
 	for _, action := range analysis.Plan.Actions {
-		actionNames[action.Action] = true
-	}
-	for _, want := range []string{
-		"would_register_connector_provider",
-		"would_register_connector_script",
-		"would_register_connector_capability_endpoint",
-		"would_register_connector_endpoint_version",
-		"would_register_connector_runtime_binding",
-		"would_register_connector_usage_document",
-	} {
-		if !actionNames[want] {
-			t.Fatalf("missing connector plan action %q in %#v", want, analysis.Plan.Actions)
+		if strings.HasPrefix(action.Action, "would_register_connector_") {
+			t.Fatalf("obsolete connector plan action: %#v", action)
 		}
 	}
 }
 
-func TestConnectorFacetMarksKnownUnsupportedRuntimeBlocked(t *testing.T) {
+func TestHistoricalConnectorDiagnosticsDoNotBlockRegistration(t *testing.T) {
 	root := writeConnectorFacetProject(t)
 	manifest := filepath.Join(root, "connectors", "example_connector", "loom.connector.yaml")
-	replaceConnectorTestFile(t, manifest, "kind: script", "kind: native")
+	replaceConnectorTestFile(t, manifest, "kind: loom.connector", "kind: loom.unrecognized")
 
 	analysis := Analyze(root)
-	if !analysis.Report.OK {
-		t.Fatalf("known unsupported runtime should warn, not fail: %#v", analysis.Report.Diagnostics)
+	if !analysis.Report.OK || !analysis.Plan.Registerable || len(analysis.Plan.Connectors) != 1 {
+		t.Fatalf("legacy connector blocked registration: %#v", analysis.Report.Diagnostics)
 	}
-	connector := analysis.Plan.Connectors[0]
-	if connector.ActivationStatus != ConnectorActivationStatusBlocked {
-		t.Fatalf("activation status = %q", connector.ActivationStatus)
-	}
-	found := false
-	for _, action := range analysis.Plan.Actions {
-		if action.Action == "would_block_unsupported_connector_runtime" {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("missing unsupported runtime action: %#v", analysis.Plan.Actions)
-	}
+	assertDiagnostic(t, analysis.Report.Diagnostics, "connector.kind_invalid")
 }
 
 func TestConnectorFacetSkipsDisabledConnector(t *testing.T) {
@@ -85,9 +61,6 @@ func TestConnectorFacetSkipsDisabledConnector(t *testing.T) {
 	connector := analysis.Plan.Connectors[0]
 	if connector.ActivationStatus != ConnectorActivationStatusDisabled {
 		t.Fatalf("activation status = %q", connector.ActivationStatus)
-	}
-	if !hasConnectorPlanAction(analysis.Plan.Actions, "would_skip_disabled_connector") {
-		t.Fatalf("missing disabled connector skip action: %#v", analysis.Plan.Actions)
 	}
 	if hasConnectorPlanAction(analysis.Plan.Actions, "would_register_connector_provider") {
 		t.Fatalf("disabled connector should not plan provider registration: %#v", analysis.Plan.Actions)

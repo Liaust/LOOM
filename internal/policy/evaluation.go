@@ -23,6 +23,10 @@ type policyEvaluation struct {
 }
 
 func evaluatePolicy(ctx context.Context, q queryer, req requestctx.Context, input DecisionInput) (policyEvaluation, error) {
+	return evaluatePolicyTarget(ctx, q, req, input, false)
+}
+
+func evaluatePolicyTarget(ctx context.Context, q queryer, req requestctx.Context, input DecisionInput, workspaceArchive bool) (policyEvaluation, error) {
 	actorRef := defaultString(input.ActorRef, req.ActorID)
 	actor, err := resolveActorRecord(ctx, q, actorRef)
 	if err != nil {
@@ -44,7 +48,11 @@ func evaluatePolicy(ctx context.Context, q queryer, req requestctx.Context, inpu
 	operation := parsePolicyOperation(input.Operation)
 	var target *capabilityTarget
 	if operation.Supported && operation.ResourceKind == resourceKindCapability {
-		target, err = resolveCapabilityTarget(ctx, q, operation.ResourceRef)
+		if workspaceArchive {
+			target, err = resolveWorkspaceArchiveTarget(ctx, q, operation.ResourceRef)
+		} else {
+			target, err = resolveCapabilityTarget(ctx, q, operation.ResourceRef)
+		}
 		if err != nil {
 			return policyEvaluation{}, err
 		}
@@ -106,25 +114,27 @@ func evaluatePolicy(ctx context.Context, q queryer, req requestctx.Context, inpu
 			break
 		}
 
-		grant, err := findCoveringGrant(ctx, q, grantCoverageTarget{
-			ActorID:                     actor.ID,
-			TargetNodeID:                target.TargetNodeID,
-			ScopeID:                     optionalRecordID(scope),
-			CapabilityEndpointID:        target.EndpointID,
-			RiskLevel:                   target.RiskLevel,
-			ExecutionAuthorizationLevel: target.ExecutionAuthorizationLevel,
-		})
-		if err != nil {
-			return policyEvaluation{}, err
-		}
-		if grant != nil {
-			coveringGrant = grant
-			outcome = decisionOutcome{
-				Decision:        DecisionAllow,
-				ReasonCode:      "actor_allowed_by_grant",
-				SafeExplanation: "Actor has an active grant that covers this capability request.",
+		if target.EndpointID != "" {
+			grant, err := findCoveringGrant(ctx, q, grantCoverageTarget{
+				ActorID:                     actor.ID,
+				TargetNodeID:                target.TargetNodeID,
+				ScopeID:                     optionalRecordID(scope),
+				CapabilityEndpointID:        target.EndpointID,
+				RiskLevel:                   target.RiskLevel,
+				ExecutionAuthorizationLevel: target.ExecutionAuthorizationLevel,
+			})
+			if err != nil {
+				return policyEvaluation{}, err
 			}
-			break
+			if grant != nil {
+				coveringGrant = grant
+				outcome = decisionOutcome{
+					Decision:        DecisionAllow,
+					ReasonCode:      "actor_allowed_by_grant",
+					SafeExplanation: "Actor has an active grant that covers this capability request.",
+				}
+				break
+			}
 		}
 
 		if *authLevel >= target.ExecutionAuthorizationLevel {

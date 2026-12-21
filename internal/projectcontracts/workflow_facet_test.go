@@ -27,9 +27,6 @@ func TestWorkflowFacetDiscoversPlaceholderWorkflow(t *testing.T) {
 	if !hasPlanAction(analysis.Plan.Actions, "would_validate_workflow_contract", "example_workflow") {
 		t.Fatalf("missing workflow validation action: %#v", analysis.Plan.Actions)
 	}
-	if !hasPlanAction(analysis.Plan.Actions, "would_block_first_class_workflow_runtime", "example_workflow") {
-		t.Fatalf("missing workflow blocked action: %#v", analysis.Plan.Actions)
-	}
 }
 
 func TestWorkflowFacetInvalidKindAndSchemaFail(t *testing.T) {
@@ -101,9 +98,6 @@ func TestWorkflowFacetFirstClassRuntimeIsReservedAndBlocked(t *testing.T) {
 	if !hasDiagnostic(analysis.Report.Diagnostics, "workflow.runtime_unsupported") {
 		t.Fatalf("missing runtime unsupported diagnostic: %#v", analysis.Report.Diagnostics)
 	}
-	if !hasPlanAction(analysis.Plan.Actions, "would_block_first_class_workflow_runtime", "example_workflow") {
-		t.Fatalf("missing workflow runtime blocked action: %#v", analysis.Plan.Actions)
-	}
 }
 
 func TestWorkflowFacetScriptBackedWorkflowResolvesScriptCapability(t *testing.T) {
@@ -122,9 +116,6 @@ func TestWorkflowFacetScriptBackedWorkflowResolvesScriptCapability(t *testing.T)
 	}
 	if workflow.ScriptKey != "hello_world" || workflow.ScriptCapabilityAddress != "main@workflow-smoke.hello_world" {
 		t.Fatalf("workflow script link not resolved: %#v", workflow)
-	}
-	if !hasPlanAction(analysis.Plan.Actions, "would_link_script_backed_workflow", "example_workflow") {
-		t.Fatalf("missing script-backed workflow action: %#v", analysis.Plan.Actions)
 	}
 }
 
@@ -172,9 +163,6 @@ func TestWorkflowFacetDisabledWorkflowIsSkipped(t *testing.T) {
 	if len(analysis.Report.Workflows) != 1 || analysis.Report.Workflows[0].ActivationStatus != WorkflowActivationStatusDisabled {
 		t.Fatalf("disabled workflow not discovered correctly: %#v", analysis.Report.Workflows)
 	}
-	if !hasPlanAction(analysis.Plan.Actions, "would_skip_disabled_workflow", "example_workflow") {
-		t.Fatalf("missing disabled workflow action: %#v", analysis.Plan.Actions)
-	}
 }
 
 func TestWorkflowFacetExecutableWorkflowPackage(t *testing.T) {
@@ -200,13 +188,9 @@ func TestWorkflowFacetExecutableWorkflowPackage(t *testing.T) {
 	if workflow.CapabilityAddress != "main@workflow-smoke.example_workflow" {
 		t.Fatalf("capability address = %q", workflow.CapabilityAddress)
 	}
-	for _, action := range []string{
-		"would_register_workflow_package",
-		"would_register_workflow_capability_endpoint",
-		"would_register_workflow_runtime_binding",
-	} {
-		if !hasPlanAction(analysis.Plan.Actions, action, workflow.WorkflowID) && !hasPlanAction(analysis.Plan.Actions, action, workflow.CapabilityAddress) {
-			t.Fatalf("missing %s action: %#v", action, analysis.Plan.Actions)
+	for _, action := range analysis.Plan.Actions {
+		if strings.HasPrefix(action.Action, "would_register_workflow_") {
+			t.Fatalf("obsolete workflow plan action: %#v", action)
 		}
 	}
 }
@@ -226,8 +210,8 @@ func TestWorkflowFacetParsesCredentialRequirements(t *testing.T) {
 	if string(workflow.CredentialJSON) == "" || string(workflow.CredentialJSON) == "{}" {
 		t.Fatalf("credential requirements JSON should not be empty: %s", workflow.CredentialJSON)
 	}
-	if !hasPlanAction(analysis.Plan.Actions, "would_require_runtime_credential", "telegram.default_chat_id") {
-		t.Fatalf("missing credential plan action: %#v", analysis.Plan.Actions)
+	if hasPlanAction(analysis.Plan.Actions, "would_require_runtime_credential", "telegram.default_chat_id") {
+		t.Fatal("historical workflow metadata must not require a LOOM runtime credential")
 	}
 }
 
@@ -312,6 +296,7 @@ func scaffoldWorkflowTestProject(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("scaffold workflow project: %v", err)
 	}
+	writeLegacyScaffoldPackages(t, result.ProjectRoot, "workflows/example_workflow")
 	return result.ProjectRoot
 }
 
@@ -359,6 +344,7 @@ func scaffoldWorkflowScriptProject(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("scaffold workflow script project: %v", err)
 	}
+	writeLegacyScaffoldPackages(t, result.ProjectRoot, "scripts/hello_world", "workflows/example_workflow")
 	replaceProjectFile(t, result.ProjectRoot, "workflows/example_workflow/loom.workflow.yaml", "kind: workflow", "kind: script\n  script_ref: ../../scripts/hello_world/loom.script.yaml")
 	return result.ProjectRoot
 }

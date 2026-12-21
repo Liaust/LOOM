@@ -136,8 +136,12 @@ func (s Service) AdmitResourceTurn(ctx context.Context, key string, snapshot Res
 	}
 	defer tx.Rollback()
 	var raw []byte
-	if err = tx.QueryRowContext(ctx, `SELECT policy_json FROM workers.resource_capacities WHERE resource_key=$1 FOR UPDATE`, key).Scan(&raw); err != nil {
+	var enabled bool
+	if err = tx.QueryRowContext(ctx, `SELECT policy_json, enabled AND capacity > 0 FROM workers.resource_capacities WHERE resource_key=$1 FOR UPDATE`, key).Scan(&raw, &enabled); err != nil {
 		return ResourceTurnAdmission{}, err
+	}
+	if !enabled {
+		return ResourceTurnAdmission{}, fmt.Errorf("%w: resource %q is disabled", ErrConflict, key)
 	}
 	policy, state, err := parseResourcePressurePolicy(raw)
 	if err != nil {

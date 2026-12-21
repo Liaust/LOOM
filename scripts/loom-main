@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 SMOKE_DIR="$REPO_ROOT/tests/smoke"
 
-HOST="${LOOM_MAIN_HOST:-loom-main}"
+HOST="${LOOM_MAIN_HOST:-}"
 KEYCHAIN_SERVICE="${LOOM_MAIN_KEYCHAIN_SERVICE:-loom-main.sudo}"
 KEYCHAIN_ACCOUNT="${LOOM_MAIN_KEYCHAIN_ACCOUNT:-loomadmin}"
 
@@ -26,7 +26,11 @@ Commands:
   v0-5-1-safe-check      Alias for safe-check.
   update status          Show remote update state.
   update plan [args...]  Build a remote update plan.
-  update apply [args...] Apply a remote update after plan + backup checks.
+  update apply [args...] Apply using a verified recovery point.
+                         Supply --backup-ref and --backup-path for a complete backup.
+                         An operational-only update can reuse a matching local package.
+                         Omit both arguments to select it automatically.
+                         No backup is created. Missing evidence stops the update.
   update rollback [args...]
                          Roll back using the remote active update manifest.
   update maintenance [args...]
@@ -36,7 +40,7 @@ Commands:
   staging-slice-18-smoke Alias for slice-18-smoke.
 
 Environment:
-  LOOM_MAIN_HOST         SSH target. Default: loom-main
+  LOOM_MAIN_HOST         SSH target. Required for remote operations.
   LOOM_MAIN_UPDATE_SOURCE
                          Optional local release directory to rsync before update apply.
   LOOM_MAIN_UPDATE_RELEASE_PATH
@@ -57,8 +61,8 @@ Environment:
 Examples:
   LOOM_MAIN_HOST=loom-dev scripts/loom-main status
   scripts/loom-main safe-check
-  scripts/loom-main update plan --release-path /srv/loom/releases/v0.5.1
-  scripts/loom-main update apply --release-path /srv/loom/releases/v0.5.1 --yes
+  scripts/loom-main update plan --release-path RELEASE_PATH
+  scripts/loom-main update apply --release-path RELEASE_PATH --backup-path BACKUP_DIRECTORY --backup-ref OPERATION_ID --yes
 EOF
 }
 
@@ -227,27 +231,6 @@ args_contains() {
   return 1
 }
 
-args_value() {
-  local needle="$1"
-  shift
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      "$needle")
-        shift
-        [[ $# -gt 0 ]] || return 1
-        printf '%s\n' "$1"
-        return 0
-        ;;
-      "$needle="*)
-        printf '%s\n' "${1#*=}"
-        return 0
-        ;;
-    esac
-    shift
-  done
-  return 1
-}
-
 remote_environment() {
   ssh_remote '
     set -e
@@ -329,7 +312,6 @@ cmd_safe_check() {
     printf "runtime: environment=%s node=%s status=%s\n" "$environment" "$node_id" "$status"
     printf "%s\n" "$health_json" | jq -e ".ok == true and .data.status == \"ok\"" >/dev/null
 
-    loom status --json | jq -e ".ok == true and .data.status == \"ok\"" >/dev/null
     loom maintenance status --json | jq -e ".ok == true" >/dev/null
     loom backup status --json | jq -e ".ok == true" >/dev/null
     loom --config /etc/loom/loom.env update status --json | jq -e ".state_dir != null and .active_manifest_path != null" >/dev/null
@@ -355,8 +337,12 @@ cmd_safe_check() {
         exit 1
       }
     done
+    setup=(setup doctor)
+    if loom --json admin setup doctor --help 2>/dev/null | jq -e ".ok == true and .data.path == \"loom admin setup doctor\"" >/dev/null 2>&1; then
+      setup=(admin setup doctor)
+    fi
     if ! setup_doctor_json="$(
-      loom --json setup doctor \
+      loom --json "${setup[@]}" \
         --kind main \
         --role main \
         --runtime-class main_full \
@@ -398,8 +384,23 @@ cmd_safe_check() {
 }
 
 require_recovery_idle() {
+  # Send only these fixed functions, never release arguments, to one shell.
+  # A dropped or truncated check must not look like permission to proceed.
+  local receipt
+  if ! receipt="$(ssh_remote bash -s <<CHECK
+set -euo pipefail
+$(declare -f fail check_update_idle)
+check_update_idle </dev/null
+printf '%s\n' loom-update-idle
+CHECK
+  )" || [[ "$receipt" != loom-update-idle ]]; then
+    fail "could not confirm idle recovery and build workers; update not started"
+  fi
+}
+
+check_update_idle() {
   local state
-  if ! state="$(ssh_remote systemctl show --property=ActiveState --value loom-notes-recovery.service)"; then
+  if ! state="$(systemctl show --property=ActiveState --value loom-notes-recovery.service)"; then
     fail "could not inspect Main Notes recovery; do not start an update with unknown capture activity"
   fi
   case "$state" in
@@ -409,24 +410,34 @@ require_recovery_idle() {
     *) fail "unknown Main Notes recovery state: $state" ;;
   esac
 
-  local worker status
-  for worker in main.main_backup main.cloud_snapshot_upload; do
-    if ! status="$(ssh_remote loom --config /etc/loom/loom.env worker inspect "$worker" --json)"; then
-      fail "could not inspect $worker; do not update with unknown recovery activity"
+  local worker status protection
+  if ! protection="$(loom --config /etc/loom/loom.env backup status --json)" ||
+    ! printf '%s' "$protection" | jq -e '.ok == true and (.data | type == "object")' >/dev/null; then
+    fail "could not inspect protection status; do not update with unknown recovery activity"
+  fi
+  if printf '%s' "$protection" | jq -e '.data | has("protection_active")' >/dev/null; then
+    if ! printf '%s' "$protection" | jq -e '.data.protection_active == false' >/dev/null; then
+      fail "Main protection is active or unknown; wait for its owner before updating"
     fi
-    if ! printf '%s' "$status" | jq -e --arg worker "$worker" \
-      '.ok == true and .data.instance.worker_key == $worker' >/dev/null; then
-      fail "invalid $worker status; do not update with unknown recovery activity"
-    fi
-    if printf '%s' "$status" | jq -e \
-      '.data.current_run != null or ((.data.instance.current_run_id // "") != "")' >/dev/null; then
-      fail "$worker has an active run; wait for recovery to finish before updating"
-    fi
-  done
+  else
+    for worker in main.main_backup main.cloud_snapshot_upload; do
+      if ! status="$(loom --config /etc/loom/loom.env worker inspect "$worker" --json)"; then
+        fail "could not inspect $worker; do not update with unknown recovery activity"
+      fi
+      if ! printf '%s' "$status" | jq -e --arg worker "$worker" \
+        '.ok == true and .data.instance.worker_key == $worker' >/dev/null; then
+        fail "invalid $worker status; do not update with unknown recovery activity"
+      fi
+      if printf '%s' "$status" | jq -e \
+        '.data.current_run != null or ((.data.instance.current_run_id // "") != "")' >/dev/null; then
+        fail "$worker has an active run; wait for recovery to finish before updating"
+      fi
+    done
+  fi
 
   local builds phase
   for phase in queued running; do
-    if ! builds="$(ssh_remote loom --config /etc/loom/loom.env --all-boxes jobs list --type application_build --status "$phase" --limit 1 --json)"; then
+    if ! builds="$(loom --config /etc/loom/loom.env --all-boxes jobs list --type application_build --status "$phase" --limit 1 --json)"; then
       fail "could not inspect application build jobs; do not activate with unknown producer activity"
     fi
     if ! printf '%s' "$builds" | jq -e '.ok == true and (.data | type == "array")' >/dev/null; then
@@ -436,7 +447,7 @@ require_recovery_idle() {
       fail "an application build is $phase; preserve its attempt and wait before activation"
     fi
   done
-  if status="$(ssh_remote loom --config /etc/loom/loom.env worker inspect main.application_builder --json)"; then
+  if status="$(loom --config /etc/loom/loom.env worker inspect main.application_builder --json)"; then
     if ! printf '%s' "$status" | jq -e '.ok == true and .data.instance.worker_key == "main.application_builder"' >/dev/null; then
       fail "invalid application builder response"
     fi
@@ -448,59 +459,314 @@ require_recovery_idle() {
   fi
 }
 
-cmd_update_apply() {
-  local args=("$@")
+decode_update_json() {
+  # jq usually accepts duplicate keys and keeps the last value. Require one
+  # complete document whose stream is unchanged by decoding and re-encoding.
+  jq -nce --stream-errors '
+    [inputs] as $events
+    | select(all($events[]; (.[0] | type) == "array"))
+    | [fromstream($events[])] as $documents
+    | select(($documents | length) == 1 and ([$documents[0] | tostream] == $events))
+    | $documents[0]
+  '
+}
 
-  if args_contains -h "${args[@]}" || args_contains --help "${args[@]}" || args_contains help "${args[@]}"; then
-    require_remote_host
-    ssh_remote loom --config /etc/loom/loom.env update apply --help
-    return $?
+update_plan_status() {
+  local release_path="$1" flake_output="$2"
+  jq -er --arg release "$release_path" --arg flake "$flake_output" '
+    select(type == "object" and (.status | type) == "string")
+    | select(.spec.release_path == $release and .target.path == $release
+             and .nix.target_flake_output == $flake)
+    | if .status == "ready" or .status == "degraded" or .status == "blocked" then .status else "invalid" end
+  '
+}
+
+update_reuse_schema() {
+  local plan="$1"
+  if ! jq -e '
+    .schema_version == "loom.update.v0.5.1" and .backup.required == true and
+    .target.source == "release_manifest" and
+    (.backup_scope |
+     .declaration_status == "valid" and .declared_schema == "loom.release.backup_scope.v1"
+     and .declared_class == "operational_only" and .required_backup == "operational_package"
+     and .operational_package_allowed == true)
+  ' <<<"$plan" >/dev/null 2>&1; then
+    fail "automatic recovery reuse requires a trusted operational-only plan; verify a complete backup and supply its --backup-ref and --backup-path"
   fi
 
+  jq -er '
+    select(.spec | has("current_migration_version") | not)
+    | .migrations
+    | select(.status == "ok" and .evidence.current_version_known == true
+             and .evidence.recorded_versions_matched == true
+             and .evidence.active_inventory_complete == true
+             and .evidence.pending_count_known == true)
+    | . as $migrations
+    | .current_version
+    # Keep migration comparisons exact on jq builds using IEEE 754 numbers.
+    | select(type == "number" and . >= 0 and . <= 9007199254740991 and floor == .)
+    | select(if . == 0 then $migrations.evidence.applied_history == "none_applied"
+                      else $migrations.evidence.applied_history == "matched" end)
+    | tostring
+  ' <<<"$plan" 2>/dev/null || fail "cannot establish the live pre-update migration version; inspect the unhinted update plan and verify the live ledger"
+}
+
+select_update_recovery_package() {
+  local schema="$1" limit="$2"
+  jq -er --arg schema "$schema" --argjson limit "$limit" '
+    def operation_id:
+      type == "string" and test("\\Amaintenance_operation_[0-7][0-9A-HJKMNP-TV-Z]{25}\\z");
+    def clean_path:
+      type == "string" and test("\\A/[A-Za-z0-9_./:@%+=,#-]+\\z") and
+      (split("/")[1:] | all(. != "" and . != "." and . != ".."));
+    def timestamp:
+      capture("\\A(?<seconds>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\\.(?<fraction>[0-9]{1,9}))?(?<zone>Z|(?<sign>[+-])(?<hour>[0-9]{2}):(?<minute>[0-9]{2}))\\z")
+      // error("invalid operation timestamp")
+      | [((.seconds + "Z" | fromdateiso8601) -
+          (if .zone == "Z" then 0 else
+           (if .sign == "+" then 1 else -1 end) *
+           ((.hour | tonumber) * 3600 + (.minute | tonumber) * 60) end)),
+         (((.fraction // "") + "000000000")[:9])];
+    def operational:
+      .operation.result_json
+      | .schema_version == "main_backup.result.v1" or .phase == "recovery_packages";
+    def schema_head:
+      type == "number" and . >= 0 and . <= 9007199254740991 and floor == .;
+
+    select(.ok == true and (.data | type == "array" and length <= $limit))
+    | .data
+    | select(all(.[];
+        .operation.operation_kind == "main_backup" and .operation.status == "succeeded"
+        and (.operation.maintenance_operation_id | operation_id)
+        and (.operation.result_json | type == "object")))
+    | select((map(.operation.maintenance_operation_id) | unique | length) == length)
+    | map(. + {started: (.operation.started_at | timestamp)})
+    | select(map(.started) == (map(.started) | sort | reverse))
+    | . as $rows
+    | map(select(operational))
+    | select(all(.[];
+        .operation.result_json | .schema_version == "main_backup.result.v1"
+        and .phase == "recovery_packages" and (.schema_head | schema_head)))
+    | map(select((.operation.result_json.schema_head | tostring) == $schema))
+    # The server orders by started_at DESC. A tie, including one possibly
+    # split by the list limit, cannot establish a unique newest operation.
+    | if length == 0 then "missing" else
+      .[0] as $newest
+      | select(.[1].started != $newest.started)
+      | select(($rows | length) < $limit or $rows[-1].started != $newest.started)
+      | $newest
+      | .operation as $op
+      | $op.result_json as $result
+      | $result.package_dir as $path
+      | $op.maintenance_operation_id as $ref
+      | select(($op.finished_at | timestamp) >= .started)
+      | select($op.subject_kind == "node" and $result.backup_operation_id == $ref
+               and $result.status == "succeeded" and $result.phase_status == "succeeded"
+               and $result.committed == true and $result.verification_status == "succeeded")
+      | select(($path | clean_path) and $result.backup_dir == $path
+               and ($result.package_id | type == "string" and test("\\Aoperational-[a-f0-9]{24}\\z"))
+               and ($path | endswith("/" + $result.package_id)))
+      | select($result.manifest_path == ($path + "/manifest.json")
+               and ($result.manifest_sha256 | type == "string" and test("\\A[a-f0-9]{64}\\z")))
+      | select(([$rows[].operation.result_json
+                 | select(.package_dir == $path or .package_id == $result.package_id)] | length) == 1)
+      | select((.artifacts | type) == "array")
+      | [.artifacts[] | select(.metadata.schema_version == "main_backup.operational_package_artifact.v1"
+                               or .uri == ("file://" + $result.manifest_path))]
+      | select(length == 1)
+      | select(.[0].artifact_kind == "backup_manifest" and .[0].uri == ("file://" + $result.manifest_path)
+               and .[0].maintenance_operation_id == $ref and .[0].sha256 == $result.manifest_sha256
+               and .[0].metadata.schema_version == "main_backup.operational_package_artifact.v1"
+               and .[0].metadata.phase == "recovery_packages"
+               and .[0].metadata.package_dir == $path and .[0].metadata.package_id == $result.package_id
+               and .[0].metadata.schema_head == $result.schema_head)
+      | [$path, $ref] | @tsv
+      end
+  '
+}
+
+check_update_recovery() {
+  local schema="$1" limit=100 selection evidence
+  # Match the verifier's search window without sending the backup history off Main.
+  if ! evidence="$(loom --config /etc/loom/loom.env --json backup list --status succeeded --limit "$limit" \
+      2>/dev/null | LC_ALL=C tr '\000' '\001')"; then
+    fail "could not list registered backups; inspect backup list before retrying"
+  fi
+  if ! selection="$(
+    decode_update_json <<<"$evidence" 2>/dev/null |
+      select_update_recovery_package "$schema" "$limit" 2>/dev/null
+  )"; then
+    fail "invalid, incomplete or ambiguous recovery evidence; inspect backup list and supply a verified --backup-ref and --backup-path"
+  fi
+  if [[ "$selection" == missing ]]; then
+    fail "no registered operational recovery package matches the live pre-update schema; verify an existing recovery point or arrange explicit protection, then supply --backup-ref and --backup-path"
+  fi
+  check_update_idle
+  printf '%s\tloom-update-idle\n' "$selection"
+}
+
+remote_update_recovery() {
+  local schema="$1" receipt pattern
+  [[ "$schema" =~ ^[0-9]{1,16}$ ]] || fail "invalid migration version"
+  # Require both a complete selection and the final idle receipt on this connection.
+  if ! receipt="$(ssh_remote bash -s -- "$schema" <<CHECK | LC_ALL=C tr '\000' '\001'
+set -euo pipefail
+$(declare -f fail check_update_idle decode_update_json select_update_recovery_package check_update_recovery)
+check_update_recovery "\$1" </dev/null
+CHECK
+  )"; then
+    fail "could not confirm reusable recovery and idle producers; update not started"
+  fi
+  pattern=$'^(/[A-Za-z0-9_./:@%+=,#-]*/operational-[a-f0-9]{24})\t(maintenance_operation_[0-7][0-9A-HJKMNP-TV-Z]{25})\tloom-update-idle$'
+  [[ "$receipt" =~ $pattern ]] || fail "incomplete recovery selection or idle receipt; update not started"
+  printf '%s\t%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+}
+
+cmd_update_apply() {
+  local args=(loom --config /etc/loom/loom.env update apply)
+  local plan_args=(loom --config /etc/loom/loom.env --json update plan)
+  local migration_args=() current_migration=""
   local source="${LOOM_MAIN_UPDATE_SOURCE:-}"
   local release_path="${LOOM_MAIN_UPDATE_RELEASE_PATH:-}"
   local flake_output="${LOOM_MAIN_UPDATE_FLAKE_OUTPUT:-.#hardware-main}"
+  local seen=' ' option token value for_plan boolean
+  local yes=false dry_run=false skip_backup=false skip_rebuild=false skip_health=false allow_drill=false
+  local json=false plain=false
 
-  if [[ -z "$release_path" ]]; then
-    release_path="$(args_value --release-path "${args[@]}" || true)"
-  elif ! args_contains --release-path "${args[@]}"; then
-    args+=(--release-path "$release_path")
-  fi
-  [[ -n "$release_path" ]] || fail "update apply requires --release-path or LOOM_MAIN_UPDATE_RELEASE_PATH"
+  require_remote_host
+  # Parse once so staging, plan and apply use the same release and overrides.
+  # Keep the caller's flag spelling when forwarding to the CLI.
+  while [[ $# -gt 0 ]]; do
+    token="$1"
+    option="${token%%=*}"
+    shift
+    for_plan=false
+    boolean=false
+    case "$option" in
+      -h|--help|help)
+        ssh_remote loom --config /etc/loom/loom.env update apply --help
+        return $?
+        ;;
+      --release-path|--flake|--state-dir|--manifest|--active-path|--active-migrations-dir|--target-migrations-dir)
+        for_plan=true ;;
+      --current-migration|--backup-path|--backup-ref|--box|--correlation-id|--theme) ;;
+      --yes|--dry-run|--skip-backup|--skip-rebuild|--skip-health-check|--allow-non-production|--no-pause-schedules|--no-pause-direct-events|--no-pause-workers|--all-boxes|--json|--plain|--verbose|--no-interactive|--no-color|--no-animation)
+        boolean=true ;;
+      --config|--socket)
+        fail "update apply uses the fixed Main configuration and service socket" ;;
+      *) fail "unsupported update apply argument; see update apply --help" ;;
+    esac
+    [[ "$seen" != *" $option "* ]] || fail "duplicate update apply option: $option"
+    seen+="$option "
+    if [[ "$option" != --current-migration ]]; then args+=("$token"); fi
+    if $for_plan; then plan_args+=("$token"); fi
+    if $boolean; then
+      value=true
+      if [[ "$token" == *=* ]]; then
+        case "${token#*=}" in
+          1|t|T|true|TRUE|True) ;;
+          0|f|F|false|FALSE|False) value=false ;;
+          *) fail "invalid boolean for $option" ;;
+        esac
+      fi
+    else
+      if [[ "$token" == *=* ]]; then
+        value="${token#*=}"
+      else
+        [[ $# -gt 0 && "$1" != --* ]] || fail "$option requires a value"
+        value="$1"
+        shift
+        if [[ "$option" != --current-migration ]]; then args+=("$value"); fi
+        if $for_plan; then plan_args+=("$value"); fi
+      fi
+      require_remote_command_args "$value"
+      [[ "$value" != \#* ]] || fail "remote command value starts with a shell comment character"
+    fi
+    case "$option" in
+      --release-path) release_path="$value" ;;
+      --flake) flake_output="$value" ;;
+      --current-migration)
+        [[ "$value" =~ ^(-1|0|[1-9][0-9]{0,18})$ ]] || fail "invalid current migration version"
+        if [[ ${#value} -eq 19 && "$value" > 9223372036854775807 ]]; then
+          fail "invalid current migration version"
+        fi
+        current_migration="$value"
+        migration_args=("$token")
+        if [[ "$token" != *=* ]]; then migration_args+=("$value"); fi
+        ;;
+      --yes) yes="$value" ;;
+      --dry-run) dry_run="$value" ;;
+      --skip-backup) skip_backup="$value" ;;
+      --skip-rebuild) skip_rebuild="$value" ;;
+      --skip-health-check) skip_health="$value" ;;
+      --allow-non-production) allow_drill="$value" ;;
+      --json) json="$value" ;;
+      --plain) plain="$value" ;;
+    esac
+  done
 
-  if ! args_contains --flake "${args[@]}"; then
-    args+=(--flake "$flake_output")
+  case "$release_path" in
+    "") fail "update apply requires --release-path or LOOM_MAIN_UPDATE_RELEASE_PATH" ;;
+    /|*/|*//*|*/./*|*/../*|*/.|*/..)
+      fail "update apply requires a clean absolute release path" ;;
+    /*) ;;
+    *) fail "update apply requires a clean absolute release path" ;;
+  esac
+  require_remote_command_args "$release_path" "$flake_output"
+  [[ "$flake_output" != \#* ]] || fail "remote command value starts with a shell comment character"
+  if $json && $plain; then
+    fail "choose only one output mode"
   fi
-
-  if args_contains --backup-path "${args[@]}" && ! args_contains --backup-ref "${args[@]}"; then
-    fail "operator-supplied --backup-path requires the corresponding --backup-ref maintenance operation ID"
-  fi
-  if args_contains --backup-ref "${args[@]}" && ! args_contains --backup-path "${args[@]}"; then
-    fail "operator-supplied --backup-ref requires the corresponding --backup-path"
-  fi
-
-  if ! args_contains --current-migration "${args[@]}"; then
-    local current_migration
-    current_migration="$(
-      ssh_remote 'loom status --json | jq -r ".data.health.checks.migrations.current_version // empty"' 2>/dev/null || true
-    )"
-    if [[ "$current_migration" =~ ^[0-9]+$ ]]; then
-      args+=(--current-migration "$current_migration")
+  if ! $dry_run; then
+    $yes || fail "update apply requires --yes"
+    if ! $allow_drill && { $skip_backup || $skip_rebuild || $skip_health; }; then
+      fail "skipping backup, rebuild or health checks requires --allow-non-production"
+    fi
+    if [[ -n "$source" && -n "${LOOM_MAIN_UPDATE_RELEASE_PATH:-}" &&
+          "$release_path" != "$LOOM_MAIN_UPDATE_RELEASE_PATH" ]]; then
+      fail "explicit release path disagrees with the configured source staging destination"
     fi
   fi
 
-  require_remote_host
-  require_remote_command_args "$release_path" "$flake_output" "${args[@]}"
+  if [[ "$seen" == *' --backup-path '* && "$seen" != *' --backup-ref '* ]]; then
+    fail "operator-supplied --backup-path requires the corresponding --backup-ref maintenance operation ID"
+  fi
+  if [[ "$seen" == *' --backup-ref '* && "$seen" != *' --backup-path '* ]]; then
+    fail "operator-supplied --backup-ref requires the corresponding --backup-path"
+  fi
 
-  if ! args_contains --dry-run "${args[@]}" && ! args_contains --skip-rebuild "${args[@]}"; then
+  local reuse_recovery=false
+  if ! $dry_run && ! $skip_backup && [[ "$seen" != *' --backup-path '* ]]; then
+    ! $allow_drill || fail "a drill requires an explicit --backup-ref and --backup-path unless backup is skipped"
+    reuse_recovery=true
+  elif [[ -n "$current_migration" ]]; then
+    args+=("${migration_args[@]}")
+    plan_args+=("${migration_args[@]}")
+  fi
+
+  if [[ "$seen" != *' --release-path '* ]]; then
+    args+=(--release-path "$release_path")
+    plan_args+=(--release-path "$release_path")
+  fi
+  if [[ "$seen" != *' --flake '* ]]; then
+    args+=(--flake "$flake_output")
+    plan_args+=(--flake "$flake_output")
+  fi
+
+  require_command jq
+  if ! $dry_run && [[ -n "$source" ]]; then
+    if [[ "$source" != /* ]]; then source="./$source"; fi
+    source="$(cd -- "$source" 2>/dev/null && pwd)" || fail "LOOM_MAIN_UPDATE_SOURCE is not an accessible directory"
+    [[ ! "$source" -ef / ]] || fail "LOOM_MAIN_UPDATE_SOURCE must be a release directory"
+    require_command rsync
+  fi
+  if ! $dry_run && ! $skip_rebuild; then
     require_recovery_idle
   fi
 
-  if [[ -n "$source" ]]; then
-    [[ -d "$source" ]] || fail "LOOM_MAIN_UPDATE_SOURCE is not a directory: $source"
-    require_command rsync
-    printf 'loom-main: syncing release source %s -> %s:%s\n' "$source" "$HOST" "$release_path" >&2
-    rsync -az --delete --exclude '.git' "$source/" "$HOST:$release_path/"
+  if ! $dry_run && [[ -n "$source" ]]; then
+    printf 'loom-main: syncing release source on %s\n' "$HOST" >&2
+    rsync -az --delete --exclude '.git' -- "$source/" "$HOST:$release_path/"
     # mktemp-created source roots are commonly mode 0700. The release root must
     # remain traversable by the loom service after the immutable source sync;
     # its contents retain their source modes.
@@ -508,63 +774,54 @@ cmd_update_apply() {
   fi
 
   printf 'loom-main: planning update on %s\n' "$HOST" >&2
-  ssh_remote loom --config /etc/loom/loom.env update plan --release-path "$release_path" --flake "$flake_output" >/dev/null
-
-  if ! args_contains --dry-run "${args[@]}" && ! args_contains --skip-backup "${args[@]}" && ! args_contains --backup-path "${args[@]}"; then
-    require_command jq
-    printf 'loom-main: creating production backup on %s\n' "$HOST" >&2
-    local backup_json
-    backup_json="$(ssh_remote loom --config /etc/loom/loom.env --json backup create --production --reason "pre-update-backup-for:$release_path")"
-    if ! printf '%s\n' "$backup_json" | jq -e '
-      .ok != false
-      and ((.data.run.run_status // "succeeded") == "succeeded")
-      and ((.data.run.result_summary_json.status // "succeeded") == "succeeded")
-    ' >/dev/null; then
-      local backup_error
-      backup_error="$(printf '%s\n' "$backup_json" | jq -r '
-        .data.run.error_json.message // .error.summary //
-        ("backup run status: " + (.data.run.run_status // .data.run.result_summary_json.status // "unknown"))
-      ')"
-      fail "production backup did not succeed: $backup_error"
+  local plan_json plan plan_status
+  # Bash can silently drop NUL bytes in command substitutions. Keep them
+  # invalid for jq instead of turning a malformed reply into a valid plan.
+  if ! plan_json="$(ssh_remote "${plan_args[@]}" 2>/dev/null | LC_ALL=C tr '\000' '\001')"; then
+    fail "could not run the read-only JSON update plan; check the installed CLI with update plan"
+  fi
+  if ! plan="$(decode_update_json <<<"$plan_json" 2>/dev/null)" ||
+     ! plan_status="$(update_plan_status "$release_path" "$flake_output" <<<"$plan" 2>/dev/null)"; then
+    fail "invalid JSON update plan or mismatched target; check with update plan"
+  fi
+  case "$plan_status" in
+    ready|degraded) ;;
+    blocked) fail "update plan is blocked; inspect it with update plan" ;;
+    *) fail "invalid update plan status; check with update plan" ;;
+  esac
+  if $dry_run; then
+    if $plain; then
+      jq -er '.plan_hash | strings | select(length > 0)' <<<"$plan_json" || fail "update plan did not provide a plan hash"
+    else
+      printf '%s\n' "$plan_json"
     fi
-    local backup_path
-    backup_path="$(printf '%s\n' "$backup_json" | jq -r '
-      .data.run.result_summary_json as $summary
-      | if ($summary | type) == "object" then ($summary.backup_dir // empty) else empty end
-    ')"
-    [[ -n "$backup_path" && "$backup_path" != "null" ]] || fail "backup completed but no backup_dir was returned"
-    local backup_ref
-    backup_ref="$(printf '%s\n' "$backup_json" | jq -r '
-      .data.run.result_summary_json as $summary
-      | if ($summary | type) == "object" then ($summary.backup_operation_id // empty) else empty end
-    ')"
-    [[ -n "$backup_ref" && "$backup_ref" != "null" ]] || fail "backup completed but no backup_operation_id was returned"
-    args+=(--backup-path "$backup_path" --backup-ref "$backup_ref")
-    printf 'loom-main: backup ready %s (%s)\n' "$backup_path" "$backup_ref" >&2
+    return
   fi
 
-  require_remote_command_args "${args[@]}"
-  # A backup/source sync may take minutes. Recheck immediately before the
-  # transaction rather than interrupting a capture that began in the meantime.
-  if ! args_contains --dry-run "${args[@]}" && ! args_contains --skip-rebuild "${args[@]}"; then
+  if $reuse_recovery; then
+    local schema selection backup_path backup_ref
+    schema="$(update_reuse_schema "$plan")"
+    if [[ -n "$current_migration" && "$current_migration" != -1 && "$current_migration" != "$schema" ]]; then
+      fail "--current-migration disagrees with the verified live pre-update migration version"
+    fi
+    args+=(--current-migration "$schema")
+
+    selection="$(remote_update_recovery "$schema")" || return 1
+    IFS=$'\t' read -r backup_path backup_ref <<<"$selection"
+    args+=(--backup-path "$backup_path" --backup-ref "$backup_ref")
+    printf 'loom-main: reusing verified operational recovery package %s\n' "$backup_ref" >&2
+  elif ! $skip_rebuild; then
+    # Explicit recovery inputs still need the same post-staging idle check.
     require_recovery_idle
   fi
-  ssh_remote_tty_keychain_sudo loom --config /etc/loom/loom.env update apply "${args[@]}"
+  require_remote_command_args "${args[@]}"
+  ssh_remote_tty_keychain_sudo "${args[@]}"
 }
 
 cmd_update_plan() {
   local args=("$@")
   if ! args_contains --flake "${args[@]}"; then
     args+=(--flake "${LOOM_MAIN_UPDATE_FLAKE_OUTPUT:-.#hardware-main}")
-  fi
-  if ! args_contains --current-migration "${args[@]}"; then
-    local current_migration
-    current_migration="$(
-      ssh_remote 'loom status --json | jq -r ".data.health.checks.migrations.current_version // empty"' 2>/dev/null || true
-    )"
-    if [[ "$current_migration" =~ ^[0-9]+$ ]]; then
-      args+=(--current-migration "$current_migration")
-    fi
   fi
   require_remote_host
   require_remote_command_args "${args[@]}"
@@ -621,6 +878,10 @@ main() {
     shift
   fi
 
+  case "$cmd" in
+    ""|-h|--help|help|password|keychain) ;;
+    *) require_remote_host ;;
+  esac
   case "$cmd" in
     ssh) cmd_ssh "$@" ;;
     status) cmd_status "$@" ;;

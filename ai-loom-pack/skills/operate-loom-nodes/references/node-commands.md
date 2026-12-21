@@ -3,48 +3,38 @@
 ## Broad Health
 
 ```bash
-loom status
 loom health
-loom node list
-loom node health <node-ref>
-loom node inspect <node-ref>
-loom communication health
+loom admin node list
+loom admin node health <node-ref>
+loom admin node show <node-ref>
 ```
 
 If a command cannot reach main, keep that error. Check the selected config and
 socket before diagnosing a remote node as unhealthy.
 
-## Providers And Capabilities
+## Service Evidence
 
 ```bash
-loom providers list
-loom provider inspect <provider-ref>
-loom provider health <provider-ref>
-loom capabilities list
-loom capabilities search <query>
-loom capability inspect <capability-ref>
-loom capability usage-docs <capability-ref>
+loom health list --host --json
+loom health show <service> <check> --host
+loom health history <service> <check> --host
 ```
 
-Capability calls may have external effects. Inspect policy and usage docs before
-considering `loom capability call`; do not use it as a generic health probe.
+Check the observation timestamp and reported native owner. For an authorized
+live check, use the recorded manager and exact unit from its runbook. Linux
+systemd units use `systemctl status <unit>` and `journalctl -u <unit>` in the
+appropriate system or user manager. Managed apps also have their own health check.
 
-## Jobs And Workers
+## Activity And Retained Jobs
 
-```bash
-loom jobs status
-loom jobs queue
-loom jobs failures
-loom job inspect <job-id>
-loom job events <job-id>
-loom job logs <job-id>
-loom workers list
-loom worker inspect <worker-ref>
-loom worker runs <worker-ref>
-```
+Use `loom activity status` for the host recorder or `loom activity explain
+--help` to choose a time range and scope. Inspect current workloads through
+the owning program, timer or service manager.
 
-Retry, cancel, worker run, and stale-run repair are mutations. Confirm target,
-idempotency, downstream effects, and approval before applying them.
+For a retained job with a known ID, `loom job inspect`, `loom job events`
+and `loom job logs` still read the saved evidence. For an existing worker
+receipt, `loom worker inspect` reads the named worker. Use these paths for
+the existing record. Use the native owner for a new run or any retry.
 
 ## Production Updates
 

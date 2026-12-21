@@ -6,7 +6,6 @@ import (
 	"loom.local/loom/internal/automation"
 	"loom.local/loom/internal/backupcontracts"
 	"loom.local/loom/internal/box"
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/cloudstorage"
 	"loom.local/loom/internal/filetransfer"
 	"loom.local/loom/internal/health"
@@ -22,7 +21,6 @@ import (
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/projectwatch"
 	"loom.local/loom/internal/response"
-	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/search"
 	"loom.local/loom/internal/serviceregistry"
 	loomstatus "loom.local/loom/internal/status"
@@ -48,9 +46,6 @@ type Client interface {
 	ListAutomations(context.Context, string, automation.AutomationFilter) (response.Envelope[[]automation.Automation], error)
 	ListSchedules(context.Context, string, automation.ScheduleFilter) (response.Envelope[[]automation.Schedule], error)
 	GetSchedule(context.Context, string, string) (response.Envelope[automation.ScheduleDetail], error)
-	FireScheduleNow(context.Context, string, string, automation.FireScheduleInput) (response.Envelope[automation.FireScheduleResult], error)
-	PauseSchedule(context.Context, string, string, automation.UpdateScheduleStatusInput) (response.Envelope[automation.ScheduleDetail], error)
-	ResumeSchedule(context.Context, string, string, automation.UpdateScheduleStatusInput) (response.Envelope[automation.ScheduleDetail], error)
 	ScheduleStatus(context.Context, string) (response.Envelope[automation.ScheduleStatus], error)
 	ListScheduleFires(context.Context, string, automation.ScheduleFireFilter) (response.Envelope[[]automation.ScheduleFire], error)
 	GetScheduleFire(context.Context, string, string) (response.Envelope[automation.ScheduleFire], error)
@@ -72,8 +67,6 @@ type Client interface {
 	GetJob(context.Context, string, string) (response.Envelope[jobs.JobDetail], error)
 	GetJobLogs(context.Context, string, string) (response.Envelope[[]jobs.JobLog], error)
 	GetJobOutputs(context.Context, string, string) (response.Envelope[[]jobs.JobOutput], error)
-	CancelJob(context.Context, string, jobs.CancelJobInput) (response.Envelope[jobs.Job], error)
-	RetryJob(context.Context, string, jobs.RetryJobInput) (response.Envelope[jobs.Job], error)
 	AcknowledgeJobAttention(context.Context, string, jobs.JobAttentionInput) (response.Envelope[jobs.Job], error)
 	ArchiveJobAttention(context.Context, string, jobs.JobAttentionInput) (response.Envelope[jobs.Job], error)
 	RunnerStatus(context.Context, string) (response.Envelope[jobs.QueueSummary], error)
@@ -120,22 +113,8 @@ type Client interface {
 	ApproveDeletionRequest(context.Context, string, loomsync.DeletionRequestUpdateInput) (response.Envelope[loomsync.DeletionRequest], error)
 	DenyDeletionRequest(context.Context, string, loomsync.DeletionRequestUpdateInput) (response.Envelope[loomsync.DeletionRequest], error)
 	CompleteDeletionRequest(context.Context, string, loomsync.DeletionRequestUpdateInput) (response.Envelope[loomsync.DeletionRequest], error)
-	ListProviders(context.Context, string, capabilities.ProviderFilter) (response.Envelope[[]capabilities.ProviderListItem], error)
 	ListServices(context.Context, string, serviceregistry.ServiceFilter) (response.Envelope[[]serviceregistry.ServiceListItem], error)
 	GetService(context.Context, string, string) (response.Envelope[serviceregistry.ServiceInspection], error)
-	GetProvider(context.Context, string, string) (response.Envelope[capabilities.ProviderInspection], error)
-	GetProviderHealth(context.Context, string, string) (response.Envelope[capabilities.ProviderHealth], error)
-	ListProviderAdvertisements(context.Context, string, capabilities.ProviderAdvertisementFilter) (response.Envelope[[]capabilities.ProviderAdvertisement], error)
-	GetProviderAdvertisement(context.Context, string, string) (response.Envelope[capabilities.ProviderAdvertisementInspection], error)
-	ListCapabilities(context.Context, string, capabilities.CapabilityFilter) (response.Envelope[[]capabilities.CapabilityListItem], error)
-	GetCapability(context.Context, string, string) (response.Envelope[capabilities.CapabilityInspection], error)
-	GetCapabilityUsageDocs(context.Context, string, string) (response.Envelope[[]capabilities.UsageDocument], error)
-	SearchCapabilities(context.Context, string, capabilities.CapabilitySearchInput) (response.Envelope[[]capabilities.CapabilityCandidate], error)
-	ListRuntimeBindings(context.Context, string, capabilities.RuntimeBindingFilter) (response.Envelope[[]capabilities.RuntimeBindingInspection], error)
-	GetRuntimeBinding(context.Context, string, string) (response.Envelope[capabilities.RuntimeBindingInspection], error)
-	CallCapability(context.Context, string, routing.CapabilityCallInput) (response.Envelope[routing.CapabilityCallOutcome], error)
-	ListCapabilityCalls(context.Context, string, routing.CapabilityCallFilter) (response.Envelope[[]routing.CapabilityCall], error)
-	GetCapabilityCall(context.Context, string, string) (response.Envelope[routing.CapabilityCall], error)
 	ListObjects(context.Context, string, objects.ListFilter) (response.Envelope[[]objects.Object], error)
 	GetObject(context.Context, string, string) (response.Envelope[objects.ObjectDetail], error)
 	ListObjectVersions(context.Context, string, string) (response.Envelope[[]objects.ObjectVersion], error)
@@ -161,15 +140,13 @@ type Client interface {
 	GetProjectRegistrationStatus(context.Context, string, string) (response.Envelope[projects.ProjectRegistrationDetail], error)
 	ActivateProject(context.Context, string, string, projects.ActivateProjectInput) (response.Envelope[projects.ProjectRegistrationDetail], error)
 	DeactivateProject(context.Context, string, string, projects.DeactivateProjectInput) (response.Envelope[projects.ProjectDeactivationResult], error)
-	ArchiveProject(context.Context, string, string, storagearchive.ProjectArchiveInput) (response.Envelope[storagearchive.ProjectArchiveResult], error)
 	InspectProjectArchive(context.Context, string, string) (response.Envelope[storagearchive.ProjectArchiveInspectResult], error)
-	PlanProjectArchiveRestore(context.Context, string, string, storagearchive.ProjectArchiveRestoreInput) (response.Envelope[storagearchive.ProjectArchiveRestorePlan], error)
 	BuildProjectWatchPlan(context.Context, string, string, projectwatch.BuildPlanInput) (response.Envelope[projectwatch.ProjectWatchPlan], error)
 	GetProjectSyncStatus(context.Context, string, string) (response.Envelope[projectwatch.ProjectSyncStatus], error)
 	GetProjectBackupStatus(context.Context, string, string) (response.Envelope[projectwatch.ProjectBackupStatus], error)
 	GetProjectRepositoryStatus(context.Context, string, string, localclient.ProjectRepositoryPageOptions) (response.Envelope[localclient.ProjectRepositoryStatusResult], error)
 	RunWorkerOnce(context.Context, string, string, workers.RunOnceInput) (response.Envelope[workers.RunOnceResult], error)
-	MaintenanceDBStatus(context.Context, string) (response.Envelope[maintenance.DBStatus], error)
+	MaintenanceDatabaseOverview(context.Context, string) (response.Envelope[maintenance.DatabaseOverview], error)
 	MaintenanceBackupStatus(context.Context, string) (response.Envelope[maintenance.BackupStatus], error)
 	ListMaintenanceBackups(context.Context, string, maintenance.OperationFilter) (response.Envelope[[]maintenance.BackupOperation], error)
 	RunMaintenanceBackup(context.Context, string, maintenance.BackupRunInput) (response.Envelope[workers.RunOnceResult], error)

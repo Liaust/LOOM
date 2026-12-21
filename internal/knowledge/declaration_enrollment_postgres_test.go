@@ -151,11 +151,16 @@ func declarationEnrollmentDB(t *testing.T, policy ...string) *declarationEnrollm
 	if _, err := migrations.Up(t.Context(), url, filepath.Join("..", "..", "migrations")); err != nil {
 		t.Fatal(err)
 	}
+	return declarationEnrollmentOn(t, db, policy...)
+}
+
+func declarationEnrollmentOn(t *testing.T, db *sql.DB, policy ...string) *declarationEnrollmentDBFixture {
+	t.Helper()
 	f := &declarationEnrollmentDBFixture{db: db, service: NewService(db, WithSourceStagingRoot(t.TempDir())), projects: projects.NewService(db), req: requestctx.Context{ActorID: ids.NewActorID()}, analysis: declarationKnowledgeAnalysis(t, policy...)}
 	if _, err := db.ExecContext(t.Context(), `INSERT INTO identity.actors(actor_id,actor_key,display_name,actor_kind,status) VALUES($1,'d2-fixture','D2 fixture','human','active')`, f.req.ActorID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(t.Context(), `INSERT INTO nodes.nodes(node_id,node_key,display_name,node_kind,node_role,runtime_class,status) VALUES($1,'main','Fixture Main','server','main','native','active')`, ids.NewNodeID()); err != nil {
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO nodes.nodes(node_id,node_key,display_name,node_kind,node_role,runtime_class,status) VALUES($1,'main','Fixture Main','server','main','native','active') ON CONFLICT (node_key) DO NOTHING`, ids.NewNodeID()); err != nil {
 		t.Fatal(err)
 	}
 	node, err := nodes.NewService(db).GetNode(t.Context(), "main")
@@ -427,7 +432,7 @@ func TestDeclarationEnrollmentLifecyclePostgres(t *testing.T) {
 }
 
 func TestDeclarationBoundEnrollmentPhysicalLifecyclePostgres(t *testing.T) {
-	testNotesArchiveProjectCompletionBoundMode(t, true, true, true, func(f *notesArchivePostgresFixture, object KnowledgeObject, lifecycle SourceLifecycle) {
+	testNotesArchiveProjectCompletionMode(t, true, true, func(f *notesArchivePostgresFixture, object KnowledgeObject, lifecycle SourceLifecycle) {
 		assertDeclarationEnrollmentArchiveReads(t, f, object, lifecycle)
 	})
 }
@@ -772,7 +777,10 @@ func testDeclarationLegacyNotesContinuityObserved(t *testing.T, predecessorStatu
 	if err != nil {
 		t.Fatal(err)
 	}
-	box := t.TempDir()
+	box, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := filepath.Join(box, "legacy")
 	id := ids.NewProjectID()
 	write := func(ref, raw string) {
@@ -792,7 +800,7 @@ func testDeclarationLegacyNotesContinuityObserved(t *testing.T, predecessorStatu
 	write(".loom/contracts/notes.yaml", notes)
 	write(".loom/contracts/backup.yaml", backup)
 	write("notes/.fixture", "owned")
-	f := &declarationEnrollmentDBFixture{db: db, service: NewService(db), projects: projects.NewService(db), req: req, analysis: projectcontracts.Analyze(root)}
+	f := &declarationEnrollmentDBFixture{db: db, service: NewService(db, WithSourceStagingRoot(t.TempDir())), projects: projects.NewService(db), req: req, analysis: projectcontracts.Analyze(root)}
 	input, err := projectregistration.BuildInput(f.analysis, "legacy-notes-fixture")
 	if err != nil {
 		t.Fatal(err)
@@ -985,7 +993,9 @@ func publishLegacyNotesFixture(t *testing.T, f *declarationEnrollmentDBFixture) 
 	for i := 0; i < 30; i++ {
 		r, err := f.service.RunPipelineCoordinatorOnce(t.Context(), PipelineCoordinatorRunInput{WorkerRunID: "d4e-fixture", Limit: 10, Now: time.Now().UTC()})
 		if err != nil || r.Failed != 0 {
-			t.Fatalf("legacy pipeline: %+v %v", r, err)
+			run, inspectErr := f.service.store.GetPipelineRun(t.Context(), r.LastRunID)
+			t.Fatalf("legacy pipeline: %+v, error=%v, recorded failure=%s %s, inspection error=%v",
+				r, err, run.LastErrorCode, run.LastErrorMessage, inspectErr)
 		}
 		if r.Claimed == 0 {
 			return objects[0]

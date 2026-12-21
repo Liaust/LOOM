@@ -18,27 +18,11 @@ class BoxToolsTest(unittest.TestCase):
         self.tools = dict(environment=env, commands=self.native,
                           basecamp=None, github=dict(host="github.com", login="company", id=12))
 
-    def test_personal_missing_binding_never_uses_ambient_authentication(self):
-        with unittest.mock.patch.dict(os.environ, BASECAMP_TOKEN="ambient", GH_TOKEN="ambient"):
-            with self.assertRaisesRegex(ValueError, "binding unavailable"):
-                box_tools.dispatch(dict(box_key="personal", policy_status="available"), {}, self.native,
-                                   "basecamp", ["--profile", "codex", "me", "--agent"])
-
-    def test_personal_uses_verified_explicit_codex_binding(self):
-        context = dict(box_key="personal", box_id="box_personal", policy_status="available")
-        env = dict(self.tools["environment"], LOOM_BOX_ID="box_personal", LOOM_BOX_KEY="personal")
-        binding = dict(profile="codex", identity_id=21, account_id=31)
-        tools = dict(self.tools, environment=env, basecamp=binding)
-        def run(*args, **kwargs):
-            self.assertEqual(args[0], ["/native/basecamp", "--profile", "codex", "me", "--agent"])
-            self.assertNotIn("BASECAMP_TOKEN", kwargs["env"])
-            return SimpleNamespace(stdout=json.dumps(dict(identity=dict(id=21), accounts=[dict(id=31, current=True)])))
-        argv, selected = box_tools.dispatch(context, dict(personal=dict(HOME="/company/home")), self.native,
-                                           "basecamp", ["--profile", "codex", "todos", "list"],
-                                           load=lambda path: tools, run=run)
-        self.assertEqual(argv, ["/native/basecamp", "--profile", "codex", "todos", "list"])
-        self.assertEqual(selected["BASECAMP_ACCOUNT_ID"], "31")
-        self.assertNotIn("HERMES_HOME", selected)
+    def test_personal_preserves_native_arguments_and_environment(self):
+        before = dict(os.environ)
+        argv, env = box_tools.dispatch(dict(box_key="personal", policy_status="available"), {}, self.native, "basecamp", ["--profile", "codex", "me", "--agent"])
+        self.assertEqual(argv, ["/native/basecamp", "--profile", "codex", "me", "--agent"])
+        self.assertEqual(env, before)
 
     def test_company_shares_only_account_context_not_identity(self):
         before = dict(os.environ)

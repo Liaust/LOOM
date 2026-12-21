@@ -2,6 +2,7 @@ package storagearchive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -19,19 +20,7 @@ const (
 	maximumWorkspaceFindingSummaryBytes  = 512
 )
 
-type WorkspaceArchivePlanRequest struct {
-	OperationID string        `json:"operation_id,omitempty"`
-	Kind        WorkspaceKind `json:"kind"`
-	ObjectID    string        `json:"object_id"`
-	Slug        string        `json:"slug"`
-	Reason      string        `json:"reason"`
-}
-
-type WorkspaceRestorePlanRequest struct {
-	OperationID        string `json:"operation_id,omitempty"`
-	ArchiveOperationID string `json:"archive_operation_id"`
-	Reason             string `json:"reason"`
-}
+var ErrWorkspaceArchiveNotCommitted = errors.New("no committed workspace archive operation")
 
 type WorkspaceMovePlanReview struct {
 	BoxID                 string                 `json:"box_id,omitempty"`
@@ -149,63 +138,30 @@ func ValidateWorkspaceMovePlanReview(review WorkspaceMovePlanReview) error {
 	return nil
 }
 
-func (s WorkspaceMoveService) ReviewArchivePlan(ctx context.Context, input WorkspaceArchivePlanInput) (WorkspaceMovePlanReview, error) {
-	plan, err := s.PlanArchive(ctx, input)
-	if err != nil {
-		return WorkspaceMovePlanReview{}, err
-	}
-	return NewWorkspaceMovePlanReview(plan)
-}
-
-func (s WorkspaceMoveService) ReviewRestorePlan(ctx context.Context, input WorkspaceRestorePlanInput) (WorkspaceMovePlanReview, error) {
-	plan, err := s.PlanRestore(ctx, input)
-	if err != nil {
-		return WorkspaceMovePlanReview{}, err
-	}
-	return NewWorkspaceMovePlanReview(plan)
-}
-
-func (s WorkspaceMoveService) ReplanReviewed(ctx context.Context, review WorkspaceMovePlanReview) (WorkspaceArchivePlan, error) {
+// InspectReviewedOperation is the compatibility path for an older apply
+// request. Only an exact review with a durable intent can return a receipt.
+func (s WorkspaceMoveService) InspectReviewedOperation(ctx context.Context, review WorkspaceMovePlanReview) (WorkspaceArchiveInspection, error) {
 	if err := ValidateWorkspaceMovePlanReview(review); err != nil {
-		return WorkspaceArchivePlan{}, err
+		return WorkspaceArchiveInspection{}, err
 	}
 	if err := validateWorkspaceBoxBinding(review.BoxID, s.Roots); err != nil {
-		return WorkspaceArchivePlan{}, err
+		return WorkspaceArchiveInspection{}, err
 	}
-	// Pending Personal reviews predate Box attribution. Reproduce their exact
-	// signed schema/hash, not a newly attributed version of the same operation.
-	if review.BoxID == "" && s.Roots.Primary {
-		s.Roots.BoxID = ""
-	}
-	var (
-		plan WorkspaceArchivePlan
-		err  error
-	)
-	if review.OperationKind == WorkspaceOperationArchive {
-		plan, err = s.PlanArchive(ctx, WorkspaceArchivePlanInput{
-			OperationID: review.OperationID, Kind: review.Kind, ObjectID: review.ObjectID,
-			Slug: review.Slug, ActorID: review.ActorID, Reason: review.Reason, PlannedAt: review.PlannedAt,
-		})
-	} else {
-		plan, err = s.PlanRestore(ctx, WorkspaceRestorePlanInput{
-			OperationID: review.OperationID, ArchiveOperationID: review.ArchiveOperationID,
-			ActorID: review.ActorID, Reason: review.Reason, PlannedAt: review.PlannedAt,
-		})
-	}
+	record, plan, err := s.loadOperationPlan(ctx, review.OperationID)
 	if err != nil {
-		return WorkspaceArchivePlan{}, err
+		return WorkspaceArchiveInspection{}, err
 	}
-	if plan.PlanDigest != review.PlanDigest {
-		return WorkspaceArchivePlan{}, fmt.Errorf("live workspace evidence no longer matches the reviewed plan digest")
+	if record.IntentCommittedAt == nil {
+		return WorkspaceArchiveInspection{}, ErrWorkspaceArchiveNotCommitted
 	}
 	canonicalReview, err := NewWorkspaceMovePlanReview(plan)
 	if err != nil {
-		return WorkspaceArchivePlan{}, err
+		return WorkspaceArchiveInspection{}, err
 	}
 	if !reflect.DeepEqual(canonicalReview, review) {
-		return WorkspaceArchivePlan{}, fmt.Errorf("workspace plan review fields do not match the authenticated plan digest")
+		return WorkspaceArchiveInspection{}, fmt.Errorf("workspace plan review fields do not match the saved operation")
 	}
-	return plan, nil
+	return s.inspectOperation(ctx, record, plan)
 }
 
 func NewWorkspaceMoveInspectionSummary(inspection WorkspaceArchiveInspection) WorkspaceMoveInspectionSummary {

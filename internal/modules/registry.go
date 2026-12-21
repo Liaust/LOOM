@@ -3,6 +3,7 @@ package modules
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"strings"
 )
 
@@ -15,7 +16,7 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
-func inspectModuleVersion(ctx context.Context, q queryer, ref string) (ModuleVersionInspection, error) {
+func inspectModuleVersion(ctx context.Context, q queryer, ref string, includeHistorical bool) (ModuleVersionInspection, error) {
 	versionID, err := resolveModuleVersionID(ctx, q, ref)
 	if err != nil {
 		return ModuleVersionInspection{}, err
@@ -36,6 +37,23 @@ func inspectModuleVersion(ctx context.Context, q queryer, ref string) (ModuleVer
 	if err != nil {
 		return ModuleVersionInspection{}, err
 	}
+	backupHooks, err := listBackupHookDeclarations(ctx, q, version.ModuleVersionID)
+	if err != nil {
+		return ModuleVersionInspection{}, err
+	}
+	detail := ModuleVersionInspection{
+		Package:      pkg,
+		Version:      version,
+		Requirements: requirements,
+		ObjectTypes:  objectTypes,
+		BackupHooks:  backupHooks,
+	}
+	if !includeHistorical {
+		detail.Requirements = slices.DeleteFunc(detail.Requirements, func(requirement RuntimeRequirement) bool {
+			return requirement.RequirementKind == RequirementKindRuntimeFeature && requirement.RequirementKey == LegacyRegistryRequirement
+		})
+		return detail, nil
+	}
 	providers, err := listProviderDeclarations(ctx, q, version.ModuleVersionID)
 	if err != nil {
 		return ModuleVersionInspection{}, err
@@ -48,20 +66,10 @@ func inspectModuleVersion(ctx context.Context, q queryer, ref string) (ModuleVer
 	if err != nil {
 		return ModuleVersionInspection{}, err
 	}
-	backupHooks, err := listBackupHookDeclarations(ctx, q, version.ModuleVersionID)
-	if err != nil {
-		return ModuleVersionInspection{}, err
-	}
-	return ModuleVersionInspection{
-		Package:        pkg,
-		Version:        version,
-		Requirements:   requirements,
-		ObjectTypes:    objectTypes,
-		Providers:      providers,
-		Capabilities:   capabilities,
-		UsageDocuments: usageDocs,
-		BackupHooks:    backupHooks,
-	}, nil
+	detail.Providers = providers
+	detail.Capabilities = capabilities
+	detail.UsageDocuments = usageDocs
+	return detail, nil
 }
 
 func resolveModuleID(ctx context.Context, q queryer, ref string) (string, error) {

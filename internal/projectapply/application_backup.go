@@ -14,8 +14,97 @@ import (
 	sr "loom.local/loom/internal/serviceregistry"
 )
 
-type ApplicationBackupStatus interface {
-	ApplicationProtection(context.Context, sr.ApplicationRuntimeRequest, sr.ApplicationRuntimeReceipt) (pc.DeclarationFact, error)
+type applicationBackupReading struct {
+	data     map[string]sr.ApplicationDataRequest
+	hostname string
+	manifest []byte
+}
+
+func applicationBackupReadings(analysis pc.Analysis) map[pc.ResourceKey]applicationBackupReading {
+	readings := make(map[pc.ResourceKey]applicationBackupReading)
+	for resourceKey, resource := range analysis.Loaded.Declaration.Resources {
+		app := resource.Application
+		if app == nil {
+			continue
+		}
+		reading := applicationBackupReading{data: map[string]sr.ApplicationDataRequest{}}
+		for key, value := range app.Data {
+			if value.Backup == "cloud_history" {
+				binding := value.BindingRef
+				if app.Source != nil && binding == "" {
+					binding = "application." + string(resourceKey) + "." + string(key)
+				}
+				reading.data[string(key)] = sr.ApplicationDataRequest{BindingRef: binding, Backup: value.Backup}
+			}
+		}
+		if len(reading.data) == 0 {
+			continue
+		}
+		if app.Endpoint != nil && app.Endpoint.Exposure == pc.ApplicationPublicHTTPS {
+			reading.hostname = app.Endpoint.Hostname
+			for _, source := range analysis.Plan.Declaration.Sources {
+				if source.Ref == app.Manifest {
+					reading.manifest = source.Raw
+					break
+				}
+			}
+		}
+		readings[resourceKey] = reading
+	}
+	return readings
+}
+
+// Protection for a retained installation comes from a read of its existing
+// allocation and maintenance receipts. It is independent of plans and builds.
+func (r *LocalResolver) applicationProtection(ctx context.Context, target pc.DeclarationTarget, key pc.ResourceKey, reading applicationBackupReading) (pc.DeclarationFact, error) {
+	pending := pc.DeclarationFact{State: pc.DeclarationPending}
+	inspector, ok := r.Applications.(interface {
+		Execute(context.Context, sr.ApplicationRuntimeRequest) (sr.ApplicationRuntimeReceipt, error)
+	})
+	if !ok || nilInterface(inspector) {
+		return pending, nil
+	}
+	owner := sr.ApplicationOwner{ProjectID: target.ProjectID, NodeID: target.OwnerNodeID, Resource: string(key)}
+	facts, err := r.Applications.QueryPrerequisites(ctx, sr.ApplicationPrerequisiteQuery{SchemaVersion: sr.ApplicationPrerequisiteSchema, Owner: owner})
+	if err != nil {
+		return pending, applicationFailure(err)
+	}
+	if facts.Owner != owner || facts.SchemaVersion != sr.ApplicationPrerequisiteSchema || facts.LocationRevision != target.LocationRevision ||
+		!facts.Publication.Present || !facts.Installation.Present || facts.Installation.Revision == "" {
+		return pending, nil
+	}
+	for key, data := range reading.data {
+		if actual, exists := facts.Data[key]; !exists || actual.BindingRef != data.BindingRef {
+			return pending, nil
+		}
+	}
+	q := sr.ApplicationRuntimeRequest{
+		SchemaVersion: sr.ApplicationRuntimeSchema, Operation: "inspect", OperationToken: "project-backup-status",
+		Owner: owner, ExpectedRevision: facts.Publication.Revision, PolicyRevision: facts.Publication.PolicyRevision,
+		ExpectedInstallationRevision: facts.Installation.Revision, LocationRevision: target.LocationRevision,
+		Data: reading.data, CredentialRevisions: make(map[string]string, len(facts.Credentials)),
+	}
+	for ref, value := range facts.Credentials {
+		q.CredentialRevisions[ref] = value.Revision
+	}
+	if facts.ApprovedEdgeRef != nil {
+		manifest, err := sr.ParseApplicationManifest(reading.manifest)
+		if err != nil || manifest.Listener == nil || reading.hostname == "" {
+			return pending, nil
+		}
+		q.Manifest = &manifest
+		q.Endpoint = &sr.ApplicationEndpointRequest{Hostname: reading.hostname, BackendPort: manifest.Listener.Port}
+	}
+	receipt, err := inspector.Execute(ctx, q)
+	if err != nil {
+		return pending, applicationFailure(err)
+	}
+	if receipt.SchemaVersion != sr.ApplicationRuntimeSchema || receipt.InputDigest != q.Digest() || !receipt.Applied || receipt.Retired ||
+		receipt.InstallationRevision != facts.Installation.Revision {
+		return pending, nil
+	}
+	reader := CloudApplicationBackupStatus{Operations: maintenance.NewService(r.DB), Config: r.Config}
+	return reader.ApplicationProtection(ctx, q, receipt)
 }
 
 type ApplicationBackupOperations interface {

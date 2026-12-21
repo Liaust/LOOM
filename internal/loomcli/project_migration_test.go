@@ -9,7 +9,7 @@ import (
 func TestDeclarationMigrationCLIConflicts(t *testing.T) {
 	for _, flags := range [][]string{{"--conversion-preview", "--legacy"}, {"--legacy=false", "--conversion-preview=false"}, {"--conversion-preview", "--refresh-projections"}, {"--conversion-preview=maybe"}} {
 		t.Run(strings.Join(flags, "_"), func(t *testing.T) {
-			cmd := NewRootCommand()
+			cmd := newProjectTestRoot()
 			var out bytes.Buffer
 			cmd.SetOut(&out)
 			cmd.SetErr(&out)

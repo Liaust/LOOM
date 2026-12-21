@@ -113,17 +113,26 @@ func notesIndexedBudget(input NotesSearchInput) int {
 }
 
 func (s *Service) prepareIndexedNotesSearch(ctx context.Context, input *NotesSearchInput, mode, fallback string, settings EmbeddingSettings) error {
-	var ready bool
-	if err := input.readTx.QueryRowContext(ctx, `SELECT to_regclass('search.search_notes_object_idx') IS NOT NULL`).Scan(&ready); err != nil {
-		return err
-	}
-	if !ready {
-		return nil // The previous release remains usable before migration 83.
+	bm25 := mode != NotesSearchModeSemantic && s.notesSearchBackend == NotesSearchBackendBM25 && !notesBM25LiteralQuery(*input)
+	if bm25 {
+		if err := requireNotesBM25(ctx, input.readTx); err != nil {
+			return err
+		}
+	} else {
+		var ready bool
+		if err := input.readTx.QueryRowContext(ctx, `SELECT to_regclass('search.search_notes_object_idx') IS NOT NULL`).Scan(&ready); err != nil {
+			return err
+		}
+		if !ready {
+			return nil // The previous release remains usable before migration 83.
+		}
 	}
 	if err := s.prepareNotesNativeQuery(ctx, input); err != nil {
 		return err
 	}
-	if input.indexedExactScope == nil && notesIndexedExactScope(*input) {
+	// Compact lexical search always uses the same per-file cap. Only detailed
+	// retrieval and the semantic lane use the size of the selected corpus.
+	if !(input.fileView && mode == NotesSearchModeLexical) && input.indexedExactScope == nil && notesIndexedExactScope(*input) {
 		var args []any
 		scope := notesIndexedScopeSQL(*input, &args)
 		var count int
@@ -138,8 +147,12 @@ func (s *Service) prepareIndexedNotesSearch(ctx context.Context, input *NotesSea
 		exact := count <= 200
 		input.indexedExactScope = &exact
 	}
-	state := &notesIndexedSearch{lexical: map[notesLexicalVariant][]string{}, semantic: map[notesLexicalVariant][]string{}, exhausted: map[notesLexicalVariant]bool{}, lexicalScores: map[string]float64{}, lexicalFallback: map[string]bool{}, semanticDistances: map[string]float64{}}
-	state.bm25 = s.notesSearchBackend == NotesSearchBackendBM25 && !notesBM25LiteralQuery(*input)
+	return s.loadIndexedNotesCandidates(ctx, input, mode, fallback, settings, bm25)
+}
+
+// Refills reuse the route already verified in this request's transaction.
+func (s *Service) loadIndexedNotesCandidates(ctx context.Context, input *NotesSearchInput, mode, fallback string, settings EmbeddingSettings, bm25 bool) error {
+	state := &notesIndexedSearch{bm25: bm25, lexical: map[notesLexicalVariant][]string{}, semantic: map[notesLexicalVariant][]string{}, exhausted: map[notesLexicalVariant]bool{}, lexicalScores: map[string]float64{}, lexicalFallback: map[string]bool{}, semanticDistances: map[string]float64{}}
 	variants := notesLexicalVariants(*input)
 	objects := map[string]bool{}
 	documentObjects := map[string]string{}
@@ -195,6 +208,9 @@ func (s *Service) prepareIndexedNotesSearch(ctx context.Context, input *NotesSea
 			return err
 		}
 		if err := load(query, state.lexical, true); err != nil {
+			if state.bm25 {
+				return notesBM25ReadError(ctx, err)
+			}
 			return err
 		}
 	}
@@ -255,11 +271,22 @@ func (s *Service) prepareIndexedNotesSearch(ctx context.Context, input *NotesSea
 	if primary == SourceLifecycleFilterAll {
 		primary = SourceLifecycleFilterActive
 	}
-	key := notesLexicalVariant{primary, input.RequireCurrent, input.Limit}
-	if notesIndexedBudget(*input) < 800 && notesIndexedNeedsRefill(state, key, documentObjects, visible, input.Limit) {
+	wanted := input.Limit
+	if input.fileView && input.discoveryLimit > 0 {
+		wanted = input.discoveryLimit
+	}
+	refill := false
+	for _, key := range variants {
+		requested := key.Lifecycle == primary || (input.fileView && input.SourceLifecycle == SourceLifecycleFilterAll)
+		if requested && key.Current == input.RequireCurrent && notesIndexedNeedsRefill(state, key, documentObjects, visible, wanted) {
+			refill = true
+			break
+		}
+	}
+	if notesIndexedBudget(*input) < 800 && refill {
 		input.indexedBudget = minInt(800, notesIndexedBudget(*input)*2)
 		input.indexed = nil
-		return s.prepareIndexedNotesSearch(ctx, input, mode, fallback, settings)
+		return s.loadIndexedNotesCandidates(ctx, input, mode, fallback, settings, bm25)
 	}
 	// Do not run the unfiltered question merely to fill an internal pool. First
 	// exhaust ordinary bounded refill, then consider actual admitted file count.
@@ -267,14 +294,15 @@ func (s *Service) prepareIndexedNotesSearch(ctx context.Context, input *NotesSea
 		input.indexedUnfiltered = notesIndexedUnfilteredVariants(*input, state, variants)
 		if len(input.indexedUnfiltered) > 0 {
 			input.indexed = nil
-			return s.prepareIndexedNotesSearch(ctx, input, mode, fallback, settings)
+			return s.loadIndexedNotesCandidates(ctx, input, mode, fallback, settings, bm25)
 		}
 	}
 	if mode == NotesSearchModeHybrid && fallback == "" && input.queryEmbedding != nil && input.queryEmbedding.err == nil {
-		state.semanticCoverage, err = s.loadNotesSemanticCoverage(ctx, *input, settings)
+		coverage, err := s.loadNotesSemanticCoverage(ctx, *input, settings)
 		if err != nil {
 			return err
 		}
+		state.semanticCoverage = coverage
 	}
 	return nil
 }
@@ -352,7 +380,9 @@ func notesIndexedScopeSQL(input NotesSearchInput, args *[]any) string {
 			add(filter.column, value)
 		}
 	}
-	if input.Path != "" {
+	if notesPhysicalSearchPath(input) {
+		clauses = append(clauses, notesPhysicalSearchPathSQL(input, args))
+	} else if input.Path != "" {
 		add("ko.relative_path ILIKE", "%"+input.Path+"%")
 	}
 	for _, tag := range normalizeTags(input.Tags) {
@@ -555,6 +585,13 @@ func buildIndexedNotesLexicalHydration(input NotesSearchInput, variants []notesL
 	}
 	excerpt := notesIndexedExcerptSQL("sd.body")
 	excerptCTE, excerptJoin := "", ""
+	bodyMatch := "EXISTS(SELECT 1 FROM query_terms qt WHERE strpos(lower(sd.body),qt.term)>0)"
+	if input.fileView && len(input.Phrases) > 0 {
+		// A title/path phrase with a coincidental body term is a metadata hit.
+		bodyMatch = `kc.knowledge_chunk_id IS NOT NULL AND NOT EXISTS (
+ SELECT 1 FROM query_phrases qp WHERE strpos(lower(kc.chunk_text),qp.phrase)=0)`
+	}
+	returnedBodyMatch := "ranked.body_match"
 	if input.indexed != nil && input.indexed.bm25 {
 		terms, err := notesBM25QueryText(input)
 		if err != nil {
@@ -571,6 +608,13 @@ func buildIndexedNotesLexicalHydration(input NotesSearchInput, variants []notesL
  LIMIT (SELECT count(DISTINCT id) FROM wanted)),`, len(args))
 		excerptJoin = " LEFT JOIN bm25_excerpts bx ON bx.id=sd.search_document_id "
 		excerpt = "COALESCE(NULLIF(bx.excerpt,'')," + excerpt + ")"
+		// The same body predicate used for snippets supplies exact engine
+		// attribution even when a title or a pathname produced the hit.
+		bodyMatch, returnedBodyMatch = "false", "bx.id IS NOT NULL"
+	}
+	readContext := notesSearchReadContextSQL("root", "ko", "kov", false)
+	if input.fileView {
+		readContext += ` || jsonb_build_object('pdf_page',CASE WHEN ` + returnedBodyMatch + ` THEN ` + notesPDFPageSQL("ko", "kc") + ` ELSE 0 END)`
 	}
 	query := `WITH ` + notesIndexedQueryCTE(input) + `,
  wanted AS (SELECT * FROM jsonb_to_recordset($4::jsonb) AS w(ordinal int,id text,candidate_limit int,score double precision,fallback boolean)),
@@ -581,7 +625,7 @@ func buildIndexedNotesLexicalHydration(input NotesSearchInput, variants []notesL
  EXISTS(SELECT 1 FROM query_terms qt WHERE strpos(lower(COALESCE(kc.structural_path,sd.summary,'')),qt.term)>0) heading_match,
  EXISTS(SELECT 1 FROM query_terms qt WHERE strpos(lower(ko.relative_path || ' ' || ko.source_path),qt.term)>0) path_match,
  EXISTS(SELECT 1 FROM query_terms qt WHERE (sd.metadata->'tags') ? qt.term) tag_match,
- EXISTS(SELECT 1 FROM query_terms qt WHERE strpos(lower(sd.body),qt.term)>0) body_match,
+ ` + bodyMatch + ` body_match,
  EXISTS(SELECT 1 FROM query_phrases qp WHERE strpos(lower(COALESCE(ko.title,'') || ' ' || COALESCE(kc.structural_path,sd.summary,'') || ' ' || ko.relative_path || ' ' || sd.body),qp.phrase)>0) phrase_match
  FROM (SELECT DISTINCT id FROM wanted) w JOIN search.search_documents sd ON sd.search_document_id=w.id
  JOIN visible_objects ko ON ko.knowledge_object_id=sd.notes_object_id
@@ -599,13 +643,13 @@ func buildIndexedNotesLexicalHydration(input NotesSearchInput, variants []notesL
  root.notes_source_root_id,root.root_kind,ko.source_node_key,COALESCE(ko.project_id,''),ko.relative_path,ko.source_path,
  COALESCE(NULLIF(ko.title,''),NULLIF(sd.title,''),ko.relative_path),ko.file_class,
  COALESCE(sd.metadata->>'text_source',''),COALESCE(sd.metadata->>'extraction_status',''),COALESCE((sd.metadata->>'metadata_only')::boolean,false),
- COALESCE(kc.chunk_index,0),COALESCE(kc.structural_path,sd.summary,''),
+ COALESCE(kc.chunk_index,0),` + notesFileSearchLocationSQL(input, `COALESCE(kc.structural_path,sd.summary,'')`) + `,
  ` + excerpt + `,
  ranked.final_score,0::double precision,ranked.final_score,0::double precision,ranked.final_score,
  sd.source_created_at,sd.source_modified_at,COALESCE(sd.recency_at,ko.recency_at),COALESCE(NULLIF(sd.recency_basis,''),ko.recency_basis),
  COALESCE(kov.observed_at,ko.last_seen_at),sd.indexed_at,
- ranked.title_match,ranked.heading_match,ranked.path_match,ranked.tag_match,ranked.body_match,ranked.phrase_match,
- ` + notesSearchReadContextSQL("root", "ko", "kov", false) + `,COALESCE(kov.source_hash,''),
+ ranked.title_match,ranked.heading_match,ranked.path_match,ranked.tag_match,` + returnedBodyMatch + `,ranked.phrase_match,
+ ` + readContext + `,COALESCE(kov.source_hash,''),
  (COALESCE(kc.metadata->>'text_source','')='metadata_text' OR COALESCE(sd.metadata->>'text_source','')='metadata_text' OR COALESCE(sd.metadata->'metadata_only'='true'::jsonb,false))
  FROM ranked JOIN search.search_documents sd USING(search_document_id)
  ` + excerptJoin + `
@@ -650,7 +694,7 @@ func buildIndexedNotesSemanticHydration(input NotesSearchInput, settings Embeddi
 	query += `sd.search_document_id,sd.source_kind,ko.knowledge_object_id,COALESCE(kc.knowledge_object_version_id,''),kc.knowledge_chunk_id,
  root.notes_source_root_id,root.root_kind,ko.source_node_key,COALESCE(ko.project_id,''),ko.relative_path,ko.source_path,
  COALESCE(NULLIF(ko.title,''),NULLIF(sd.title,''),ko.relative_path),ko.file_class,
- kc.chunk_index,COALESCE(kc.structural_path,sd.summary,''),` + notesIndexedExcerptSQL("kc.chunk_text") + `,ranked.distance,
+ kc.chunk_index,` + notesFileSearchLocationSQL(input, `COALESCE(kc.structural_path,sd.summary,'')`) + `,` + notesIndexedExcerptSQL("kc.chunk_text") + `,ranked.distance,
  sd.source_created_at,sd.source_modified_at,COALESCE(sd.recency_at,ko.recency_at),COALESCE(NULLIF(sd.recency_basis,''),ko.recency_basis),
  COALESCE(kov.observed_at,ko.last_seen_at),sd.indexed_at,
  ` + notesSearchReadContextSQL("root", "ko", "kov", true) + `,COALESCE(kov.source_hash,''),

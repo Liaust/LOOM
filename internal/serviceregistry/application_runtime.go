@@ -144,8 +144,10 @@ func (r ApplicationRuntime) policy() (ApplicationHostPolicy, error) {
 	if err != nil {
 		return p, applicationError("policy.unavailable")
 	}
-	err = applicationDecodeJSON(raw, &p)
-	return p, err
+	if err = applicationDecodeJSON(raw, &p); err != nil {
+		return p, err
+	}
+	return p, p.validateBootExpectations()
 }
 func applicationAccountUID(owner ApplicationOwner) uint32 { // Dedicated high range, collision checked, never recycled.
 	var n uint32
@@ -189,10 +191,11 @@ func (r ApplicationRuntime) Execute(ctx context.Context, peerUID uint32, q Appli
 	if peerUID != policy.InstallerUID {
 		return receipt, applicationError("peer.denied")
 	}
-	grant, err := r.resolveGrant(policy, q.Owner)
+	binding, err := r.resolveGrantBinding(policy, q.Owner, q.Operation == "inspect")
 	if err != nil {
 		return receipt, err
 	}
+	grant := binding.bound
 	if (q.Endpoint != nil && (grant.Edge == nil || grant.Edge.Hostname != q.Endpoint.Hostname || grant.Edge.BackendPort != q.Endpoint.BackendPort)) || (grant.Edge != nil && grant.Edge.IngressIPv4 != "" && q.Endpoint == nil) {
 		return receipt, applicationError("edge.request_mismatch")
 	}
@@ -208,7 +211,15 @@ func (r ApplicationRuntime) Execute(ctx context.Context, peerUID uint32, q Appli
 	if err = r.Store.read("publication-"+q.Owner.Instance(), &publication); err != nil {
 		return receipt, applicationError("artifact.publication_prerequisite")
 	}
-	if publication.Owner != q.Owner || publication.GrantDigest != applicationSHA(grant) || publication.Revision != q.ExpectedRevision || publication.PolicyRevision != grant.PolicyRevision || publication.LocationRevision != grant.LocationRevision || q.PolicyRevision != grant.PolicyRevision || q.LocationRevision != grant.LocationRevision || publication.Descriptor.ProducerIdentity() != grant.ProducerIdentity() || policy.Platform != publication.Descriptor.Artifact.Platform {
+	// Status plans against live policy. Match both prepared revisions to the
+	// same published descriptor without changing the request or its receipt.
+	expected, policyRevision := q.ExpectedRevision, q.PolicyRevision
+	if q.Operation == "inspect" && binding.liveRevision != binding.boundRevision && q.PolicyRevision == binding.live.PolicyRevision &&
+		q.ExpectedRevision == ApplicationPreparedRevision(ApplicationProvisionPlan{GrantRevision: binding.liveRevision}, publication.Descriptor) {
+		expected = ApplicationPreparedRevision(ApplicationProvisionPlan{GrantRevision: binding.boundRevision}, publication.Descriptor)
+		policyRevision = grant.PolicyRevision
+	}
+	if publication.Owner != q.Owner || publication.GrantDigest != applicationSHA(grant) || publication.Revision != expected || publication.PolicyRevision != grant.PolicyRevision || publication.LocationRevision != grant.LocationRevision || policyRevision != grant.PolicyRevision || q.LocationRevision != grant.LocationRevision || publication.Descriptor.ProducerIdentity() != grant.ProducerIdentity() || policy.Platform != publication.Descriptor.Artifact.Platform {
 		return receipt, applicationError("revision.conflict")
 	}
 	if len(q.CredentialRevisions) != len(grant.Credentials) {
@@ -239,14 +250,14 @@ func (r ApplicationRuntime) Execute(ctx context.Context, peerUID uint32, q Appli
 	if q.Operation == "inspect" {
 		receipt.AppliedAt = installed.AppliedAt
 		if q.Manifest != nil {
-			matches := exists && installed.Request != nil && installed.Applied && !installed.Retired && !installed.Fenced && installed.Request.ExpectedRevision == q.ExpectedRevision && installed.Request.PolicyRevision == q.PolicyRevision && installed.Request.LocationRevision == q.LocationRevision && installed.Request.DescriptorDigest == q.DescriptorDigest && applicationSHA(installed.Request.Manifest) == applicationSHA(q.Manifest) && applicationSHA(installed.Request.Data) == applicationSHA(q.Data) && applicationSHA(installed.Request.CredentialRevisions) == applicationSHA(q.CredentialRevisions)
+			matches := exists && installed.Request != nil && installed.Applied && !installed.Retired && !installed.Fenced && installed.Request.ExpectedRevision == expected && installed.Request.PolicyRevision == policyRevision && installed.Request.LocationRevision == q.LocationRevision && installed.Request.DescriptorDigest == q.DescriptorDigest && applicationSHA(installed.Request.Manifest) == applicationSHA(q.Manifest) && applicationSHA(installed.Request.Data) == applicationSHA(q.Data) && applicationSHA(installed.Request.CredentialRevisions) == applicationSHA(q.CredentialRevisions)
 			receipt.DesiredMatches = &matches
 		}
 		receipt.Retired = installed.Retired
 		receipt.Applied = installed.Applied && !installed.Retired
 		receipt.State = "observed"
 		if exists {
-			current, _ := r.observeInstallation(ctx, installed, grant)
+			current, _ := r.observeInstallation(ctx, installed, binding.live)
 			receipt.Current = &current
 			receipt.Process, receipt.Readiness = current.Process, current.Readiness
 			return receipt, nil
@@ -256,6 +267,7 @@ func (r ApplicationRuntime) Execute(ctx context.Context, peerUID uint32, q Appli
 	if q.Operation == "apply" && (installed.Fenced || installed.Retired) {
 		return receipt, applicationError("installation.fenced")
 	}
+	fencedCredential := false
 	if q.Operation == "apply" {
 		if q.DescriptorDigest != applicationSHA(publication.Descriptor) {
 			return receipt, applicationError("artifact.selection_conflict")
@@ -263,9 +275,14 @@ func (r ApplicationRuntime) Execute(ctx context.Context, peerUID uint32, q Appli
 		if err = r.System.VerifyArtifact(ctx, publication.Descriptor); err != nil {
 			return receipt, err
 		}
-		receipt.Credentials, err = applicationCredentialIdentities(grant, r.Store.OwnerUID)
-		if err != nil {
-			return receipt, err
+		for _, credential := range grant.Credentials {
+			fencedCredential = fencedCredential || credential.OpenBaoBinding != ""
+		}
+		if !fencedCredential {
+			receipt.Credentials, err = applicationCredentialIdentities(grant, r.Store.OwnerUID)
+			if err != nil {
+				return receipt, err
+			}
 		}
 	}
 	journalKey := "operation-" + q.Owner.Instance() + "-" + applicationSHA(q.OperationToken)[7:]
@@ -282,7 +299,16 @@ func (r ApplicationRuntime) Execute(ctx context.Context, peerUID uint32, q Appli
 				return receipt, applicationError("installation.revision_conflict")
 			}
 			if q.Operation == "apply" {
-				if applicationSHA(prior.Receipt.Credentials) != applicationSHA(receipt.Credentials) {
+				if err = r.checkApplicationCredentialFence(ctx, grant, applicationSHA(policy), false); err != nil {
+					return receipt, err
+				}
+				if fencedCredential {
+					receipt.Credentials, err = applicationCredentialIdentities(grant, r.Store.OwnerUID)
+					if err != nil {
+						return receipt, err
+					}
+				}
+				if !r.credentialsMatch(policy, grant, prior.Receipt, receipt.Credentials) {
 					return receipt, applicationError("credential.revision_conflict")
 				}
 				for key, identity := range installed.Data {
@@ -389,6 +415,14 @@ func (r ApplicationRuntime) Execute(ctx context.Context, peerUID uint32, q Appli
 		if e := fence(); e != nil {
 			return e
 		}
+		if kind == "restart" {
+			if e := r.checkApplicationCredentialFence(ctx, grant, policyHash, false); e != nil {
+				// This restart was never handed to the manager. Allow the
+				// same operation to retry after independent recovery.
+				journal.Effects = journal.Effects[:index]
+				return e
+			}
+		}
 		if e := apply(); e != nil {
 			return e
 		}
@@ -471,7 +505,15 @@ func (r ApplicationRuntime) Execute(ctx context.Context, peerUID uint32, q Appli
 			return receipt, applicationError("data.quota_unsupported")
 		}
 	}
-	if err = applicationValidateCredentials(grant, r.Store.OwnerUID); err != nil {
+	if err = r.checkApplicationCredentialFence(ctx, grant, policyHash, true); err != nil {
+		return receipt, err
+	}
+	if fencedCredential {
+		receipt.Credentials, err = applicationCredentialIdentities(grant, r.Store.OwnerUID)
+	} else {
+		err = applicationValidateCredentials(grant, r.Store.OwnerUID)
+	}
+	if err != nil {
 		return receipt, err
 	}
 	observations, unlockPools, dataErr := r.admitData(ctx, grant, q.Data)
@@ -797,34 +839,95 @@ func (r ApplicationRuntime) observeInstallation(ctx context.Context, i Applicati
 	return out, err
 }
 
-// RestoreCommitted is the bounded boot oneshot, not an operation/authorization
-// producer. Only owners in the current root policy are considered. Removing a
-// grant removes that owner from boot admission; retained state is untouched.
+// RestoreCommitted runs the bounded boot oneshot. Boot expectations assess
+// readiness and can withhold restore. Only existing grants admit effects.
 func (r ApplicationRuntime) RestoreCommitted(ctx context.Context) ([]ApplicationStartupObservation, error) {
+	observations, _, err := r.restoreCommitted(ctx)
+	return observations, err
+}
+
+func (r ApplicationRuntime) restoreCommitted(ctx context.Context) ([]ApplicationStartupObservation, *applicationBootSummary, error) {
+	startedAt := time.Now().UTC()
 	policy, err := r.policy()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	owners, err := r.grantOwners(policy)
-	if err != nil {
-		return nil, err
+	configured := len(policy.BootExpectations) != 0
+	policyDigest := applicationSHA(policy)
+	roles := make(map[ApplicationOwner]ApplicationBootRole, len(policy.BootExpectations))
+	assessments := make(map[ApplicationOwner]applicationBootAssessment, len(policy.BootExpectations))
+	for _, expectation := range policy.BootExpectations {
+		roles[expectation.Owner] = expectation.Role
 	}
-	if len(owners) > 128 {
-		return nil, applicationError("boot.policy_limit")
+	owners, discoveryErr := r.grantOwners(policy)
+	if discoveryErr == nil && len(owners) > applicationBootOwnerLimit {
+		discoveryErr = applicationError("boot.policy_limit")
 	}
-	results := make([]ApplicationStartupObservation, 0, len(owners))
-	var resultErr error
-	for _, owner := range owners {
-		if err = ctx.Err(); err != nil {
-			return results, err
+	var results []ApplicationStartupObservation
+	resultErr := discoveryErr
+	if discoveryErr == nil {
+		results = make([]ApplicationStartupObservation, 0, len(owners))
+		for _, owner := range owners {
+			if err = ctx.Err(); err != nil {
+				resultErr = err
+				break
+			}
+			role := roles[owner]
+			observation, evidence := r.restoreCommittedOwner(ctx, owner, policyDigest, configured, role)
+			results = append(results, observation)
+			if role != "" {
+				expectation := ApplicationBootExpectation{Owner: owner, Role: role}
+				assessments[owner] = assessApplicationBoot(expectation, startedAt, observation, evidence)
+			} else if observation.State == "failed" {
+				resultErr = applicationError("boot.incomplete")
+			}
 		}
-		observation := r.restoreCommittedOwner(ctx, owner)
-		results = append(results, observation)
-		if observation.State == "failed" {
+	}
+	if !configured {
+		return results, nil, resultErr
+	}
+	// Expectations without a current grant cannot enter the restore path.
+	// An intentionally stopped owner can still be checked read-only under lock.
+	for _, expectation := range policy.BootExpectations {
+		if _, ok := assessments[expectation.Owner]; ok {
+			continue
+		}
+		observation := ApplicationStartupObservation{Owner: expectation.Owner, State: "skipped", ObservedAt: time.Now().UTC()}
+		var evidence applicationBootEvidence
+		switch {
+		case discoveryErr != nil:
+			observation.ErrorCode = "application.boot.discovery_failed"
+		case ctx.Err() != nil:
+			observation.ErrorCode = "application.boot.cancelled"
+		case expectation.Role.expectsStopped():
+			observation, evidence = r.restoreCommittedOwner(ctx, expectation.Owner, policyDigest, true, expectation.Role)
+		default:
+			observation.ErrorCode = "application.boot.grant_missing"
+		}
+		assessments[expectation.Owner] = assessApplicationBoot(expectation, startedAt, observation, evidence)
+	}
+	// A policy change can invalidate observations from earlier in the pass.
+	// Keep the safe per-owner output, with readiness withdrawn for this pass.
+	fresh, policyErr := r.policy()
+	policyChanged := policyErr != nil || applicationSHA(fresh) != policyDigest
+	summary := &applicationBootSummary{SchemaVersion: "application.boot-readiness.v1", Assessments: make([]applicationBootAssessment, 0, len(assessments))}
+	for _, expectation := range policy.BootExpectations {
+		assessment := assessments[expectation.Owner]
+		if policyChanged {
+			observation := ApplicationStartupObservation{Owner: expectation.Owner, State: "skipped", ErrorCode: "application.boot.revision_changed", ObservedAt: time.Now().UTC()}
+			assessment = assessApplicationBoot(expectation, startedAt, observation, applicationBootEvidence{})
+		}
+		summary.Assessments = append(summary.Assessments, assessment)
+		if resultErr == nil && assessment.State == "failed" {
 			resultErr = applicationError("boot.incomplete")
 		}
 	}
-	return results, resultErr
+	if ctx.Err() != nil {
+		resultErr = ctx.Err()
+	} else if policyChanged && resultErr == nil {
+		resultErr = applicationError("boot.revision_changed")
+	}
+	return results, summary, resultErr
 }
 
 type ApplicationStartupObservation struct {
@@ -835,7 +938,7 @@ type ApplicationStartupObservation struct {
 	ObservedAt time.Time                      `json:"observed_at"`
 }
 
-func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner ApplicationOwner) (out ApplicationStartupObservation) {
+func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner ApplicationOwner, policyDigest string, configured bool, role ApplicationBootRole) (out ApplicationStartupObservation, evidence applicationBootEvidence) {
 	out = ApplicationStartupObservation{Owner: owner, State: "skipped", ObservedAt: time.Now().UTC()}
 	if !owner.valid() {
 		out.ErrorCode = "application.boot.owner_invalid"
@@ -857,6 +960,9 @@ func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner App
 	}
 	defer func() {
 		out.ObservedAt = time.Now().UTC()
+		if role.expectsStopped() {
+			return
+		}
 		if e := r.Store.write("startup-"+owner.Instance(), out); e != nil {
 			out.State = "failed"
 			out.ErrorCode = applicationSafeError(e)
@@ -867,11 +973,24 @@ func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner App
 		out.ErrorCode = applicationSafeError(err)
 		return
 	}
-	grant, err := r.resolveGrant(policy, owner)
+	if (configured || len(policy.BootExpectations) != 0) && applicationSHA(policy) != policyDigest {
+		out.State, out.ErrorCode = "failed", "application.boot.revision_changed"
+		return
+	}
+	if role.expectsStopped() {
+		out.ErrorCode = "application.boot.expectation_stopped"
+		process, err := r.System.Observe(ctx, ApplicationGeneration{Owner: owner})
+		if err == nil && ctx.Err() == nil {
+			evidence.quietProcess = &process
+		}
+		return
+	}
+	binding, err := r.resolveGrantBinding(policy, owner, true)
 	if err != nil {
 		out.ErrorCode = applicationSafeError(err)
 		return
 	}
+	bound, grant := binding.bound, binding.live
 	var i ApplicationInstallation
 	if r.Store.read("installation-"+owner.Instance(), &i) != nil || i.Owner != owner || i.UID != applicationAccountUID(owner) || !i.Applied || !i.Committed || i.Fenced || i.Retired || i.Request == nil {
 		out.ErrorCode = "application.boot.not_committed_or_fenced"
@@ -883,7 +1002,7 @@ func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner App
 		return
 	}
 	var publication ApplicationPublication
-	if r.Store.read("publication-"+owner.Instance(), &publication) != nil || publication.Owner != owner || publication.GrantDigest != applicationSHA(grant) || publication.Revision != q.ExpectedRevision || publication.PolicyRevision != q.PolicyRevision || publication.PolicyRevision != grant.PolicyRevision || publication.LocationRevision != q.LocationRevision || publication.LocationRevision != grant.LocationRevision || publication.Descriptor.ProducerIdentity() != grant.ProducerIdentity() || publication.Descriptor.Artifact.Platform != policy.Platform || applicationSHA(publication.Descriptor) != q.DescriptorDigest || applicationSHA(publication.Descriptor) != applicationSHA(i.Descriptor) {
+	if r.Store.read("publication-"+owner.Instance(), &publication) != nil || publication.Owner != owner || publication.GrantDigest != applicationSHA(bound) || publication.Revision != q.ExpectedRevision || publication.PolicyRevision != q.PolicyRevision || publication.PolicyRevision != bound.PolicyRevision || publication.LocationRevision != q.LocationRevision || publication.LocationRevision != grant.LocationRevision || publication.Descriptor.ProducerIdentity() != grant.ProducerIdentity() || publication.Descriptor.Artifact.Platform != policy.Platform || applicationSHA(publication.Descriptor) != q.DescriptorDigest || applicationSHA(publication.Descriptor) != applicationSHA(i.Descriptor) {
 		out.ErrorCode = "application.boot.revision_conflict"
 		return
 	}
@@ -894,7 +1013,7 @@ func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner App
 		return
 	}
 	credentials, err := applicationCredentialIdentities(grant, r.Store.OwnerUID)
-	if err != nil || applicationSHA(credentials) != applicationSHA(journal.Receipt.Credentials) || len(q.CredentialRevisions) != len(grant.Credentials) {
+	if err != nil || !r.credentialsMatch(policy, grant, journal.Receipt, credentials) || len(q.CredentialRevisions) != len(grant.Credentials) {
 		out.ErrorCode = "application.boot.credential_conflict"
 		return
 	}
@@ -904,14 +1023,43 @@ func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner App
 			return
 		}
 	}
+	credentialPolicyDigest := applicationSHA(policy)
+	if err = r.checkApplicationCredentialFence(ctx, grant, credentialPolicyDigest, false); err != nil {
+		out.State, out.ErrorCode = "held", "application.boot.credential_conflict"
+		return
+	}
 	g, err := r.installedGeneration(i, grant)
 	if err != nil {
+		evidence.generationMismatch = i.Generation != journal.InputDigest[7:]
 		out.ErrorCode = applicationSafeError(err)
+		return
+	}
+	process, err := r.System.Observe(ctx, g)
+	if err != nil {
+		out.State, out.ErrorCode = "failed", applicationSafeError(err)
+		return
+	}
+	if process.Masked {
+		out.State, out.ErrorCode = "held", "application.boot.unit_masked"
 		return
 	}
 	if err = r.System.VerifyArtifact(ctx, i.Descriptor); err != nil {
 		out.ErrorCode = applicationSafeError(err)
 		return
+	}
+	fence := func() error {
+		fresh, e := r.policy()
+		var current ApplicationPublication
+		if e != nil || applicationSHA(fresh) != applicationSHA(policy) || r.Store.read("publication-"+owner.Instance(), &current) != nil || applicationSHA(current) != applicationSHA(publication) {
+			return applicationError("boot.revision_changed")
+		}
+		return ctx.Err()
+	}
+	if configured {
+		if err = fence(); err != nil {
+			out.ErrorCode = applicationSafeError(err)
+			return
+		}
 	}
 	if len(grant.Data) != len(i.Data) {
 		out.ErrorCode = "application.boot.data_conflict"
@@ -928,14 +1076,6 @@ func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner App
 			return
 		}
 	}
-	fence := func() error {
-		fresh, e := r.policy()
-		var current ApplicationPublication
-		if e != nil || applicationSHA(fresh) != applicationSHA(policy) || r.Store.read("publication-"+owner.Instance(), &current) != nil || applicationSHA(current) != applicationSHA(publication) {
-			return applicationError("boot.revision_changed")
-		}
-		return ctx.Err()
-	}
 	out.State = "failed"
 	if err = fence(); err == nil {
 		err = r.System.EnsureAccount(ctx, owner, i.UID, true)
@@ -945,7 +1085,13 @@ func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner App
 		return
 	}
 	if network, ok := r.System.(applicationNetworkSystem); ok {
-		if err = network.ensureApplicationNetwork(ctx, g, grant); err != nil {
+		if configured {
+			err = fence()
+		}
+		if err == nil {
+			err = network.ensureApplicationNetwork(ctx, g, grant)
+		}
+		if err != nil {
 			out.ErrorCode = applicationSafeError(err)
 			return
 		}
@@ -965,17 +1111,26 @@ func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner App
 			return
 		}
 	}
-	process, err := r.System.Observe(ctx, g)
+	process, err = r.System.Observe(ctx, g)
 	if err != nil {
 		out.ErrorCode = applicationSafeError(err)
 		return
 	}
+	if configured && process.Masked {
+		out.State, out.ErrorCode = "held", "application.boot.unit_masked"
+		return
+	}
 	if !applicationProcessMatches(process, owner, g.ID, g.Descriptor.Executable, g.UID) {
 		if process.State != "inactive" && process.State != "failed" {
+			evidence.generationMismatch = process.Generation != "" && process.Generation != g.ID
 			out.ErrorCode = "application.boot.process_uncertain"
 			return
 		}
 		if err = fence(); err == nil {
+			if err = r.checkApplicationCredentialFence(ctx, grant, credentialPolicyDigest, false); err != nil {
+				out.State, out.ErrorCode = "held", "application.boot.credential_conflict"
+				return
+			}
 			err = r.System.Start(ctx, g)
 		}
 		if err == nil {
@@ -1001,6 +1156,9 @@ func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner App
 	}
 	current, err := r.observeInstallation(ctx, i, grant)
 	out.Current = &current
+	evidence.generation = g
+	evidence.protocolRequired = q.Manifest.Health.Kind != HealthKindManager
+	evidence.ingressConfigured = grant.Edge != nil
 	if err != nil {
 		out.ErrorCode = applicationSafeError(err)
 		return
@@ -1008,6 +1166,12 @@ func (r ApplicationRuntime) restoreCommittedOwner(ctx context.Context, owner App
 	if err = r.fail("boot:observed"); err != nil {
 		out.ErrorCode = applicationSafeError(err)
 		return
+	}
+	if configured {
+		if err = fence(); err != nil {
+			out.ErrorCode = applicationSafeError(err)
+			return
+		}
 	}
 	out.State = "observed"
 	return

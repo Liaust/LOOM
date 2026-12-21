@@ -42,6 +42,7 @@ var (
 	ErrStalePath           = errors.New("notes workspace file path version changed or deleted")
 	ErrUnsafePath          = errors.New("notes workspace unsafe source path")
 	ErrReferenceLimit      = errors.New("notes workspace reference exceeds supported size")
+	ErrInvalidOperation    = errors.New("invalid notes operation")
 )
 
 type Source struct{ CollectionID, Generation, Path string }
@@ -97,6 +98,7 @@ type Base struct {
 	Content           []byte                  `json:"content"`
 	ReferenceSize     int64                   `json:"reference_size,omitempty"`
 	DirectoryIdentity *inodeIdentity          `json:"directory_identity,omitempty"`
+	TextIdentity      *inodeIdentity          `json:"text_identity,omitempty"`
 	MetadataAction    *MetadataActionIdentity `json:"metadata_action,omitempty"`
 }
 type Request struct {
@@ -115,16 +117,19 @@ type Request struct {
 	ImportSize       int64    `json:"import_size,omitempty"`
 }
 type Operation struct {
-	Request                 Request        `json:"request"`
-	File                    File           `json:"file"`
-	Base                    Base           `json:"base"`
-	State                   string         `json:"state"`
-	Reason                  string         `json:"reason,omitempty"`
-	ResultBaseID            string         `json:"result_base_id,omitempty"`
-	ResultFile              *File          `json:"result_file,omitempty"`
-	PathStage               string         `json:"path_stage,omitempty"`
-	DestinationKey          string         `json:"destination_key,omitempty"`
+	Request        Request `json:"request"`
+	File           File    `json:"file"`
+	Base           Base    `json:"base"`
+	State          string  `json:"state"`
+	Reason         string  `json:"reason,omitempty"`
+	ResultBaseID   string  `json:"result_base_id,omitempty"`
+	ResultFile     *File   `json:"result_file,omitempty"`
+	PathStage      string  `json:"path_stage,omitempty"`
+	DestinationKey string  `json:"destination_key,omitempty"`
+	// A prepared rename may retire this exact historical binding on commit.
+	VacantDestination       *File          `json:"vacant_destination,omitempty"`
 	MoveIdentity            *inodeIdentity `json:"move_identity,omitempty"`
+	PublicationIdentity     *inodeIdentity `json:"publication_identity,omitempty"`
 	DirectoryTargetIdentity *inodeIdentity `json:"directory_target_identity,omitempty"`
 	// Journal is relative to the source file's parent, never a client destination.
 	Journal string `json:"journal,omitempty"`
@@ -194,6 +199,7 @@ type Store interface {
 	SaveRecovery(context.Context, Recovery) error
 	FileAt(context.Context, string, string) (File, error)
 	PathBusy(context.Context, string, string, string) (bool, error)
+	FileOperationBusy(context.Context, string) (bool, error)
 	CommitPath(context.Context, Operation, File, Base) error
 }
 
@@ -249,7 +255,7 @@ func validateDirectoryPath(p string) error {
 		return ErrUnsafePath
 	}
 	for _, part := range strings.Split(p, "/") {
-		if strings.HasPrefix(part, ".") || strings.TrimSpace(part) != part || part == "credentials" || part == "private_no_index" {
+		if strings.HasPrefix(part, ".") && part != ".loom-acceptance" || strings.TrimSpace(part) != part || part == "credentials" || part == "private_no_index" {
 			return ErrUnsafePath
 		}
 	}
@@ -257,7 +263,7 @@ func validateDirectoryPath(p string) error {
 }
 func validateContent(b []byte) error {
 	if len(b) > MaxContentBytes || !utf8.Valid(b) || strings.ContainsRune(string(b), 0) {
-		return fmt.Errorf("notes content must be UTF-8 text up to %d bytes", MaxContentBytes)
+		return fmt.Errorf("%w: notes content must be UTF-8 text up to %d bytes", ErrInvalidOperation, MaxContentBytes)
 	}
 	return nil
 }
@@ -265,6 +271,18 @@ func makeBase(file File, generation string, exists bool, content []byte) Base {
 	b := Base{PathVersion: file.PathVersion, FileID: file.ID, Generation: generation, Exists: exists, Hash: digest(content), Content: append([]byte(nil), content...)}
 	b.ID = "notes_base_" + identity(b)
 	return b
+}
+
+func makeTextBase(file File, generation string, exists bool, content []byte, witness inodeIdentity) Base {
+	base := makeBase(file, generation, exists, content)
+	base.ID = ""
+	base.TextIdentity = &witness
+	base.ID = "notes_base_" + identity(base)
+	return base
+}
+
+func (b Base) matchesTextIdentity(actual inodeIdentity) bool {
+	return b.TextIdentity == nil || *b.TextIdentity == actual
 }
 
 func requestKind(r Request) string {

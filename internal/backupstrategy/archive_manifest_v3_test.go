@@ -32,6 +32,12 @@ func referenceNotesFixture(t *testing.T, root, id string, operational Operationa
 }
 
 func TestDirectArchiveV3ReferencesDeduplicateAndResolve(t *testing.T) {
+	t.Run("paired", func(t *testing.T) { testDirectArchiveV3References(t, "") })
+	t.Run("core_only", func(t *testing.T) { testDirectArchiveV3References(t, RecoveryProfileCoreOnly) })
+}
+
+func testDirectArchiveV3References(t *testing.T, profile string) {
+	t.Helper()
 	fixture := newOperationalFixture(t)
 	when := time.Date(2026, 10, 19, 1, 0, 0, 0, time.UTC)
 	primary := createOperationalFixture(t, fixture, "operational-primary", when, nil)
@@ -45,6 +51,14 @@ func TestDirectArchiveV3ReferencesDeduplicateAndResolve(t *testing.T) {
 	distinct := referenceNotesFixture(t, app, "notes-20261019T020000Z-12345678", other)
 	base := directArchiveV2TestInput(app, primary, fixture.schemaHead)
 	base.Request.Roots = []DirectArchiveRoot{{Name: "application_data", Path: app}}
+	if profile == RecoveryProfileCoreOnly {
+		base.Request.RecoveryProfile = profile
+		base.Request.ArchiveRef = DirectArchiveCoreRefPrefix + "fixture"
+		base.Request.ProvenancePackage = DirectArchiveProvenancePackage{}
+		base.ArchiveName = "__loom-direct-user-data-" + base.Request.NodeID + "-" + base.Request.ArchiveRef
+		base.Request.Roots = append(base.Request.Roots, DirectArchiveRoot{Name: MainBoxArchiveRoot, Path: t.TempDir()},
+			DirectArchiveRoot{Name: UserStorageArchiveRoot, Path: t.TempDir()})
+	}
 	request := DirectArchiveRequestV3{Schema: DirectArchiveRequestSchemaV3, Archive: base.Request, NotesRecovery: []NotesRecoveryPublication{distinct, shared, first}}
 	prepared, err := PrepareDirectArchiveManifestV3(context.Background(), base, request)
 	if err != nil {
@@ -54,7 +68,7 @@ func TestDirectArchiveV3ReferencesDeduplicateAndResolve(t *testing.T) {
 		t.Fatal("shared dependency archived more than once")
 	}
 	parsed, err := ParseAuthenticatedDirectArchiveManifest(prepared.ManifestBytes, prepared.HashFileBytes)
-	if err != nil || parsed.ManifestV3 == nil {
+	if err != nil || parsed.ManifestV3 == nil || parsed.ManifestV2.RecoveryProfile != profile {
 		t.Fatalf("v3 parse: %v", err)
 	}
 	if err := VerifyDirectArchiveV3PackageStability(context.Background(), base, parsed); err != nil {
@@ -65,7 +79,14 @@ func TestDirectArchiveV3ReferencesDeduplicateAndResolve(t *testing.T) {
 	}
 
 	extracted := t.TempDir()
-	for _, source := range []string{app, primary.PackageDir, other.PackageDir, base.Request.ProvenancePackage.Path} {
+	sources := []string{primary.PackageDir, other.PackageDir}
+	for _, root := range base.Request.Roots {
+		sources = append(sources, root.Path)
+	}
+	if base.Request.ProvenancePackage.Path != "" {
+		sources = append(sources, base.Request.ProvenancePackage.Path)
+	}
+	for _, source := range sources {
 		copyRecoveryFixtureTree(t, source, filepath.Join(extracted, filepath.FromSlash(directArchivePath(source))))
 	}
 	evidence := filepath.Join(extracted, DirectArchiveEvidenceDir)

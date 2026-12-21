@@ -5,7 +5,7 @@ import { choiceMenu, attachSuggestions } from './choice-controls.js';
 import { propertyTypes, convertProperty } from './property-types.js';
 import {bindNavigation} from './navigation-intent.js';
 
-const element=(tag,className,text)=>{const el=document.createElement(tag);el.className=className;if(text!==undefined)el.textContent=text;return el;};
+const element=(tag,className,text)=>{const el=document.createElement(tag);el.className=className;if(text!==undefined)el.textContent=text;if(tag==='input'||tag==='textarea'){el.autocapitalize='none';el.setAttribute('autocorrect','off');el.spellcheck=false;}return el;};
 class Properties extends WidgetType {
   constructor(model,owner,canEdit){super();Object.assign(this,{model,owner,canEdit});}
   eq(other){return this.model.raw===other.model.raw&&this.model.present===other.model.present&&this.canEdit===other.canEdit;}
@@ -68,7 +68,8 @@ class Properties extends WidgetType {
         let committed=false;const commit=()=>{
           if(committed||!key.value.trim())return;const name=key.value.trim();
           let parsed;try{parsed=type==='boolean'?value.checked:type==='list'?value.value.split(',').map(item=>item.trim()).filter(Boolean):type==='number'?convertProperty(value.value,'number'):value.value;}catch(error){this.owner.notice(error.message);return;}
-          committed=true;if(apply(name,parsed,{add:true})){queueMicrotask(()=>[...view.dom.querySelectorAll('.property-row')].find(row=>row.dataset.property===name)?.querySelector('.property-input,.property-list-input')?.focus());}else committed=false;
+          const keepFocus=form.contains(document.activeElement);
+          committed=true;if(apply(name,parsed,{add:true})){if(keepFocus)queueMicrotask(()=>{if(document.activeElement!==document.body&&document.activeElement?.isConnected)return;[...view.dom.querySelectorAll('.property-row')].find(row=>row.dataset.property===name)?.querySelector('.property-input,.property-list-input')?.focus();});}else committed=false;
         };
         const setType=next=>{try{const current=type==='boolean'?value.checked:type==='list'?value.value.split(',').map(item=>item.trim()).filter(Boolean):value.value;const converted=current===''?(next==='boolean'?false:next==='list'?[]:''):convertProperty(current,next);type=next;renderValue(converted);return true;}catch(error){this.owner.notice(error.message);return false;}};
         const inferType=()=>{if(!explicitType){const next=['tags','aliases','related'].includes(key.value)?'list':'text';if(next!==type)setType(next);}};

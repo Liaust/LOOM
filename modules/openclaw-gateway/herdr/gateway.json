@@ -1,0 +1,128 @@
+{
+  "meta": {
+    "migrations": {
+      "skillWorkshopPlugin": true
+    }
+  },
+  "gateway": {
+    "mode": "local",
+    "port": 18891,
+    "bind": "loopback",
+    "auth": {
+      "mode": "token",
+      "allowTailscale": false,
+      "token": {
+        "source": "file",
+        "provider": "personal-gateway",
+        "id": "value"
+      }
+    },
+    "controlUi": {
+      "enabled": false
+    },
+    "uploads": {
+      "enabled": false
+    },
+    "tailscale": {
+      "mode": "off"
+    },
+    "reload": {
+      "mode": "hybrid"
+    }
+  },
+  "secrets": {
+    "providers": {
+      "personal-gateway": {
+        "source": "file",
+        "path": "/var/lib/loom-oc-herdr/gateway",
+        "mode": "singleValue"
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "skipBootstrap": true,
+      "model": {
+        "primary": "openai/gpt-6-astra",
+        "fallbacks": []
+      },
+      "models": {
+        "openai/gpt-6-astra": {
+          "agentRuntime": {
+            "id": "openclaw"
+          }
+        }
+      }
+    }
+  },
+  "plugins": {
+    "enabled": true,
+    "allow": [
+      "openai",
+      "parallel"
+    ],
+    "load": {
+      "paths": ["/etc/loom-herdr/parallel"]
+    },
+    "entries": {
+      "openai": {
+        "enabled": true
+      },
+      "parallel": {
+        "enabled": true
+      }
+    },
+    "slots": {
+      "memory": "none"
+    }
+  },
+  "memory": {
+    "search": {
+      "enabled": false
+    }
+  },
+  "tools": {
+    "web": {
+      "search": { "enabled": true, "provider": "parallel-free" },
+      "fetch": { "enabled": true, "maxChars": 18000 }
+    },
+    "elevated": {
+      "enabled": false
+    }
+  },
+  "skills": {
+    "load": {
+      "extraDirs": ["/etc/loom-herdr/skills"]
+    }
+  },
+  "browser": {
+    "enabled": false
+  },
+  "discovery": {
+    "mdns": {
+      "mode": "off"
+    }
+  },
+  "telemetry": {
+    "enabled": false
+  },
+  "update": {
+    "checkOnStart": false,
+    "auto": {
+      "enabled": false
+    }
+  },
+  "auth": {
+    "profiles": {
+      "openai:loom": {
+        "provider": "openai",
+        "mode": "oauth"
+      }
+    },
+    "order": {
+      "openai": [
+        "openai:loom"
+      ]
+    }
+  }
+}

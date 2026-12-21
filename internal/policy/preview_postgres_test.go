@@ -4,60 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net/url"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
-	"loom.local/loom/internal/ids"
-	"loom.local/loom/internal/migrations"
 	"loom.local/loom/internal/requestctx"
+	"loom.local/loom/internal/testpg"
 )
 
-func previewDatabase(t *testing.T) *sql.DB {
-	t.Helper()
-	raw := os.Getenv("LOOM_TEST_DB_URL")
-	if raw == "" {
-		t.Skip("requires disposable LOOM_TEST_DB_URL")
-	}
-	u, e := url.Parse(raw)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1" && !(u.Hostname() == "" && strings.HasPrefix(u.Query().Get("host"), "/tmp/")) {
-		t.Fatal("refuse nonlocal PostgreSQL fixture")
-	}
-	admin, e := sql.Open("pgx", raw)
-	if e != nil {
-		t.Fatal(e)
-	}
-	name := "preview_" + strings.ToLower(strings.TrimPrefix(ids.NewProjectID(), "project_"))
-	if _, e = admin.ExecContext(t.Context(), `CREATE DATABASE "`+name+`"`); e != nil {
-		admin.Close()
-		t.Fatal(e)
-	}
-	u.Path = "/" + name
-	db, e := sql.Open("pgx", u.String())
-	if e != nil {
-		t.Fatal(e)
-	}
-	t.Cleanup(func() {
-		db.Close()
-		if _, e := admin.ExecContext(context.Background(), `DROP DATABASE "`+name+`" WITH (FORCE)`); e != nil {
-			t.Error(e)
-		}
-		admin.Close()
-	})
-	result, e := migrations.Up(t.Context(), u.String(), filepath.Join("..", "..", "migrations"))
-	if e != nil || result.CurrentVersion != 71 {
-		t.Fatalf("fresh migration: %+v %v", result, e)
-	}
-	return db
-}
 func previewSQL(t *testing.T, db *sql.DB, q string, args ...any) {
 	t.Helper()
 	if _, e := db.ExecContext(t.Context(), q, args...); e != nil {
@@ -98,7 +53,7 @@ func previewRows(t *testing.T, db *sql.DB) map[string]string {
 	return out
 }
 func TestPolicyPreviewPostgres(t *testing.T) {
-	db := previewDatabase(t)
+	db, _ := testpg.New(t)
 	svc := NewService(db)
 	previewSQL(t, db, `INSERT INTO identity.actors(actor_id,actor_key,display_name,actor_kind,status) VALUES ('actor_preview','preview','Preview','agent','active'),('actor_approver','approver','Approver','human','active');
  INSERT INTO nodes.nodes(node_id,node_key,display_name,node_kind,node_role,runtime_class,status) VALUES ('node_origin','origin','Origin','computer','workspace','full','active'),('node_target','target','Target','computer','workspace','full','active');

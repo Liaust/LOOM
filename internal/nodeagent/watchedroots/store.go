@@ -20,11 +20,65 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 type Store struct {
-	DataDir string
+	DataDir         string
+	metrics         *stateReadMetrics
+	inventory       *inventoryIndex
+	scanFindings    *bolt.Bucket
+	observationLock func(func() error) error
+	sourceInfo      os.FileInfo
 }
+
+// Only observation commits use this boundary. Output/ACK mutations retain the
+// existing queue writer and redo contract.
+func (s Store) WithObservationLock(lock func(func() error) error) Store {
+	s.observationLock = lock
+	return s
+}
+
+func (s Store) SaveObservedPathState(root ValidatedRoot, next PathState) error {
+	commit := func() error {
+		if s.observationLock != nil {
+			info, err := os.Stat(root.RootPath)
+			if err != nil || s.sourceInfo == nil || !os.SameFile(s.sourceInfo, info) {
+				return errors.New("source identity changed before observation commit")
+			}
+			if root.PolicyResolver != nil {
+				current, err := root.PolicyResolver.CurrentForPaths([]string{next.RelativePath})
+				if err != nil {
+					return err
+				}
+				if !current {
+					return ErrPolicyInputsChanged
+				}
+			}
+			obs := ObservePath(root, next.RelativePath)
+			if next.Status == PathStatusDeleted || next.Status == PathStatusMissingDeferred {
+				if obs.Exists || !obs.Safe || obs.ErrorCode != "" {
+					return errors.New("source changed before deletion observation commit")
+				}
+			} else if next.Status == PathStatusIncluded && next.Kind == PathKindFile && !sameHashObservation(next, obs) {
+				return errors.New("source changed before file observation commit")
+			}
+			latest, err := s.LoadPathState(next.RootKey, next.RelativePath)
+			if err != nil && !IsNotExist(err) {
+				return err
+			}
+			preserveOutputState(latest, &next)
+		}
+		return s.SavePathState(next)
+	}
+	if s.observationLock != nil {
+		return s.observationLock(commit)
+	}
+	return commit()
+}
+
+type stateReadMetrics struct{ reads, writes, indexReads int64 }
 
 const ProtectedFolderReconcileStateSchemaVersion = "protected_folder.reconcile_state.v1"
 
@@ -204,7 +258,22 @@ func (s Store) SavePathState(state PathState) error {
 	if err := s.EnsureRoot(state.RootKey); err != nil {
 		return err
 	}
-	return writeJSONFile(s.pathStatePath(state.RootKey, state.PathKey), state, 0o600)
+	var before string
+	if s.inventory != nil {
+		var err error
+		before, err = s.inventoryShardSignature(state.RootKey, state.PathKey[:2])
+		if err != nil {
+			return err
+		}
+	}
+	err := writeJSONFile(s.pathStatePath(state.RootKey, state.PathKey), state, 0o600)
+	if err == nil && s.metrics != nil {
+		s.metrics.writes++
+	}
+	if err == nil {
+		err = s.updateInventoryAfterSave(state, before)
+	}
+	return err
 }
 
 func (s Store) LoadPathState(rootKey, relativePath string) (PathState, error) {
@@ -236,6 +305,9 @@ func (s Store) SavePathStateDurable(state PathState) error {
 
 func (s Store) LoadPathStateByKey(rootKey, pathKey string) (PathState, error) {
 	var state PathState
+	if s.metrics != nil {
+		s.metrics.reads++
+	}
 	err := readJSONFile(s.pathStatePath(rootKey, pathKey), &state)
 	return state, err
 }
@@ -257,6 +329,9 @@ func (s Store) ListPathStates(rootKey string, limit int) ([]PathState, error) {
 			return nil
 		}
 		var state PathState
+		if s.metrics != nil {
+			s.metrics.reads++
+		}
 		if err := readJSONFile(path, &state); err != nil {
 			return err
 		}
@@ -494,7 +569,48 @@ func (s Store) SaveFinding(finding Finding) error {
 	if err := s.EnsureRoot(finding.RootKey); err != nil {
 		return err
 	}
-	return writeJSONFile(filepath.Join(s.findingsDir(finding.RootKey), safeFileSegment(finding.FindingID)+".json"), finding, 0o600)
+	release, err := s.findingsLock(finding.RootKey)
+	if err != nil {
+		return err
+	}
+	defer release()
+	path := s.findingPath(finding.RootKey, finding.FindingID)
+	if finding.Status == FindingStatusOpen {
+		var previous Finding
+		if err := readJSONFile(path, &previous); err != nil && !IsNotExist(err) {
+			return err
+		}
+		if NormalizeFindingStatus(previous.Status) == FindingStatusIgnored {
+			return nil
+		}
+	}
+	if _, err := s.advanceFindingRevision(finding.RootKey); err != nil {
+		return err
+	}
+	return writeJSONFile(path, finding, 0o600)
+}
+
+func (s Store) findingPath(rootKey, id string) string {
+	return filepath.Join(s.findingsDir(rootKey), safeFileSegment(id)+".json")
+}
+
+func (s Store) findingsLock(rootKey string) (func() error, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return noderuntime.NewStore(s.DataDir).AcquireWorkerExecutionLock(ctx, "findings:"+normalizeRootKey(rootKey))
+}
+
+func (s Store) observeFinding(finding Finding) error {
+	if finding.FindingID == "" {
+		finding.FindingID = FindingID(normalizeRootKey(finding.RootKey), finding.Kind, finding.RelativePath)
+	}
+	if err := s.SaveFinding(finding); err != nil {
+		return err
+	}
+	if s.scanFindings != nil {
+		return s.scanFindings.Put([]byte(finding.FindingID), []byte{1})
+	}
+	return nil
 }
 
 func (s Store) ListFindings(rootKey string, limit int) ([]Finding, error) {
@@ -547,36 +663,11 @@ func (s Store) ResolveMissingFindings(rootKey string, active []Finding, resolved
 			activeIDs[id] = struct{}{}
 		}
 	}
-	findings, err := s.ListFindings(rootKey, 0)
-	if err != nil {
-		return 0, err
-	}
-	resolved := 0
-	for _, finding := range findings {
-		status := NormalizeFindingStatus(finding.Status)
-		if status == FindingStatusResolved || status == FindingStatusIgnored {
-			continue
-		}
-		id := strings.TrimSpace(finding.FindingID)
-		if id == "" && strings.TrimSpace(finding.Kind) != "" {
-			id = FindingID(rootKey, finding.Kind, finding.RelativePath)
-		}
-		if id == "" {
-			continue
-		}
-		if _, ok := activeIDs[id]; ok {
-			continue
-		}
-		finding.FindingID = id
-		finding.RootKey = rootKey
-		finding.Status = FindingStatusResolved
-		finding.LastSeenAt = resolvedAt
-		if err := s.SaveFinding(finding); err != nil {
-			return resolved, err
-		}
-		resolved++
-	}
-	return resolved, nil
+	_, resolved, err := s.collectFindings(rootKey, nil, resolvedAt, func(id string) bool {
+		_, ok := activeIDs[id]
+		return ok
+	})
+	return resolved, err
 }
 
 func NormalizeFindingStatus(status string) string {

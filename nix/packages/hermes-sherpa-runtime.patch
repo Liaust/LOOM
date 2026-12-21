@@ -1,6 +1,6 @@
 --- a/nix/python.nix
 +++ b/nix/python.nix
-@@ -124,6 +124,15 @@
+@@ -120,7 +120,16 @@
          };
        }
      else
@@ -17,3 +17,4 @@
 +      };
  
    pythonSet =
+     (callPackage pyproject-nix.build.packages {

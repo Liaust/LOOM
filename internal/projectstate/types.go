@@ -72,6 +72,7 @@ const (
 // records. SourceRevision is the registry binding revision; snapshot owners
 // allocate their own observation revision, including when content reverts.
 type ProjectDevelopmentState struct {
+	TruncatedFields  []string                     `json:"-"`
 	Archive          *ArchivedSourceContext       `json:"archive,omitempty"`
 	MissingDocuments []string                     `json:"missing_documents,omitempty"`
 	Posture          ProjectDevelopmentPosture    `json:"posture"`

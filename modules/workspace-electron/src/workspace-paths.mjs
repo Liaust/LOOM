@@ -113,7 +113,10 @@ export class WorkspacePaths {
       const expected = {kind, project, from, to,...(root!=='box'?{from_root:root,to_root:target_root}:{})};
       const candidate = {...expected,...binding,source: from, destination: to,from_root:root,to_root:target_root};
       await this.checks(candidate);
-      const {data} = await this.remote.api(route, binding, {method: 'POST', body: {action: 'plan', ...expected}});
+      const pathReview={...expected};
+      delete pathReview.project;
+      const request=kind==='relocate_project'?pathReview:expected;
+      const {data} = await this.remote.api(route, binding, {method: 'POST', body: {action: 'plan', ...request}});
       const review = this.validate(data, expected);
       if (!['planned', 'preview'].includes(review.state)) throw Error('Main did not return an unsubmitted workspace review.');
       const existing = this.notes.db.prepare('SELECT record FROM workspace_paths WHERE id=?').get(review.id);

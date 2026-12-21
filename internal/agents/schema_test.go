@@ -90,10 +90,3 @@ func TestValidateObjectJSONRejectsInvalidShapes(t *testing.T) {
 		})
 	}
 }
-
-func TestCapabilityToolNameIsModelSafe(t *testing.T) {
-	got := capabilityToolName("main@system.status.read")
-	if got != "cap_main_system_status_read" {
-		t.Fatalf("tool name = %q", got)
-	}
-}

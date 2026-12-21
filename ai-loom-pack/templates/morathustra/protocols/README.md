@@ -2,8 +2,10 @@
 
 Read the protocol relevant to the current task; none grants new authority.
 
-- `LOOM-ROUTING.md`: choose authoritative retrieval and action surfaces.
-- `PROVENANCE-AND-MEMORY.md`: keep qualified meaning and conversation separate.
+- `LOOM-ROUTING.md` preserves routing from the historical Morathustra release.
+  Use it to interpret a saved record from that release. Use the
+  shared `search-loom-docs` and `manage-loom-projects` skills for current
+  CLI commands.
 - `PROJECT-DELEGATION.md`: give project workers bounded, identity-neutral work.
 - `SESSION-RETRIEVAL.md`: retrieve relevant history without merging sessions.
 - `SKILL-CREATION-AND-PROMOTION.md`: preserve native and installed ownership.

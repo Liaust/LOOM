@@ -1,38 +1,17 @@
 # Application Data In Notes
 
-Read files from an existing same-project managed application allocation:
+Use `loom files application-data` to identify a permitted read-only view, or
+read through the native application owner. Keep indexing paused. Confirm
+coverage through the source and its access rules.
 
-```yaml
-resources:
-  papers:
-    kind: knowledge
-    knowledge:
-      application_data: {application: webdav, data: library, subpath: papers}
-      category: research
-```
+Earlier Notes bindings named the application, its managed data key, an
+optional subtree and a source category. Preserve the existing allocation and
+canonical path. The application owns writes and protection. Use its owner for
+an authorized binding change. A missing allocation or read permission
+requires reconciliation with that owner.
 
-`webdav` is an existing application resource and `library` is its declared data
-key with a managed `binding_ref`. Omit `subpath` for the entire allocation. Use
-this instead of `path`, not alongside it. Apply through ordinary project
-plan/apply/status; missing allocation is a prerequisite. Install the application
-first. A source change needs a new plan, not manual watcher configuration.
-
-The application retains write and backup ownership. Do not add knowledge
-`protection`, use cross-project references, arbitrary host paths or symlinks.
-Normal knowledge refresh/processing settings apply. The host must permit the
-node agent to read private application files; missing access needs an operator,
-not a chmod workaround.
-
-Withdrawal or project archive stops intake and current search/read access;
-retained versions are not deleted. Project-folder archives do not move external
-data or create archive custody for it. Re-enrollment requires current owner
-evidence. This does not implement a sync client or accept anything into Provenance.
-
-Keep automatic processing inexpensive with `processing: {ocr: off,
-image_descriptions: false, embeddings: false}` when appropriate. Later, request
-selected admitted versions through `loom notes enrich <knowledge-object-id>
---ocr --yes`, `--vision` (images only), or `--embeddings`. These are independent
-one-version requests, not a declaration change or an opt-in for future uploads.
-Folder selection uses `--folder [--recursive]`, a saved JSON preview and
-`--preview-file <file> --yes`; it covers only the reviewed admitted entries.
-Intake/preparation and host engine limits remain in force.
+Saved withdrawal or archive receipts describe the state of intake and
+retained versions. Folder archive custody excludes external application data.
+Keep its own protection and historical references. Inspect existing
+processing evidence with `loom notes pipelines inspect` and the exact
+reference returned by Notes.

@@ -78,7 +78,7 @@ func TestApplicationProvisionPlanReadOnlyAndReplay(t *testing.T) {
 
 func TestApplicationPublicEndpointProvisioning(t *testing.T) {
 	r, p, q := applicationProvisionFixture(t)
-	p.Provisioning.PublicEndpoints = &ApplicationPublicEndpointPolicy{Suffix: "apps.example.com", IngressIPv4: "192.0.2.1"}
+	p.Provisioning.PublicEndpoints = &ApplicationPublicEndpointPolicy{Suffix: "apps.example.com", IngressIPv4: "192.0.2.2"}
 	applicationPrerequisitesWrite(t, r.PolicyPath, p)
 	q.Endpoint = &ApplicationEndpointRequest{Hostname: "files.apps.example.com", BackendPort: 8088}
 	plan, err := r.PlanProvision(t.Context(), p.InstallerUID, q)

@@ -627,17 +627,6 @@ func buildHomeRecent(snapshot Snapshot) []HomeActivityItem {
 			TargetRef:  ScreenJobs,
 		})
 	}
-	if snapshot.Status.Events.Recent > 0 {
-		items = append(items, HomeActivityItem{
-			ID:         "events.recent",
-			Domain:     "Events",
-			Title:      "Direct events received",
-			Status:     "recent",
-			Detail:     fmt.Sprintf("%d received in the last 24h", snapshot.Status.Events.Recent),
-			TargetKind: "screen",
-			TargetRef:  ScreenAutomations,
-		})
-	}
 	if len(items) > 5 {
 		return items[:5]
 	}
@@ -861,8 +850,6 @@ func homeScreenHint(screen string) string {
 		return "jobs, indexes"
 	case ScreenNodes:
 		return "nodes, roots"
-	case ScreenCapabilities:
-		return "providers"
 	default:
 		return ""
 	}

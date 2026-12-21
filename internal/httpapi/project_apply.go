@@ -25,7 +25,7 @@ import (
 
 type ProjectDeclarationService interface {
 	Plan(context.Context, projectapply.Principal, pc.DeclarationPlanRequest) (pc.DeclarationPlan, error)
-	Apply(context.Context, projectapply.Principal, pc.DeclarationApplyRequest) (pc.DeclarationResult, error)
+	Resume(context.Context, projectapply.Principal, pc.DeclarationApplyRequest) (pc.DeclarationResult, error)
 	Operation(context.Context, projectapply.Principal, string) (pc.DeclarationResult, error)
 	Status(context.Context, projectapply.Principal, pc.DeclarationPlanRequest) (pc.DeclarationStatus, error)
 }
@@ -118,9 +118,6 @@ func validateDeclarationPlan(r pc.DeclarationPlanRequest) error {
 		}
 	}
 	if r.Effects != nil {
-		if _, selected := pc.ApplicationDeployResource(r.Effects); selected {
-			return nil
-		}
 		if len(r.Effects) == 0 {
 			return declarationFailure(pc.DeclarationInvalid, "effects_required")
 		}
@@ -129,6 +126,9 @@ func validateDeclarationPlan(r pc.DeclarationPlanRequest) error {
 		}
 		seen := map[pc.DeclarationEffect]bool{}
 		for _, x := range r.Effects {
+			if _, legacy := pc.ApplicationDeployResource([]pc.DeclarationEffect{x}); legacy {
+				return declarationFailure(pc.DeclarationUnsupported, "application_provisioning_retired")
+			}
 			if (x != pc.DeclarationReconcile && x != pc.DeclarationProjections) || seen[x] {
 				return declarationFailure(pc.DeclarationInvalid, "invalid_effects")
 			}
@@ -242,8 +242,12 @@ func (s Server) handleProjectDeclarationApply(w http.ResponseWriter, r *http.Req
 		return
 	}
 	cid, ctx := requestMeta(r)
-	result, err := s.services.ProjectDeclaration.Apply(ctx, p, input)
+	result, err := s.services.ProjectDeclaration.Resume(ctx, p, input)
 	var failure *projectapply.Failure
+	if errors.As(err, &failure) && failure.Cause == "project_registration_retired" {
+		s.retiredProjectWrite(w, r)
+		return
+	}
 	if errors.As(err, &failure) && pc.DeclarationWaitingForOwner(failure.Code, failure.Cause) && result.OperationID != "" {
 		response.WriteJSON(w, http.StatusAccepted, response.SuccessWithIdempotency(cid, input.IdempotencyKey, result))
 		return
@@ -297,11 +301,15 @@ func (s Server) handleProjectDeclarationStatus(w http.ResponseWriter, r *http.Re
 	query, err := declarationQueryValues(r)
 	invalidQuery := err != nil
 	for key, values := range query {
-		if len(values) != 1 || (key != "node_ref" && key != "conversion_preview") || values[0] == "" {
+		if len(values) != 1 || (key != "node_ref" && key != "conversion_preview" && key != "development") || values[0] == "" {
 			invalidQuery = true
 		}
 	}
 	if query.Has("conversion_preview") && query.Get("conversion_preview") != "true" && query.Get("conversion_preview") != "false" {
+		invalidQuery = true
+	}
+	fullDevelopment := query.Get("development") == "full"
+	if query.Has("development") && (!fullDevelopment || query.Get("conversion_preview") == "true") {
 		invalidQuery = true
 	}
 	if invalidQuery {
@@ -342,7 +350,7 @@ func (s Server) handleProjectDeclarationStatus(w http.ResponseWriter, r *http.Re
 		s.writeDeclarationError(w, r, err, nil, false)
 		return
 	}
-	s.attachProjectDevelopment(ctx, &result)
+	s.attachProjectDevelopment(ctx, &result, fullDevelopment)
 	response.WriteJSON(w, http.StatusOK, response.Success(cid, result))
 }
 func (s Server) writeDeclarationError(w http.ResponseWriter, r *http.Request, err error, result *pc.DeclarationResult, hideOperation bool, idempotencyKey ...string) {

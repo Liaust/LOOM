@@ -25,7 +25,6 @@ class TylerMailTest(unittest.TestCase):
         self.marker.write_text(json.dumps(dict(profile="tyler", box_key="company", retired=False)))
         self.marker.chmod(0o600)
         self.binding = dict(profile_marker=str(self.marker), private=str(self.root / "private"),
-                            priority_address="selected@example.test", display_name="Selected Sender",
                             environment=dict(HOME="/selected", PATH="/selected/bin"),
                             systemctl="/native/systemctl", unit="loom-tyler-proton-bridge.service")
 
@@ -117,7 +116,7 @@ class TylerMailTest(unittest.TestCase):
                     encryption=dict(type="start-tls"), auth=dict(type="password", cmd=secret))
         # The real wizard uses dotted keys, whose nested tomlkit replacement
         # differs from explicit [table] replacement. Preserve semantic values.
-        raw = ('[accounts.tyler]\nemail = "selected@example.test"\nbackend.type = "imap"\nbackend.login = "selected-user"\n'
+        raw = ('[accounts.tyler]\nbackend.type = "imap"\nbackend.login = "selected-user"\n'
                'backend.host = "127.0.0.1"\nbackend.port = 1143\nbackend.encryption.type = "start-tls"\n'
                'backend.auth.type = "password"\nbackend.auth.cmd = ' + json.dumps(secret) + '\n'
                'message.send.backend.type = "smtp"\nmessage.send.backend.host = "127.0.0.1"\n'
@@ -136,16 +135,6 @@ class TylerMailTest(unittest.TestCase):
         self.assertEqual(path.read_bytes(), after)
         self.assertIn("tls_certcheck on", (private / "msmtp.conf").read_text())
         self.assertNotIn("password ", (private / "msmtp.conf").read_text())
-        self.assertIn('from "selected@example.test"', (private / "msmtp.conf").read_text())
-
-    def test_sender_has_no_implicit_operator_identity(self):
-        self.assertEqual(mail_client.sender_identity(self.binding), ("selected@example.test", "Selected Sender"))
-        for extra in (dict(priority_address=""), dict(priority_address="bad\nfrom another@example.test"),
-                      dict(display_name=""), dict(display_name="bad\nname")):
-            with self.assertRaises(ValueError):
-                mail_client.sender_identity(dict(self.binding, **extra))
-        with self.assertRaises(ValueError):
-            mail_client.sender_identity({})
 
 
 class BridgeCertificateTest(unittest.TestCase):

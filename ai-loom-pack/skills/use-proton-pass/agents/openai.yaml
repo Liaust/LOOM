@@ -1,4 +1,4 @@
 interface:
   display_name: "Use Proton Pass"
-  short_description: "Use approved credentials without exposure"
-  default_prompt: "Use $use-proton-pass to plan this bounded credential use without exposing secret values."
+  short_description: "Use an existing approved Proton Pass item without exposure"
+  default_prompt: "Use $use-proton-pass only for an existing approved Proton Pass binding and a bounded command."

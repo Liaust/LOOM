@@ -9,7 +9,7 @@ import (
 )
 
 func TestSyncStatusRequiresNodeJSON(t *testing.T) {
-	stdout, stderr, err := executeRootCommand("--json", "sync", "status")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newSyncCommand), "--json", "sync", "status")
 	if err == nil {
 		t.Fatal("sync status without --node should return an error")
 	}

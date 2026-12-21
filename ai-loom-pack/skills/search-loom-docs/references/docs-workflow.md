@@ -5,8 +5,7 @@
 ```bash
 loom docs status
 loom docs search "<query>" --limit 10
-loom docs inspect "<title-or-path>"
-loom docs related "<title-or-path>"
+loom docs show "<title-or-path>"
 ```
 
 Use `--json` when stable fields are more useful than prose. In repository
@@ -17,8 +16,8 @@ Verify unfamiliar or conflicting command syntax separately; known supported
 commands need no repeated lookup:
 
 ```bash
-loom <command> --help
-loom <command> <subcommand> --help
+loom files --help
+loom notes search --help --json
 ```
 
 ## Interpreting Results
@@ -32,8 +31,8 @@ loom <command> <subcommand> --help
 
 ## Public Docs And Development Plans
 
-The packaged public corpus under `docs/` describes supported human-facing
-behavior. Repository planning under `.project/` controls feature work but is
+When installed, the matching public corpus describes supported human-facing
+behavior. If unavailable, use installed help and the owning source. Repository planning under `.project/` controls feature work but is
 not automatically a public promise. Material under `.project/archive/`
 explains historical rationale only.
 

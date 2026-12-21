@@ -7,25 +7,74 @@ import (
 	"strings"
 )
 
-// Keep the canonical identity and display path in the admission snapshot too.
+func (s *Service) recheckNotesFileIdentities(ctx context.Context, input NotesSearchInput, results []NotesSearchResult) error {
+	if len(results) == 0 {
+		return nil
+	}
+	tx, err := s.store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// This statement checks exact keys, including the custody view. Keep the
+	// bounded join order and reuse its plan across parameter sets. These
+	// settings end with this transaction.
+	if _, err := tx.ExecContext(ctx, `SET LOCAL join_collapse_limit = 1; SET LOCAL from_collapse_limit = 1; SET LOCAL plan_cache_mode = force_generic_plan`); err != nil {
+		return err
+	}
+	input.readTx = tx
+	if err := s.loadNotesFileIdentities(ctx, input, results); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Recheck only selected documents, their source paths and revisions before
+// exposing compact results. A withdrawal can arrive while ranking runs.
 func (s *Service) loadNotesFileIdentities(ctx context.Context, input NotesSearchInput, results []NotesSearchResult) error {
 	if len(results) == 0 {
 		return nil
 	}
-	ids := make([]string, 0, len(results))
-	for _, hit := range results {
-		ids = append(ids, hit.KnowledgeObjectID)
+	type reference struct {
+		Document  string `json:"document"`
+		Object    string `json:"object"`
+		Chunk     string `json:"chunk"`
+		Hash      string `json:"hash"`
+		Revision  string `json:"revision"`
+		Lifecycle string `json:"lifecycle"`
+		Path      string `json:"path"`
 	}
-	encoded, err := json.Marshal(ids)
+	wanted := make([]reference, 0, len(results))
+	for _, hit := range results {
+		wanted = append(wanted, reference{Document: hit.SearchDocumentID, Object: hit.KnowledgeObjectID, Chunk: hit.KnowledgeChunkID,
+			Hash: hit.Freshness.IndexedSourceHash, Revision: hit.Freshness.IndexedSourceRevision, Lifecycle: string(hit.SourceLifecycle), Path: hit.CanonicalPath})
+	}
+	encoded, err := json.Marshal(wanted)
 	if err != nil {
 		return err
 	}
-	rows, err := s.queryNotesSearch(ctx, input, notesSearchQuery{SQL: `SELECT ko.knowledge_object_id,COALESCE(ko.canonical_file_id,ko.knowledge_object_id),COALESCE(p.name,''),
-	 COALESCE(f.managed_source_path,CASE WHEN starts_with(r.source_path,'/') THEN rtrim(r.source_path,'/')||'/'||ko.relative_path ELSE ko.source_path END)
-	 FROM knowledge.knowledge_objects ko LEFT JOIN projects.projects p ON p.project_id=ko.project_id
-	 JOIN knowledge.notes_source_roots r USING(notes_source_root_id)
-	 LEFT JOIN files.file_metadata f ON f.object_id=ko.canonical_file_id
-	 WHERE ko.knowledge_object_id IN (SELECT jsonb_array_elements_text($1::jsonb))`, Args: []any{string(encoded)}})
+	args := []any{string(encoded)}
+	selection := notesSelectedRootSQL(input.boxSelection, "r", &args)
+	rows, err := s.queryNotesSearch(ctx, input, notesSearchQuery{SQL: `WITH exact_files AS MATERIALIZED (
+	 SELECT ko.*,wanted.document, wanted.hash, wanted.revision,COALESCE(p.name,'') AS project_name,
+	 COALESCE(` + notesFilePhysicalLocationSQL("r") + `,'') AS file_path
+	 FROM jsonb_to_recordset($1::jsonb) AS wanted(document text,object text,chunk text,hash text,revision text,lifecycle text,path text)
+	 JOIN search.search_documents sd ON sd.search_document_id=wanted.document
+	 JOIN knowledge.knowledge_objects ko ON ko.knowledge_object_id=wanted.object
+	 JOIN knowledge.notes_source_roots r ON r.notes_source_root_id=ko.notes_source_root_id
+	 LEFT JOIN knowledge.knowledge_chunks kc ON sd.source_kind='knowledge_chunk' AND kc.knowledge_chunk_id=wanted.chunk
+	 AND kc.knowledge_object_id=ko.knowledge_object_id AND kc.knowledge_chunk_id=sd.source_id AND kc.status IN ('created','indexed')
+	 LEFT JOIN knowledge.knowledge_object_versions v ON v.knowledge_object_version_id=kc.knowledge_object_version_id
+	 AND v.knowledge_object_id=ko.knowledge_object_id
+	 LEFT JOIN projects.projects p ON p.project_id=ko.project_id
+	 WHERE ((sd.source_kind='knowledge_object_metadata' AND sd.source_id=ko.knowledge_object_id) OR kc.knowledge_chunk_id IS NOT NULL)
+	 AND COALESCE(v.source_hash,ko.source_hash)=wanted.hash AND COALESCE(v.source_revision,ko.source_revision)=wanted.revision
+	 AND EXISTS (SELECT 1 FROM knowledge.notes_object_custody custody WHERE custody.knowledge_object_id=ko.knowledge_object_id
+	 AND custody.source_lifecycle=wanted.lifecycle AND COALESCE(custody.canonical_path,'')=wanted.path OFFSET 0)
+	 AND ` + selection + `
+	 ) SELECT ko.document,COALESCE(ko.canonical_file_id,ko.knowledge_object_id),ko.project_name,ko.file_path
+	 FROM exact_files ko WHERE ko.hash=` + notesLatestSourceSQL("ko", "source_hash") + ` AND ko.revision=` + notesLatestSourceSQL("ko", "source_revision") + `
+	 AND ` + notesObservedSourcePresentSQL("ko") + ` AND ` + visibleNotesCustodyObjectSQL("ko", false), Args: args})
 	if err != nil {
 		return err
 	}
@@ -44,7 +93,7 @@ func (s *Service) loadNotesFileIdentities(ctx context.Context, input NotesSearch
 		return err
 	}
 	for i := range results {
-		value := mapping[results[i].KnowledgeObjectID]
+		value := mapping[results[i].SearchDocumentID]
 		results[i].FileID, results[i].ProjectName, results[i].filePath = value.file, value.project, value.path
 	}
 	return nil

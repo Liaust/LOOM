@@ -1,175 +1,216 @@
-package nodeagent
+package nodeagent_test
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
-	"os"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
-	"loom.local/loom/internal/bootstrap"
 	"loom.local/loom/internal/capabilities"
-	"loom.local/loom/internal/db"
+	"loom.local/loom/internal/communication"
+	"loom.local/loom/internal/httpapi"
 	"loom.local/loom/internal/ids"
-	"loom.local/loom/internal/migrations"
+	"loom.local/loom/internal/localclient"
+	"loom.local/loom/internal/nodeagent"
 	"loom.local/loom/internal/nodes"
-	"loom.local/loom/internal/projectcontracts"
 	"loom.local/loom/internal/projects"
-	"loom.local/loom/internal/requestctx"
 	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/serviceregistry"
+	"loom.local/loom/internal/testpg"
+	"loom.local/loom/internal/testpg/legacyservice"
 )
 
-func TestServiceRegistryPersistedRemoteDispatchIntegration(t *testing.T) {
-	dbURL := strings.TrimSpace(os.Getenv("LOOM_SERVICE_REGISTRY_TEST_DB_URL"))
-	if dbURL == "" {
-		t.Skip("set LOOM_SERVICE_REGISTRY_TEST_DB_URL to a dedicated database for persisted service routing integration")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if _, err := migrations.Up(ctx, dbURL, serviceRegistryMigrationsDir(t)); err != nil {
-		t.Fatalf("migrate integration database: %v", err)
-	}
-	sqlDB, err := db.OpenSQL(ctx, dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sqlDB.Close()
-	if _, err := bootstrap.NewService(sqlDB).EnsureDevBootstrap(ctx); err != nil {
-		t.Fatal(err)
-	}
-	req, err := requestctx.ResolveBootstrap(ctx, sqlDB, "corr_service_registry_e2e")
-	if err != nil {
-		t.Fatal(err)
-	}
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
-	nodeKey := "service-e2e-" + suffix
-	nodeID := ids.NewNodeID()
-	if _, err := sqlDB.ExecContext(ctx, `
-		INSERT INTO nodes.nodes (node_id, node_key, display_name, node_kind, node_role, runtime_class, status, owner_actor_id, metadata)
-		VALUES ($1, $2, 'Service E2E node', 'workspace', 'worker', 'workspace-full', 'active', $3, '{"test":"service_registry"}'::jsonb)
-	`, nodeID, nodeKey, req.ActorID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `
-		INSERT INTO identity.actor_node_authorizations (authorization_id, actor_id, node_id, authorization_level, status, metadata)
-		VALUES ($1, $2, $3, 5, 'active', '{"test":"service_registry"}'::jsonb)
-	`, "auth_service_e2e_"+suffix, req.ActorID, nodeID); err != nil {
-		t.Fatal(err)
-	}
-	slug := "service-e2e-" + suffix
-	created, err := projects.NewService(sqlDB).CreateProject(ctx, req, projects.CreateInput{Name: "Service Registry E2E", Slug: slug, HomeNodeRef: "main", Metadata: json.RawMessage(`{"test":"service_registry"}`)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	project := created.Project.Project
-	unit := "local.loom.service-e2e-" + suffix
-	record, err := serviceregistry.NormalizeAndValidateAllowlistRecord(serviceregistry.AllowlistRecord{
-		SchemaVersion: serviceregistry.AllowlistSchemaV1, Key: "service-e2e-" + suffix, NodeKey: nodeKey,
-		Manager: serviceregistry.ManagerLaunchd, Unit: unit,
-		Operations:      []serviceregistry.Operation{serviceregistry.OperationStatus, serviceregistry.OperationStart, serviceregistry.OperationRestart},
-		LifecyclePolicy: "service_operations", Health: serviceregistry.AllowlistHealth{Kind: serviceregistry.HealthKindManager},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sourcePath, err := projectcontracts.KeyedProjectContractPath("services", "fixture")
-	if err != nil {
-		t.Fatal(err)
-	}
-	planInput := serviceregistry.ProjectRegistrationPlanInput{
-		ProviderKey: projectcontracts.ProjectServiceProviderKey(slug, "fixture"), ProjectSlug: slug, ScopeRef: project.ProjectScopeID,
-		Registration: serviceregistry.ProjectRegistrationInput{
-			ProjectID: project.ProjectID, ScopeKey: serviceregistry.ProjectRegistrationScopeKey(project.Slug), TargetNode: nodeKey,
-			SourcePath: sourcePath,
-			Service:    serviceregistry.ServiceIdentity{Key: "fixture", DisplayName: "Service E2E Fixture", Class: serviceregistry.ServiceClassProject},
-			Runtime:    serviceregistry.RuntimeProfileInput{Manager: serviceregistry.ManagerLaunchd, Unit: unit, ServiceClass: serviceregistry.ServiceClassProject, Operations: []serviceregistry.Operation{serviceregistry.OperationStatus, serviceregistry.OperationStart, serviceregistry.OperationRestart}, Health: serviceregistry.RuntimeHealth{Kind: serviceregistry.HealthKindManager}},
-		},
-	}
-	capabilityService := capabilities.NewService(sqlDB)
-	reconcile, err := serviceregistry.ReconcileProject(ctx, req, capabilityService, serviceregistry.StaticAllowlistResolver{Allowlist: serviceregistry.Allowlist{Records: []serviceregistry.AllowlistRecord{record}}}, slug, []serviceregistry.ProjectRegistrationPlanInput{planInput})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reconcile.Registrations) != 1 || len(reconcile.Registrations[0].Endpoints.Endpoints) != 3 {
-		t.Fatalf("registration did not persist endpoint intersection: %#v", reconcile)
-	}
-	provider := reconcile.Registrations[0].Provider
-	if _, err := capabilityService.UpsertProviderHealth(ctx, req, provider.ProviderID, capabilities.ProviderHealthInput{HealthStatus: capabilities.HealthStatusUnhealthy, AvailabilityStatus: capabilities.AvailabilityStatusUnavailable, Message: "process failed before recovery", DetailsJSON: json.RawMessage(`{"process_state":"failed"}`)}); err != nil {
-		t.Fatal(err)
-	}
-	target := provider.CompactAddress + ".service.status"
-	routingService := routing.NewService(sqlDB)
-	plan, err := routingService.PlanRoute(ctx, req, routing.CapabilityCallInput{Target: target, ScopeRef: project.ProjectScopeKey, Input: json.RawMessage(`{}`)})
-	if err != nil {
-		t.Fatalf("service-management health recovery route was blocked: %v", err)
-	}
-	outcome, err := routingService.Call(ctx, req, routing.CapabilityCallInput{Target: target, ScopeRef: project.ProjectScopeKey, Input: json.RawMessage(`{}`), Metadata: json.RawMessage(`{"test":"service_registry"}`)}, "service-e2e-"+suffix)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plan.RouteKind != routing.RouteKindRemote || outcome.DispatchMessageID == "" || outcome.Route.Status != routing.RouteStatusDispatched {
-		t.Fatalf("remote route outcome = %#v plan=%#v", outcome, plan)
-	}
-	var payloadJSON []byte
-	if err := sqlDB.QueryRowContext(ctx, `SELECT payload_json FROM communication.messages WHERE communication_message_id = $1`, outcome.DispatchMessageID).Scan(&payloadJSON); err != nil {
-		t.Fatal(err)
-	}
-	var dispatch routing.RemoteDispatchPayload
-	if err := json.Unmarshal(payloadJSON, &dispatch); err != nil {
-		t.Fatal(err)
-	}
-	if dispatch.CapabilityEndpointID != plan.CapabilityEndpointID || dispatch.RuntimeBinding == nil || dispatch.RuntimeBinding.RuntimeKind != capabilities.RuntimeKindServiceManager {
-		t.Fatalf("dispatch did not use persisted endpoint/runtime binding: %#v", dispatch)
-	}
-	var runtimeConfig struct {
-		AllowlistKey string `json:"allowlist_key"`
-		Operation    string `json:"operation"`
-	}
-	if err := json.Unmarshal(dispatch.RuntimeBinding.RuntimeConfigJSON, &runtimeConfig); err != nil || runtimeConfig.AllowlistKey != record.Key || runtimeConfig.Operation != string(serviceregistry.OperationStatus) {
-		t.Fatalf("runtime binding config = %s err=%v", dispatch.RuntimeBinding.RuntimeConfigJSON, err)
-	}
-	credential, err := nodes.NewService(sqlDB).IssueNodeCredential(ctx, req, nodes.IssueNodeCredentialInput{NodeRef: nodeKey, Reason: "service registry integration"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	completedAt := time.Now().UTC()
-	remoteResult, err := routingService.IngestRemoteResult(ctx, req, routing.RemoteResultInput{
-		NodeRef: nodeKey, CredentialToken: credential.CredentialToken,
-		Payload: routing.RemoteResultPayload{
-			RouteID: dispatch.RouteID, CapabilityCallID: dispatch.CapabilityCallID, NodeID: nodeID,
-			ProviderID: provider.ProviderID, ProviderAddress: provider.CompactAddress,
-			CapabilityEndpointID: dispatch.CapabilityEndpointID, CapabilityAddress: dispatch.CapabilityAddress,
-			Operation: "service.status", ExecutionStatus: routing.CapabilityCallStatusCompleted,
-			ResultJSON:     json.RawMessage(`{"operation":"status","success":true,"process_state":"running","message":"observed"}`),
-			ResultRefsJSON: json.RawMessage(`{}`), RuntimeMetadataJSON: json.RawMessage(`{"runtime":"service_manager"}`), CompletedAt: &completedAt,
-		},
-		Metadata: json.RawMessage(`{"test":"service_registry"}`),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if remoteResult.Status != routing.CapabilityCallStatusCompleted {
-		t.Fatalf("remote result = %#v", remoteResult)
-	}
-	inspection, err := capabilityService.InspectProvider(ctx, provider.ProviderID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if inspection.Health == nil || inspection.Health.HealthStatus != capabilities.HealthStatusOK || inspection.Health.AvailabilityStatus != capabilities.AvailabilityStatusAvailable || !strings.Contains(string(inspection.Health.DetailsJSON), `"process_state": "running"`) && !strings.Contains(string(inspection.Health.DetailsJSON), `"process_state":"running"`) {
-		t.Fatalf("manager observation was not persisted: %#v", inspection.Health)
+func TestRetiredServiceActionsKeepScopedObservationsAndPendingResultsPostgres(t *testing.T) {
+	for _, sameNode := range []bool{false, true} {
+		name := "remote"
+		if sameNode {
+			name = "same_node"
+		}
+		t.Run(name, func(t *testing.T) {
+			verifyRetiredServiceActions(t, sameNode)
+		})
 	}
 }
 
-func serviceRegistryMigrationsDir(t *testing.T) string {
+func verifyRetiredServiceActions(t *testing.T, sameNode bool) {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
+	db, req := testpg.New(t)
+	ctx := t.Context()
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, statement, args...); err != nil {
+			t.Fatal(err)
+		}
 	}
-	return filepath.Join(filepath.Dir(file), "..", "..", "migrations")
+	nodeID, nodeKey := req.OriginNodeID, req.OriginNodeKey
+	if !sameNode {
+		nodeID, nodeKey = ids.NewNodeID(), "service-fixture-node"
+		exec(`INSERT INTO nodes.nodes (node_id, node_key, display_name, node_kind, node_role, runtime_class, status, owner_actor_id)
+			VALUES ($1,$2,'Fixture node','workspace','worker','workspace-full','active',$3)`, nodeID, nodeKey, req.ActorID)
+	}
+	projectService := projects.NewService(db)
+	project, err := projectService.CreateProject(ctx, req, projects.CreateInput{Name: "Service fixture", Slug: "service-fixture", HomeNodeRef: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := projectService.CreateProject(ctx, req, projects.CreateInput{Name: "Other fixture", Slug: "other-fixture", HomeNodeRef: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := capabilities.NewService(db)
+	provider, err := cs.RegisterProvider(ctx, req, capabilities.RegisterProviderInput{
+		ProviderKey: "fixture", CompactAddress: nodeKey + "@fixture", DisplayName: "Retained service",
+		ProviderType: capabilities.ProviderTypeService, NodeRef: nodeID, ScopeRef: project.Project.Project.ProjectScopeID,
+		Status: capabilities.ProviderStatusActive, RuntimeProfileJSON: json.RawMessage(`{"manager":"systemd","unit":"fixture.service","operations":["status","restart"]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyservice.AddBindings(t, cs, req, provider, serviceregistry.AllowlistRecord{Key: "fixture"}, serviceregistry.OperationStatus, serviceregistry.OperationRestart)
+	rs := routing.NewService(db)
+	communicationService := communication.NewService(db)
+	server := httptest.NewServer(httpapi.NewServer(httpapi.Services{
+		DB: db, Routing: rs, Capabilities: cs, Communication: communicationService,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler())
+	t.Cleanup(server.Close)
+	api, err := localclient.NewHTTP(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for scope, want := range map[string]int{project.Project.Project.Slug: 1, other.Project.Project.Slug: 0} {
+		listed, err := api.ListServices(ctx, "service-read", serviceregistry.ServiceFilter{ProjectRef: scope})
+		if err != nil || len(listed.Data) != want {
+			t.Fatalf("project %s returned %d observations, want %d: %v", scope, len(listed.Data), want, err)
+		}
+	}
+	for _, operation := range []string{"status", "start", "stop", "restart", "logs"} {
+		response, err := server.Client().Post(server.URL+"/v1/services/"+provider.ProviderID+"/"+operation, "application/json", strings.NewReader(`{"confirmed":true}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil || response.StatusCode != http.StatusGone || !strings.Contains(string(body), "service_operation.retired") {
+			t.Fatalf("old %s returned %d: %s (%v)", operation, response.StatusCode, body, err)
+		}
+	}
+	for _, operation := range []string{"status", "restart"} {
+		target := provider.CompactAddress + ".service." + operation
+		_, err := rs.Call(ctx, req, routing.CapabilityCallInput{Target: target, ScopeRef: provider.ScopeID, RequestApproval: true}, "retired-service-"+operation)
+		if code, _, ok := routing.RuntimeFailureCode(err); !ok || code != "service_operation.retired" {
+			t.Fatalf("old %s route = %v", operation, err)
+		}
+	}
+	var routes, calls, messages int
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM routing.routes),
+		(SELECT count(*) FROM routing.capability_calls), (SELECT count(*) FROM communication.messages)`).Scan(&routes, &calls, &messages); err != nil || routes != 0 || calls != 0 || messages != 0 {
+		t.Fatalf("retired action created routes=%d calls=%d messages=%d err=%v", routes, calls, messages, err)
+	}
+	credential, err := nodes.NewService(db).IssueNodeCredential(ctx, req, nodes.IssueNodeCredentialInput{NodeRef: nodeID, Reason: "disposable fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := nodeagent.NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOldCall := func(operation string) routing.RemoteDispatchPayload {
+		t.Helper()
+		inspection, err := cs.InspectCapability(ctx, provider.CompactAddress+".service."+operation)
+		if err != nil || inspection.RuntimeBinding == nil {
+			t.Fatalf("load old endpoint: %v", err)
+		}
+		endpoint, binding := inspection.Endpoint, inspection.RuntimeBinding
+		routeID, callID := ids.NewRouteID(), ids.NewCapabilityCallID()
+		exec(`INSERT INTO routing.routes (route_id, route_key, correlation_id, actor_id, origin_node_id, origin_scope_id,
+			runtime_node_id, target_node_id, provider_id, capability_endpoint_id, route_kind, execution_mode, status)
+			VALUES ($1,$1,$2,$3,$4,$5,$6,$6,$7,$8,'remote','immediate','dispatched')`, routeID, req.CorrelationID, req.ActorID, req.OriginNodeID, provider.ScopeID, nodeID, provider.ProviderID, endpoint.CapabilityEndpointID)
+		exec(`INSERT INTO routing.capability_calls (capability_call_id, capability_call_key, route_id, correlation_id,
+			actor_id, origin_node_id, scope_id, target_node_id, provider_id, capability_endpoint_id, operation, execution_mode, status)
+			VALUES ($1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'immediate','dispatched')`, callID, routeID, req.CorrelationID, req.ActorID, req.OriginNodeID, provider.ScopeID, nodeID, provider.ProviderID, endpoint.CapabilityEndpointID, "capability:"+endpoint.CompactAddress)
+		return routing.RemoteDispatchPayload{
+			RouteID: routeID, CapabilityCallID: callID, TargetNodeID: nodeID, ProviderID: provider.ProviderID, ProviderAddress: provider.CompactAddress,
+			CapabilityEndpointID: endpoint.CapabilityEndpointID, CapabilityAddress: endpoint.CompactAddress, Operation: "capability:" + endpoint.CompactAddress,
+			RuntimeBinding: &routing.RuntimeBindingSnapshot{RuntimeKind: binding.RuntimeKind, RuntimeBindingID: binding.RuntimeBindingID,
+				Status: binding.Status, RuntimeConfigJSON: binding.RuntimeConfigJSON, SnapshotHash: "old-fixture"},
+		}
+	}
+	statusDispatch := seedOldCall("status")
+	now := time.Now().UTC()
+	observation := routing.RemoteResultInput{NodeRef: nodeID, CredentialToken: credential.CredentialToken,
+		IdempotencyKey: "capability.result." + nodeID + "." + statusDispatch.CapabilityCallID,
+		Payload: routing.RemoteResultPayload{RouteID: statusDispatch.RouteID, CapabilityCallID: statusDispatch.CapabilityCallID,
+			NodeID: nodeID, ProviderID: provider.ProviderID, CapabilityEndpointID: statusDispatch.CapabilityEndpointID,
+			ExecutionStatus: routing.CapabilityCallStatusCompleted, CompletedAt: &now,
+			ResultJSON: json.RawMessage(`{"operation":"status","success":true,"process_state":"running","message":"observed"}`)},
+	}
+	for name, mutate := range map[string]func(*routing.RemoteResultInput){
+		"credential": func(i *routing.RemoteResultInput) { i.CredentialToken = "invalid-fixture" },
+		"node":       func(i *routing.RemoteResultInput) { i.Payload.NodeID = "other" },
+		"provider":   func(i *routing.RemoteResultInput) { i.Payload.ProviderID = "other" },
+		"endpoint":   func(i *routing.RemoteResultInput) { i.Payload.CapabilityEndpointID = "other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := observation
+			mutate(&bad)
+			if _, err := node.CapabilityResult(ctx, "old-result", bad.IdempotencyKey, bad); err == nil {
+				t.Fatalf("accepted result from wrong %s", name)
+			}
+		})
+	}
+	accepted, err := node.CapabilityResult(ctx, "old-result", observation.IdempotencyKey, observation)
+	if err != nil || accepted.Data.Status != routing.CapabilityCallStatusCompleted {
+		t.Fatalf("original observation: status=%q err=%v", accepted.Data.Status, err)
+	}
+	replay, err := node.CapabilityResult(ctx, "old-result", observation.IdempotencyKey, observation)
+	if err != nil || !replay.Data.Idempotent || replay.Data.MessageID != accepted.Data.MessageID {
+		t.Fatalf("observation replay: %v", err)
+	}
+	conflict := observation
+	conflict.Payload.ResultJSON = json.RawMessage(`{"operation":"status","success":true,"process_state":"stopped"}`)
+	if _, err := node.CapabilityResult(ctx, "old-result", conflict.IdempotencyKey, conflict); err == nil {
+		t.Fatal("conflicting receipt changed the old observation")
+	}
+	read, err := api.GetService(ctx, "service-read", provider.ProviderID)
+	if err != nil || read.Data.ProcessState != serviceregistry.ProcessStateRunning || read.Data.LastObservedAt == nil || len(read.Data.Endpoints) != 2 {
+		t.Fatalf("retained observation did not reach service inspection: %+v, %v", read.Data.ServiceListItem, err)
+	}
+
+	restart := seedOldCall("restart")
+	messageID := ids.NewCommunicationMessageID()
+	raw, err := json.Marshal(restart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO communication.messages (communication_message_id, node_id, direction, kind, status, correlation_id,
+		route_id, capability_call_id, payload_json) VALUES ($1,$2,'main_to_node','capability.dispatch','available',$3,$4,$5,$6)`, messageID, nodeID, req.CorrelationID, restart.RouteID, restart.CapabilityCallID, raw)
+	root := t.TempDir()
+	store := nodeagent.Store{ConfigPath: filepath.Join(root, "config.json"), StatePath: filepath.Join(root, "state.json"), DataDir: filepath.Join(root, "data")}
+	if err := store.EnsureDataDirs(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveConfig(nodeagent.Config{MainURL: server.URL, NodeKey: nodeKey, DisplayName: "Service fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveState(nodeagent.State{NodeID: nodeID, CredentialToken: credential.CredentialToken}); err != nil {
+		t.Fatal(err)
+	}
+	poll := nodeagent.NewRootCommand()
+	poll.SetArgs([]string{"--config", store.ConfigPath, "--state", store.StatePath, "--data-dir", store.DataDir, "poll", "--once"})
+	if err := poll.ExecuteContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	result, err := rs.GetCapabilityCall(ctx, restart.CapabilityCallID)
+	if err != nil || result.Status != routing.CapabilityCallStatusFailed || result.ErrorCode == nil || *result.ErrorCode != "service_operation.retired" {
+		t.Fatalf("old restart did not reach terminal retirement: status=%q err=%v", result.Status, err)
+	}
+	var messageStatus string
+	if err := db.QueryRowContext(ctx, `SELECT status FROM communication.messages WHERE communication_message_id=$1`, messageID).Scan(&messageStatus); err != nil || messageStatus != communication.StatusAcked {
+		t.Fatalf("historical dispatch acknowledgment=%s err=%v", messageStatus, err)
+	}
 }

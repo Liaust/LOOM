@@ -52,9 +52,29 @@ func TestBoxSyncedHistoricalPassagePolicyPostgres(t *testing.T) {
 			if _, err := s.store.db.Exec(`UPDATE sync.replicas SET replicated_id=$1,storage_ref=$2 WHERE replica_id=$3`, version, hash, e.ReplicaID); err != nil {
 				t.Fatal(err)
 			}
-			// Even historical content is unavailable until current admission catches up.
-			if _, err := s.GetNotesPassage(t.Context(), citation); err != sql.ErrNoRows {
+			// A fresh current replica for the same source can bridge admission
+			// lag, but it must never make this old citation current or writable.
+			pending, err := s.GetNotesPassage(t.Context(), citation)
+			if err != nil || !pending.Historical || pending.Text != before.Text || pending.NotesPassageInput != citation || pending.ChunkHash != before.ChunkHash {
+				t.Fatalf("exact historical citation during refresh: %v historical=%t", err, pending.Historical)
+			}
+			if _, err := s.store.db.Exec(`UPDATE sync.replicas SET freshness_state='stale' WHERE replica_id=$1`, e.ReplicaID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.GetNotesPassage(t.Context(), citation); !errors.Is(err, sql.ErrNoRows) {
 				t.Fatalf("stale observation accessible: %v", err)
+			}
+			if _, err := s.store.db.Exec(`UPDATE sync.replicas SET freshness_state='fresh' WHERE replica_id=$1`, e.ReplicaID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.store.db.Exec(`UPDATE files.file_metadata SET index_policy='private_no_index' WHERE object_id=$1`, e.ObjectID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.GetNotesPassage(t.Context(), citation); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("privacy revoked before admission: %v", err)
+			}
+			if _, err := s.store.db.Exec(`UPDATE files.file_metadata SET index_policy='text_later' WHERE object_id=$1`, e.ObjectID); err != nil {
+				t.Fatal(err)
 			}
 			reconcileBoxSyncedFixture(t, s, roots)
 			advanceBoxSyncedFixture(t, s)

@@ -4,6 +4,15 @@ import path from 'node:path';
 export const locationFile='native-client/working-set-location.json';
 const absent=error=>{if(error.code!=='ENOENT')throw error;return null;};
 const identity=info=>`${info.dev}:${info.ino}`;
+
+// macOS can renumber a mounted volume after a restart. Only rebind the same
+// inode on the volume holding its existing journal, never a new directory.
+export async function matchesStoredRoot(saved,info,journal){
+  if(saved===identity(info))return true;
+  if(!journal||!/^\d+:\d+$/.test(saved)||saved.split(':')[1]!==String(info.ino))return false;
+  const anchor=await lstat(journal);
+  return anchor.isFile()&&anchor.dev===info.dev&&info.birthtimeMs>0&&info.birthtimeMs<=anchor.mtimeMs;
+}
 async function exactDirectory(root){
   const info=await lstat(root);
   if(!info.isDirectory()||info.isSymbolicLink()||await realpath(root)!==root)throw Error('Replica root must be a real directory, not a link.');
@@ -42,8 +51,9 @@ export async function relocateWorkingRoot(userData,destination,{home,move}){
     receipt={...receipt,state:'ready'};await persist(locator,receipt);
   }
   target=await exactDirectory(destination);
-  if(identity(target)!==receipt.identity)throw Error('The Main replica root was replaced. Pending edits remain in private state.');
+  if(!await matchesStoredRoot(receipt.identity,target,locator))throw Error('The Main replica root was replaced. Pending edits remain in private state.');
   if((await lstat(previous).catch(absent))?.isDirectory())throw Error('A second replica tree exists at the old root. No trees were merged.');
+  if(receipt.identity!==identity(target))await persist(locator,{...receipt,identity:identity(target)});
   // An old app must not silently recreate a second writable working-set tree.
   if(!await lstat(previous).catch(absent))await writeFile(previous,'Main replicas moved; see working-set-location.json.\n',{flag:'wx',mode:0o600});
   return destination;
@@ -56,6 +66,6 @@ export async function recoveryWorkingRoot(root,{mapped=true}={}){
   if(!receipt||!mapped)return path.join(root,'native-client/working-set');
   if(receipt.schema!=='loom.working_root.v1'||receipt.source_root!==root||receipt.state!=='ready'||!path.isAbsolute(receipt.path))throw Error('Replica root recovery handover is incomplete.');
   const actual=await exactDirectory(receipt.path);
-  if(identity(actual)!==receipt.identity)throw Error('Replica root recovery identity differs.');
+  if(!await matchesStoredRoot(receipt.identity,actual,path.join(root,locationFile)))throw Error('Replica root recovery identity differs.');
   return receipt.path;
 }

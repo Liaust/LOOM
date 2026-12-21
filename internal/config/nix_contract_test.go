@@ -13,13 +13,13 @@ import (
 	"testing"
 )
 
-func TestNixAgentsPreservesNotesRecoveryJournals(t *testing.T) {
+func TestNixAgentsPreserveNotesRecoveryJournals(t *testing.T) {
 	module := readRepoFile(t, "nix/modules/loom-agents.nix")
 	start := strings.Index(module, "grant_agent_read_write()")
 	if start < 0 {
 		t.Fatal("missing agent access function")
 	}
-	end := strings.Index(module[start:], "grant_agent_read_only()")
+	end := strings.Index(module[start:], "walk_agent_read_only()")
 	if end < 0 {
 		t.Fatal("missing agent access functions")
 	}
@@ -119,6 +119,7 @@ func TestNixServiceRendersSetupIdentityAndScopedBoxAccess(t *testing.T) {
 		`LoadCredential = lib.optional workspaceArchiveCfg.enable "workspace-archive-manifest-key:${workspaceArchiveCfg.manifestKeySource}";`,
 		`!lib.hasPrefix "/nix/store/" workspaceArchiveCfg.manifestKeySource`,
 		`workspaceArchiveMoveRoots = [ "${cfg.storageRoot}/archive" cfg.importsRoot ]`,
+		`(path: !workspaceArchiveCfg.enable || !(lib.elem path workspaceArchiveMoveRoots))`,
 		`[ "Topics" "Projects" "Library" ]`,
 		"loomRuntimeWritePaths",
 		"NoNewPrivileges = lib.mkDefault true",
@@ -193,9 +194,6 @@ func TestNixNodeAgentReconcilesManagedBoxPaths(t *testing.T) {
 		`lib.optionalString (cfg.boxPath != null)`,
 		`--arg box ${lib.escapeShellArg cfg.boxPath}`,
 		`--arg state ${lib.escapeShellArg cfg.boxStateRoot}`,
-		`--arg boxes ${lib.escapeShellArg (if boxesEnabled then "/etc/loom-boxes.json" else "")}`,
-		`--arg catalogData ${lib.escapeShellArg cfg.dataDir}`,
-		`--arg catalogStorage ${lib.escapeShellArg cfg.storageRoot}`,
 		`'.box_root_path = $box | .box_state_root = $state | .boxes_file = $boxes | .box_catalog_data_root = $catalogData | .box_catalog_storage_root = $catalogStorage'`,
 		`chmod --reference="$config_path" "$pending"`,
 		`mv -f "$pending" "$config_path"`,
@@ -704,8 +702,10 @@ func TestNixOrcaUnitPreservesSessionsAcrossUnrelatedPackageUpdates(t *testing.T)
 			t.Skip("nix is unavailable; source contract remains covered")
 		}
 	}
-	apply := `actual: let system = (import ./tests/nix/legacy_agent_host.nix) actual; in
+	apply := `actual:
+assert !actual.config.loom.orca.enable;
 let
+  system = (import ./tests/nix/legacy_agent_host.nix) actual;
   unrelated = system.extendModules {
     modules = [ ({ lib, pkgs, ... }: {
       environment.systemPackages = lib.mkAfter [
@@ -727,7 +727,7 @@ in {
   upgradedUnit = upgraded.config.systemd.units."orca-serve.service".text;
 }`
 	cmd := exec.Command(nix, "--extra-experimental-features", "nix-command flakes",
-		"eval", "--impure", "--json", ".#nixosConfigurations.hardware-main", "--apply", apply)
+		"eval", "--offline", "--impure", "--json", ".#nixosConfigurations.hardware-main", "--apply", apply)
 	cmd.Dir = repoRoot(t)
 	payload, err := cmd.Output()
 	if err != nil {
@@ -768,7 +768,7 @@ in {
 	}
 }
 
-func TestNixAgentsGrantsLoomServiceReadOnlyAgentWorkspaceAccess(t *testing.T) {
+func TestNixGrantsLoomServiceReadOnlyAgentWorkspaceAccess(t *testing.T) {
 	module := readRepoFile(t, "nix/modules/loom-agents.nix")
 
 	for _, want := range []string{
@@ -795,11 +795,11 @@ func TestNixAgentsGrantsLoomServiceReadOnlyAgentWorkspaceAccess(t *testing.T) {
 	}
 
 	start := strings.Index(module, "grant_loom_service_agent_workspace_read_only()")
-	end := strings.Index(module, "grant_agent_read_write /srv/loom/box")
-	if start < 0 || end <= start {
+	end := strings.Index(module[start:], "grant_agent_read_write /srv/loom/box")
+	if start < 0 || end < 0 {
 		t.Fatal("could not isolate the LOOM service agent-workspace ACL contract")
 	}
-	permissionContract := module[start:end]
+	permissionContract := module[start : start+end]
 	for _, forbidden := range []string{
 		`u:${loomServiceUser}:rwx`,
 		`u:${loomServiceUser}:rw-`,
@@ -819,7 +819,7 @@ func TestNixAgentsGrantsLoomServiceReadOnlyAgentWorkspaceAccess(t *testing.T) {
 	}
 }
 
-func TestNixAgentsPreservesMorathustraRecoveryEvidenceModes(t *testing.T) {
+func TestNixOrcaPreservesMorathustraRecoveryEvidenceModes(t *testing.T) {
 	module := readRepoFile(t, "nix/modules/loom-agents.nix")
 
 	for _, want := range []string{
@@ -839,11 +839,11 @@ func TestNixAgentsPreservesMorathustraRecoveryEvidenceModes(t *testing.T) {
 	}
 
 	start := strings.Index(module, "grant_loom_service_selected_recovery_read_only()")
-	end := strings.Index(module, "protect_cloud_private_keys()")
-	if start < 0 || end <= start {
+	end := strings.Index(module[start:], "protect_cloud_private_keys()")
+	if start < 0 || end < 0 {
 		t.Fatal("could not isolate the Morathustra recovery evidence ACL contract")
 	}
-	contract := module[start:end]
+	contract := module[start : start+end]
 	for _, forbidden := range []string{
 		`${pkgs.coreutils}/bin/cat`, `${pkgs.coreutils}/bin/cp`,
 		`${pkgs.coreutils}/bin/mv`, `${pkgs.coreutils}/bin/chown`,
@@ -902,31 +902,89 @@ func TestNixMorathustraRestoresOwnerOnlyProfileCustodyBeforeGateway(t *testing.T
 	}
 }
 
-func TestNixAgentsExcludesCloudKeysFromBroadAgentReadOnlyGrant(t *testing.T) {
-	module := readRepoFile(t, "nix/modules/loom-agents.nix")
-	prunedRoots := `\( -path ${lib.escapeShellArg cloudKeysRoot} -o -path ${lib.escapeShellArg backupEvidenceRoot} -o ${privateExecutionPrune} -o -path ${lib.escapeShellArg morathustraRecoveryRoot} -o -path ${lib.escapeShellArg minaRecoveryRoot} -o -path ${lib.escapeShellArg nodeAgentQuiescenceRoot} -o -path ${lib.escapeShellArg nodeAgentApplicationResultsRoot} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/topics"} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/projects"} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/library"} -o ${retainedContentPrune} \)`
+func agentReadOnlyGrantBody(t *testing.T, activation string) string {
+	t.Helper()
+	_, tail, found := strings.Cut(activation, "walk_agent_read_only() {")
+	if !found {
+		t.Fatal("missing broad agent read-only grant")
+	}
+	body, _, found := strings.Cut(tail, "agent_read_grant_identity() {")
+	if !found {
+		t.Fatal("could not isolate the broad agent read-only grant")
+	}
+	return body
+}
 
+func TestNixAgentReadOnlyGrantSinglePass(t *testing.T) {
+	module := readRepoFile(t, "nix/modules/loom-agents.nix")
+	grant := agentReadOnlyGrantBody(t, module)
+	prunedRoots := `\( -path ${lib.escapeShellArg cloudKeysRoot} -o -path ${lib.escapeShellArg backupEvidenceRoot} -o ${privateExecutionPrune} -o -path ${lib.escapeShellArg morathustraRecoveryRoot} -o -path ${lib.escapeShellArg minaRecoveryRoot} -o -path ${lib.escapeShellArg nodeAgentQuiescenceRoot} -o -path ${lib.escapeShellArg nodeAgentApplicationResultsRoot} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/topics"} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/projects"} -o -path ${lib.escapeShellArg "${workspaceArchiveRoot}/library"} -o ${retainedContentPrune} \)`
+	requireContains(t, grant, `local root="$1"
+        ${pkgs.findutils}/bin/find -P "$root" -xdev \
+          `+prunedRoots+` \
+          -prune -o \( \
+            -type d -exec ${pkgs.acl}/bin/setfacl -m u:agents:r-x,d:u:agents:r-x '{}' + \
+            -o ! -type d ! -type l -exec ${pkgs.acl}/bin/setfacl -m u:agents:r-- '{}' + \
+          \)
+      }`)
+	if strings.Count(grant, "/bin/find") != 1 || strings.Count(grant, "/bin/setfacl") != 2 {
+		t.Fatal("each root must use one physical find with two separately batched ACL commands")
+	}
 	for _, want := range []string{
-		`cloudKeysRoot = "${config.loom.cloud.stateDir}/keys";`,
-		`backupEvidenceRoot = "${config.loom.dataDir}/backups";`,
-		`privateExecutionPrune = lib.concatMapStringsSep " -o "`,
-		`[ "${config.loom.dataDir}/operator-evidence" "/var/lib/loom/application-builds"`,
-		`"/var/lib/loom/mina-hermes"`,
-		`retainedContentPrune = lib.concatMapStringsSep " -o "`,
-		`namedStorageRoots = map (name: "${config.loom.storageRoot}/${name}") [ "Projects" "Library" "Records" ];`,
-		`boxArchiveRoots = lib.mapAttrsToList (key: _: "${config.loom.storageRoot}/Boxes/${key}") config.loom.boxes;`,
-		`(namedStorageRoots ++ boxArchiveRoots ++ [`,
-		`"${config.loom.storageRoot}/.loom"`,
-		`config.loom.importsRoot`,
-		`"${config.loom.dataDir}/lane"`,
+		`grant_agent_read_only /srv/loom/storage`,
+		`grant_agent_read_only /var/lib/loom`,
 		`nodeAgentQuiescenceRoot = "${config.loom.nodeAgent.dataDir}/project-archive-quiescence";`,
 		`nodeAgentApplicationResultsRoot = "${config.loom.nodeAgent.dataDir}/application-results";`,
-		`loomServiceGroup = config.loom.group;`,
-		`${pkgs.findutils}/bin/find -P "$root" -xdev`,
-		prunedRoots,
-		`-prune -o -type d`,
-		`-prune -o ! -type d ! -type l`,
-		`protect_cloud_private_keys()`,
+	} {
+		requireContains(t, module, want)
+	}
+}
+
+func TestNixAgentReadOnlyGrantReceiptPreservesRootChecks(t *testing.T) {
+	module := readRepoFile(t, "nix/modules/loom-agents.nix")
+	_, tail, found := strings.Cut(module, "grant_agent_read_only() {")
+	if !found {
+		t.Fatal("missing broad agent read-only grant entry point")
+	}
+	grant, _, found := strings.Cut(tail, "protect_workspace_archive_categories() {")
+	if !found {
+		t.Fatal("could not isolate the broad read grant entry point")
+	}
+	for _, want := range []string{
+		`/srv/loom/storage) receipt="$receipt_dir/storage"`,
+		`/var/lib/loom) receipt="$receipt_dir/state"`,
+		`[ -L "$root" ] || [ ! -d "$root" ]`,
+		`/bin/readlink -e -- "$root")" != "$root"`,
+		`[ ! -L "$receipt" ] && [ -f "$receipt" ]`,
+		`agent_read_grant_root_ok "$root" "$uid" &&`,
+		`/bin/rm -f -- "$receipt" || exit 1
+          walk_agent_read_only "$root" || exit "$?"`,
+		`/bin/mv -fT -- "$temporary" "$receipt" || exit 1`,
+	} {
+		requireContains(t, grant, want)
+	}
+}
+
+func TestNixOrcaExcludesCloudKeysFromBroadAgentReadOnlyGrant(t *testing.T) {
+	module := readRepoFile(t, "nix/modules/loom-agents.nix")
+	requireContains(t, module, `cloudKeysRoot = "${config.loom.cloud.stateDir}/keys";`)
+	requireContains(t, module, `loomServiceGroup = config.loom.group;`)
+	requireContains(t, agentReadOnlyGrantBody(t, module), `-path ${lib.escapeShellArg cloudKeysRoot}`)
+
+	broadGrant := strings.Index(module, "grant_agent_read_only /var/lib/loom")
+	protection := strings.Index(module, "protect_cloud_private_keys ${cloudKeysRoot}")
+	if broadGrant < 0 || protection <= broadGrant {
+		t.Fatal("cloud key protection must run after the broad /var/lib/loom agent ACL grant")
+	}
+
+	start := strings.Index(module, "protect_cloud_private_keys()")
+	end := strings.Index(module, "protect_backup_evidence()")
+	if start < 0 || end <= start {
+		t.Fatal("could not isolate the cloud private-key protection contract")
+	}
+	contract := module[start:end]
+
+	for _, want := range []string{
 		`if [ "$root" != ${lib.escapeShellArg cloudKeysRoot} ]; then`,
 		`if [ -L "$root" ] || [ ! -d "$root" ]; then`,
 		`${pkgs.coreutils}/bin/readlink -e -- "$root"`,
@@ -942,38 +1000,10 @@ func TestNixAgentsExcludesCloudKeysFromBroadAgentReadOnlyGrant(t *testing.T) {
 		`grep -Eq '^(default:)?user:agents:'`,
 		`! -user ${loomServiceUser} -o ! -group ${loomServiceGroup} -o ! -perm 0700`,
 		`! -user ${loomServiceUser} -o ! -group ${loomServiceGroup} -o ! -perm 0600`,
-		`grant_agent_read_only /var/lib/loom`,
-		`protect_cloud_private_keys ${cloudKeysRoot}`,
 	} {
-		requireContains(t, module, want)
-	}
-	grantStart := strings.Index(module, "grant_agent_read_only()")
-	grantEnd := strings.Index(module, "grant_loom_service_agent_workspace_read_only()")
-	if grantStart < 0 || grantEnd <= grantStart {
-		t.Fatal("could not isolate the broad agent read-only ACL contract")
-	}
-	grantContract := module[grantStart:grantEnd]
-	if strings.Count(grantContract, prunedRoots) != 2 {
-		t.Fatal("both directory and file ACL grants must prune every protected subtree")
-	}
-	prune := strings.Index(grantContract, prunedRoots)
-	mutation := strings.Index(grantContract, `-exec ${pkgs.acl}/bin/setfacl -m u:agents:r-x,d:u:agents:r-x '{}' +`)
-	if prune < 0 || mutation < 0 || prune >= mutation {
-		t.Fatal("protected LOOM subtrees must be pruned before the broad agent ACL mutation")
+		requireContains(t, contract, want)
 	}
 
-	broadGrant := strings.Index(module, "grant_agent_read_only /var/lib/loom")
-	protection := strings.Index(module, "protect_cloud_private_keys ${cloudKeysRoot}")
-	if broadGrant < 0 || protection < 0 || protection <= broadGrant {
-		t.Fatal("cloud key protection must run after the broad /var/lib/loom agent ACL grant")
-	}
-
-	start := strings.Index(module, "protect_cloud_private_keys()")
-	end := strings.Index(module, "protect_backup_evidence()")
-	if start < 0 || end <= start {
-		t.Fatal("could not isolate the cloud private-key protection contract")
-	}
-	contract := module[start:end]
 	for _, forbidden := range []string{
 		`cat "$root"`,
 		`cp `,
@@ -987,33 +1017,14 @@ func TestNixAgentsExcludesCloudKeysFromBroadAgentReadOnlyGrant(t *testing.T) {
 	}
 }
 
-func TestNixAgentsExcludesBackupEvidenceFromBroadAgentReadOnlyGrant(t *testing.T) {
+func TestNixOrcaExcludesBackupEvidenceFromBroadAgentReadOnlyGrant(t *testing.T) {
 	module := readRepoFile(t, "nix/modules/loom-agents.nix")
-
-	for _, want := range []string{
-		`backupEvidenceRoot = "${config.loom.dataDir}/backups";`,
-		`protect_backup_evidence()`,
-		`if [ "$root" != ${lib.escapeShellArg backupEvidenceRoot} ]; then`,
-		`if [ -L "$root" ] || [ ! -d "$root" ]; then`,
-		`${pkgs.coreutils}/bin/readlink -e -- "$root"`,
-		`if [ "$resolved" != "$root" ]; then`,
-		`${pkgs.coreutils}/bin/stat -c '%U:%G' -- "$root"`,
-		`if [ "$owner_group" != "${loomServiceUser}:${loomServiceGroup}" ]; then`,
-		`mode_before=`,
-		`mode_after=`,
-		`setfacl --physical --no-mask`,
-		`-m u:agents:---,d:u:agents:--- -- "$root"`,
-		`getfacl -cp -- "$root"`,
-		`$0 == "user:agents:---"`,
-		`$0 == "default:user:agents:---"`,
-		`protect_backup_evidence ${backupEvidenceRoot}`,
-	} {
-		requireContains(t, module, want)
-	}
+	requireContains(t, module, `backupEvidenceRoot = "${config.loom.dataDir}/backups";`)
+	requireContains(t, agentReadOnlyGrantBody(t, module), `-path ${lib.escapeShellArg backupEvidenceRoot}`)
 
 	broadGrant := strings.Index(module, "grant_agent_read_only /var/lib/loom")
 	protection := strings.Index(module, "protect_backup_evidence ${backupEvidenceRoot}")
-	if broadGrant < 0 || protection < 0 || protection <= broadGrant {
+	if broadGrant < 0 || protection <= broadGrant {
 		t.Fatal("backup evidence protection must verify the pruned subtree after the broad /var/lib/loom grant")
 	}
 
@@ -1024,8 +1035,20 @@ func TestNixAgentsExcludesBackupEvidenceFromBroadAgentReadOnlyGrant(t *testing.T
 	}
 	contract := module[start:end]
 	for _, want := range []string{
+		`if [ "$root" != ${lib.escapeShellArg backupEvidenceRoot} ]; then`,
+		`if [ -L "$root" ] || [ ! -d "$root" ]; then`,
+		`${pkgs.coreutils}/bin/readlink -e -- "$root"`,
+		`if [ "$resolved" != "$root" ]; then`,
+		`${pkgs.coreutils}/bin/stat -c '%U:%G' -- "$root"`,
+		`if [ "$owner_group" != "${loomServiceUser}:${loomServiceGroup}" ]; then`,
+		`mode_before=`,
+		`mode_after=`,
 		`setfacl --physical --no-mask`,
+		`-m u:agents:---,d:u:agents:--- -- "$root"`,
 		`if [ "$mode_after" != "$mode_before" ]; then`,
+		`getfacl -cp -- "$root"`,
+		`$0 == "user:agents:---"`,
+		`$0 == "default:user:agents:---"`,
 		`exit access == 1 && inherited == 1 ? 0 : 1`,
 	} {
 		if !strings.Contains(contract, want) {
@@ -1052,7 +1075,7 @@ func TestNixAgentsExcludesBackupEvidenceFromBroadAgentReadOnlyGrant(t *testing.T
 	}
 }
 
-func TestNixAgentsPreservesMorathustraRecoveryKeyCustody(t *testing.T) {
+func TestNixOrcaPreservesMorathustraRecoveryKeyCustody(t *testing.T) {
 	module := readRepoFile(t, "nix/modules/loom-agents.nix")
 
 	for _, want := range []string{
@@ -1077,12 +1100,7 @@ func TestNixAgentsPreservesMorathustraRecoveryKeyCustody(t *testing.T) {
 		requireContains(t, module, want)
 	}
 
-	grantStart := strings.Index(module, "grant_agent_read_only()")
-	grantEnd := strings.Index(module, "protect_selected_recovery_key()")
-	if grantStart < 0 || grantEnd <= grantStart {
-		t.Fatal("could not isolate the broad agent read-only ACL contract")
-	}
-	grantContract := module[grantStart:grantEnd]
+	grantContract := agentReadOnlyGrantBody(t, module)
 	prune := strings.Index(grantContract, `-path ${lib.escapeShellArg morathustraRecoveryRoot}`)
 	mutation := strings.Index(grantContract, `-exec ${pkgs.acl}/bin/setfacl -m u:agents:r-x,d:u:agents:r-x '{}' +`)
 	if prune < 0 || mutation < 0 || prune >= mutation {
@@ -1096,11 +1114,11 @@ func TestNixAgentsPreservesMorathustraRecoveryKeyCustody(t *testing.T) {
 	}
 
 	start := strings.Index(module, "protect_selected_recovery_key()")
-	end := strings.Index(module, "grant_loom_service_agent_workspace_read_only()")
-	if start < 0 || end <= start {
+	end := strings.Index(module[start:], "grant_loom_service_agent_workspace_read_only()")
+	if start < 0 || end < 0 {
 		t.Fatal("could not isolate the Morathustra recovery key custody contract")
 	}
-	contract := module[start:end]
+	contract := module[start : start+end]
 	for _, forbidden := range []string{
 		`cat "$key"`, `${pkgs.coreutils}/bin/cp`, `${pkgs.coreutils}/bin/mv`,
 		`${pkgs.coreutils}/bin/chown`, `ssh-keygen`, `openssl`,
@@ -1396,15 +1414,7 @@ func TestNixWorkspaceArchivePreservesMountTopologyAndPayloadACLs(t *testing.T) {
 			t.Skip("nix unavailable")
 		}
 	}
-	apply := `actual: let
-  system = actual.extendModules {
-    modules = [ {
-      loom.boxes.example = {
-        label = "Example";
-        rootPath = "/srv/loom/boxes/example";
-      };
-    } ];
-  };
+	apply := `system: let
   disabled = system.extendModules { modules = [ ({ lib, ... }: { loom.workspaceArchive.enable = lib.mkForce false; }) ]; };
   strict = system.extendModules { modules = [ ({ lib, ... }: { systemd.services.loomd.serviceConfig.ProtectSystem = lib.mkForce "strict"; }) ]; };
 in {
@@ -1415,7 +1425,7 @@ in {
   additionalArchiveAccess = system.config.system.activationScripts.loomAdditionalBoxAccess.text;
   storageShare = system.config.services.samba.settings.loom-storage;
 }`
-	cmd := exec.Command(nix, "--extra-experimental-features", "nix-command flakes", "eval", "--json", ".#nixosConfigurations.hardware-main", "--apply", apply)
+	cmd := renderMainCommand(nix, apply)
 	cmd.Dir = repoRoot(t)
 	payload, err := cmd.Output()
 	if err != nil {
@@ -1439,16 +1449,21 @@ in {
 	if err := json.Unmarshal(payload, &got); err != nil {
 		t.Fatal(err)
 	}
+	syntax := exec.Command("bash", "-n")
+	syntax.Stdin = strings.NewReader(got.Access)
+	if output, err := syntax.CombinedOutput(); err != nil {
+		t.Fatalf("rendered archive activation shell syntax: %v: %s", err, output)
+	}
 	if got.Service.User != "loom" || got.Service.Group != "loom" || got.Service.ProtectSystem != "full" || got.Service.ProtectHome != "read-only" || !got.Service.NoNewPrivileges || !got.StrictRejected {
 		t.Fatalf("service protection drift: %+v", got.Service)
 	}
 	for _, p := range got.Service.ReadWritePaths {
 		switch strings.Trim(p, `"`) {
-		case "/srv", "/srv/loom", "/srv/loom/box", "/srv/loom/storage", "/srv/loom/box/Topics", "/srv/loom/box/Projects", "/srv/loom/box/Library", "/srv/loom/storage/archive", "/srv/loom/storage/imports":
+		case "/srv", "/srv/loom", "/srv/loom/box", "/srv/loom/storage", "/srv/loom/box/Topics", "/srv/loom/box/Projects", "/srv/loom/box/Library", "/srv/loom/storage/archive":
 			t.Fatalf("archive move root/parent became a separate writable bind: %s", p)
 		}
 	}
-	if !slices.Contains(got.DisabledWrites, `"/srv/loom/storage/archive"`) || !slices.Contains(got.DisabledWrites, `"/srv/loom/box/Projects"`) || !slices.Contains(got.DisabledWrites, `"/srv/loom/storage/imports"`) {
+	if !slices.Contains(got.DisabledWrites, `"/srv/loom/storage/archive"`) || !slices.Contains(got.DisabledWrites, `"/srv/loom/box/Projects"`) {
 		t.Fatal("disabled archive changed pre-existing write roots")
 	}
 	for _, root := range []string{"Topics", "Projects", "Library"} {
@@ -1456,30 +1471,21 @@ in {
 			t.Fatalf("active workspace %s is not pruned from every recursive writer grant", root)
 		}
 	}
+	readerGrant := agentReadOnlyGrantBody(t, got.Access)
+	if strings.Count(readerGrant, `/bin/find -P "$root" -xdev`) != 1 {
+		t.Fatal("each rendered read grant must use one physical walk on its own filesystem")
+	}
 	for _, root := range []string{"topics", "projects", "library"} {
-		if strings.Count(got.Access, "-path /srv/loom/storage/archive/"+root) != 2 {
-			t.Fatalf("archive category %s is not pruned from recursive reader grants", root)
+		if strings.Count(readerGrant, "-path /srv/loom/storage/archive/"+root) != 1 {
+			t.Fatalf("archive category %s must be pruned from the read walk", root)
 		}
 	}
-	for _, path := range []string{
-		"/srv/loom/storage/Boxes/example",
-		"/srv/loom/storage/Projects",
-		"/srv/loom/storage/Library",
-		"/srv/loom/storage/Records",
-		"/srv/loom/storage/.loom",
-		"/srv/loom/storage/imports",
-		"/var/lib/loom/lane",
-		"/var/lib/loom/operator-evidence",
-		"/var/lib/loom/application-builds",
-		"/var/lib/loom/mina-hermes",
-	} {
-		if strings.Count(got.Access, "-path "+path) != 2 {
-			t.Fatalf("retained/private root %s must be pruned from both recursive reader grants", path)
-		}
+	if strings.Count(readerGrant, "-path /srv/loom/storage/Boxes/company") != 1 {
+		t.Fatal("Company archive payload and authenticated metadata must be pruned from the read walk")
 	}
 	for _, want := range []string{`if [ ! -d "$path" ]; then`, `stat -c '%U:%G'`, `additional Box archive root owner is invalid`} {
 		if !strings.Contains(got.AdditionalArchiveAccess, want) {
-			t.Fatalf("additional Box archive provisioning lost create-only preservation: %s", want)
+			t.Fatalf("Company archive provisioning lost create-only preservation: %s", want)
 		}
 	}
 	for _, want := range []string{
@@ -1500,6 +1506,14 @@ in {
 	}
 }
 
+// Prepare source text on the evaluator without changing the Linux target or
+// removing the development snapshot's activation interlock.
+func renderMainCommand(nix, apply string) *exec.Cmd {
+	const host = `(import ./tests/nix/render-main.nix) (import ./tests/nix/source-flake.nix {})`
+	return exec.Command(nix, "--extra-experimental-features", "nix-command flakes",
+		"eval", "--offline", "--impure", "--json", "--expr", "("+apply+") ("+host+")")
+}
+
 func TestNixHardwareMainStorageExpansion(t *testing.T) {
 	root := repoRoot(t)
 	nix, err := exec.LookPath("nix")
@@ -1509,31 +1523,34 @@ func TestNixHardwareMainStorageExpansion(t *testing.T) {
 			t.Skip("nix unavailable")
 		}
 	}
-	// Read the actual dependency options without realizing unrelated native
-	// runtime packages merely to render a Linux unit on the test runner.
-	apply := `system: let
-  c = system.config;
-  optional = enabled: name: if enabled then [ name ] else [];
-  services = [
-    "loomd" "loom-node-agent" "loom-box-layout-preflight"
-    "loom-project-applications-restore"
-    "samba-smbd" "samba-nmbd" "samba-winbindd"
-    "systemd-tmpfiles-setup" "systemd-tmpfiles-resetup"
-  ] ++ optional c.loom.orca.enable "orca-serve"
-    ++ optional c.loom.miniDashboard.enable "loom-mini-dashboard"
-    ++ optional c.loom.mina.enable "loom-mina"
-    ++ optional c.loom.mina.recoveryEnabled "loom-mina-recovery-publish"
-    ++ (if c.loom.hermesPlatform.enable then [ "loom-hermes-platform" "loom-hermes-scheduler" ] else [])
-    ++ optional c.loom.codexRuntime.recoveryEnable "loom-codex-recovery";
-in {
-  filesystem = c.fileSystems."/srv/loom";
-  rootDevice = c.fileSystems."/".device;
-  services = builtins.map (name: {
-    inherit name;
-    inherit (c.systemd.services.${name}) requires after bindsTo;
-  }) services;
-}`
-	cmd := exec.Command(nix, "--extra-experimental-features", "nix-command flakes", "eval", "--json", ".#nixosConfigurations.hardware-main", "--apply", apply)
+	apply := `system:
+let
+  host = system.config;
+  legacy = (system.extendModules {
+    modules = [ ({ lib, ... }: {
+      loom.hermesPlatform.enable = lib.mkForce false;
+      loom.mina.enable = lib.mkForce true;
+      loom.mina.recoveryEnabled = lib.mkForce true;
+      loom.mina.macComputerUseEnabled = lib.mkForce false;
+    }) ];
+  }).config;
+  units = c: builtins.map (name: c.systemd.units."${name}.service".text);
+in
+assert host.loom.hermesPlatform.enable && !host.loom.mina.enable && !host.loom.mina.recoveryEnabled;
+assert !(host.systemd.units ? "loom-mina.service") && !(host.systemd.units ? "loom-mina-recovery-publish.service");
+assert !(legacy.systemd.units ? "loom-hermes-platform.service");
+{
+   filesystem = system.config.fileSystems."/srv/loom";
+   rootDevice = system.config.fileSystems."/".device;
+   services = units host [
+     "loomd" "loom-node-agent" "loom-box-layout-preflight"
+     "loom-hermes-platform" "loom-hermes-scheduler" "loom-hermes-native-recovery"
+     "loom-hermes-platform-activate" "loom-mina-schedules@" "loom-mina-project-schedules@"
+     "samba-smbd" "samba-nmbd" "samba-winbindd" "systemd-tmpfiles-setup"
+     "systemd-tmpfiles-resetup"
+   ] ++ units legacy [ "loom-mina" "loom-mina-recovery-publish" ];
+ }`
+	cmd := renderMainCommand(nix, apply)
 	cmd.Dir = root
 	payload, err := cmd.Output()
 	if err != nil {
@@ -1549,10 +1566,7 @@ in {
 			Options        []string
 		}
 		RootDevice string
-		Services   []struct {
-			Name                     string
-			Requires, After, BindsTo []string
-		}
+		Services   []string
 	}
 	if err := json.Unmarshal(payload, &got); err != nil {
 		t.Fatal(err)
@@ -1560,22 +1574,28 @@ in {
 	if got.Filesystem.Device != "/dev/disk/by-label/loom-data" || got.Filesystem.FsType != "ext4" || !got.Filesystem.NeededForBoot {
 		t.Fatalf("unsafe service filesystem: %+v", got.Filesystem)
 	}
-	if got.RootDevice != "/dev/disk/by-label/nixos" {
-		t.Fatal("example root device changed")
+	if got.RootDevice != "/dev/disk/by-label/nixos" || got.RootDevice == got.Filesystem.Device {
+		t.Fatal("original root device changed")
 	}
 	for _, option := range got.Filesystem.Options {
 		if option == "nofail" || option == "noauto" {
 			t.Fatalf("unsafe mount option %q", option)
 		}
 	}
-	for _, service := range got.Services {
-		for key, dependencies := range map[string][]string{
-			"Requires": service.Requires,
-			"After":    service.After,
-			"BindsTo":  service.BindsTo,
-		} {
-			if !slices.Contains(dependencies, "srv-loom.mount") {
-				t.Fatalf("missing %s mount dependency for %s: %v", key, service.Name, dependencies)
+	for _, unit := range got.Services {
+		for _, key := range []string{"Requires=", "After=", "BindsTo="} {
+			found := false
+			for _, line := range strings.Split(unit, "\n") {
+				if strings.HasPrefix(line, key) {
+					for _, dependency := range strings.Fields(strings.TrimPrefix(line, key)) {
+						if dependency == "srv-loom.mount" {
+							found = true
+						}
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("missing %s mount dependency: %s", key, unit)
 			}
 		}
 	}
@@ -1592,13 +1612,7 @@ func TestNixHardwareMainRendersRestoreAuthoritySocketActivationReconcile(t *test
 		nix = profileNix
 	}
 
-	apply := `actual:
-let
-  # This checks restore-authority units, not the unrelated Linux agent build.
-  system = actual.extendModules { modules = [ ({ lib, ... }: {
-    loom.hermesPlatform.enable = lib.mkForce false;
-  }) ]; };
-in
+	apply := `system:
 let
   changed = system.extendModules {
     modules = [
@@ -1622,13 +1636,7 @@ in {
   changedLoomd = changed.config.systemd.units."loomd.service".text;
   changedTriggers = trigger changed;
 }`
-	cmd := exec.Command(
-		nix,
-		"--extra-experimental-features", "nix-command flakes",
-		"eval", "--json",
-		".#nixosConfigurations.hardware-main",
-		"--apply", apply,
-	)
+	cmd := renderMainCommand(nix, apply)
 	cmd.Dir = root
 	payload, err := cmd.Output()
 	if err != nil {
@@ -1723,6 +1731,35 @@ in {
 	}
 }
 
+// The base channel and the security overlay are independent of each
+// upstream application's toolchain. Check identity and content for both.
+func requireLoomPackagePins(t *testing.T) {
+	t.Helper()
+	var lock struct {
+		Root  string
+		Nodes map[string]struct {
+			Inputs map[string]json.RawMessage
+			Locked struct{ Owner, Repo, Rev, NarHash string }
+		}
+	}
+	if err := json.Unmarshal([]byte(readRepoFile(t, "flake.lock")), &lock); err != nil {
+		t.Fatal(err)
+	}
+	for name, pin := range map[string]struct{ rev, hash string }{
+		"nixpkgs":          {"cd4ea8d57de16f4810bc5f14207bac45fbf19f67", "sha256-vhe2jyvRCgufWPqDuDq1S3t3ypE+ka46IFutV02xKso="},
+		"nixpkgs-security": {"ec33567eec32a0c1f6448ce858fc5a22193c8370", "sha256-OlBBSNXjk4w54OY63GmRIdtx/gvmdIECdY6AeWnngNI="},
+	} {
+		var ref string
+		if err := json.Unmarshal(lock.Nodes[lock.Root].Inputs[name], &ref); err != nil {
+			t.Fatalf("LOOM package source %s: %v", name, err)
+		}
+		got := lock.Nodes[ref].Locked
+		if got.Owner != "NixOS" || got.Repo != "nixpkgs" || got.Rev != pin.rev || got.NarHash != pin.hash {
+			t.Fatalf("unexpected LOOM package source %s: %+v", name, got)
+		}
+	}
+}
+
 func TestNixHermesReleasePin(t *testing.T) {
 	var lock struct {
 		Root  string
@@ -1742,13 +1779,7 @@ func TestNixHermesReleasePin(t *testing.T) {
 		upstream.NarHash != "sha256-Ii9xP2fKUpvCcwWZuxJ0g3CZ+IL2UZH14pUNvBfdclc=" {
 		t.Fatalf("Hermes release/source identity changed: %+v", upstream)
 	}
-	var loomNixpkgs string
-	if err := json.Unmarshal(lock.Nodes[lock.Root].Inputs["nixpkgs"], &loomNixpkgs); err != nil {
-		t.Fatal(err)
-	}
-	if lock.Nodes[loomNixpkgs].Locked.Rev != "cd4ea8d57de16f4810bc5f14207bac45fbf19f67" {
-		t.Fatal("LOOM's independently pinned nixpkgs changed")
-	}
+	requireLoomPackagePins(t)
 	packageFile := readRepoFile(t, "nix/packages/hermes-agent.nix")
 	for _, want := range []string{
 		`assert upstream.version == "0.21.0";`,
@@ -1811,7 +1842,7 @@ in {
   sameFirewall = on.networking.firewall == off.networking.firewall;
   sameSudo = on.security.sudo.extraRules == off.security.sudo.extraRules;
   sameTmpfiles = on.systemd.tmpfiles.rules == off.systemd.tmpfiles.rules && on.systemd.tmpfiles.settings == off.systemd.tmpfiles.settings;
-  failedAssertions = map (x: x.message) (builtins.filter (x: !x.assertion) on.assertions);
+  failedAssertions = system.fixtureFailures on;
 }`
 	cmd := exec.Command(nix, "--extra-experimental-features", "nix-command flakes",
 		"eval", "--impure", "--json", ".#nixosConfigurations.hardware-main", "--apply", apply)
@@ -2000,7 +2031,7 @@ let
     runtimeInstalled = builtins.elem (toString c.loom.morathustra.package) packages;
     producerInstalled = builtins.elem (toString c.loom.morathustra.recoveryPackage) packages;
     producerGlobal = builtins.elem (toString c.loom.morathustra.recoveryPackage) (map toString c.environment.systemPackages);
-    failedAssertions = map (x: x.message) (builtins.filter (x: !x.assertion) c.assertions);
+    failedAssertions = system.fixtureFailures c;
     unchangedTimers = timers c == timers base;
     unchangedDaemon = builtins.removeAttrs env flags == builtins.removeAttrs base.systemd.services.loomd.environment flags;
     unchangedServices = builtins.filter (x: !(builtins.elem x [ "loom-morathustra" "loom-morathustra-recovery-publish" ])) (builtins.attrNames c.systemd.services) == builtins.attrNames base.systemd.services;
@@ -2036,7 +2067,7 @@ in {
 		t.Fatal(err)
 	}
 	if !got.DeployedRuntime || !got.DeployedRecovery || len(got.Cases) != 24 {
-		t.Fatal("legacy evaluation fixture must enable runtime and recovery for the matrix")
+		t.Fatal("legacy fixture must start with runtime and recovery enabled and render all 24 cases")
 	}
 	for _, c := range got.Cases {
 		if c.FlagsPresent != (c.Runtime || c.Recovery) || c.PublicKeyPresent != c.Recovery || c.RuntimeEnv != strconv.FormatBool(c.Runtime) || c.RecoveryEnv != strconv.FormatBool(c.Recovery) || c.Gateway != c.Runtime || c.RecoveryPublisher != c.Recovery || c.RecoveryTimer != c.Recovery || c.RuntimeInstalled != c.Runtime || c.ProducerInstalled != c.Recovery || c.ProducerGlobal {

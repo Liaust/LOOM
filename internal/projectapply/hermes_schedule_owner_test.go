@@ -20,12 +20,16 @@ func TestUnrelatedHermesAvailabilityDoesNotBlockApplicationWork(t *testing.T) {
 	h := &unavailableHermesOwner{}
 	r := LocalResolver{Hermes: h}
 	x := localDeclaration{Analysis: pc.Analysis{Loaded: &pc.LoadedProject{Declaration: &pc.ProjectDeclaration{Resources: map[pc.ResourceKey]pc.ResourceDeclaration{"worker": {Kind: pc.DeclarationApplication}}}}}}
-	if err := r.readHermesSchedules(t.Context(), &x); err != nil || h.calls != 0 {
+	if err := r.readHermesAgents(t.Context(), &x); err != nil || h.calls != 0 {
 		t.Fatalf("unrelated owner was consulted: %v calls=%d", err, h.calls)
 	}
 	x.Analysis.Loaded.Declaration.Resources["review"] = pc.ResourceDeclaration{Kind: pc.DeclarationHermesSchedule, HermesSchedule: &pc.HermesScheduleDeclaration{Profile: "mina"}}
-	if err := r.readHermesSchedules(t.Context(), &x); err == nil || h.calls != 1 {
-		t.Fatal("a declared Hermes owner was silently skipped")
+	if err := r.readHermesAgents(t.Context(), &x); err != nil || h.calls != 0 {
+		t.Fatalf("retired timer consulted Hermes: %v calls=%d", err, h.calls)
+	}
+	x.Analysis.Loaded.Declaration.Resources["researcher"] = pc.ResourceDeclaration{Kind: pc.DeclarationAgent, Agent: &pc.AgentDeclaration{}}
+	if err := r.readHermesAgents(t.Context(), &x); err == nil || h.calls != 1 {
+		t.Fatal("declared agent lost native owner")
 	}
 }
 
@@ -88,28 +92,28 @@ func TestHermesReceiptReplayAfterCoordinatorCommit(t *testing.T) {
 	}
 }
 
-func TestHermesPlanNeverAddsLOOMTimer(t *testing.T) {
+func TestRetiredClock(t *testing.T) {
 	spec := &pc.HermesScheduleDeclaration{Profile: "mina", Prompt: "Read README.md", EveryMinutes: 60}
 	x := localDeclaration{Analysis: pc.Analysis{Loaded: &pc.LoadedProject{Declaration: &pc.ProjectDeclaration{Resources: map[pc.ResourceKey]pc.ResourceDeclaration{"review": {Kind: pc.DeclarationHermesSchedule, HermesSchedule: spec}}}}}, Target: pc.DeclarationTarget{ProjectID: "project_test", ProjectRoot: "/owned/project"}}
 	x.Input.Project.OwnerNode = "main"
 	r := LocalResolver{HermesSource: hs.Source{Host: "main", Profile: "mina", Revision: hs.NativeRevision}}
 	basis := pc.DeclarationPlanBasis{Bindings: map[pc.ResourceKey]pc.DeclarationBinding{"review": {Kind: pc.DeclarationHermesSchedule}}, Actions: []pc.DeclarationAction{{ID: "register_project:project"}}}
 	payloads := map[string]json.RawMessage{}
-	if err := r.appendHermesSchedules(x, &basis, payloads); err != nil {
+	if err := r.appendHermesAgents(x, &basis, payloads); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.appendSchedules(context.Background(), Principal{}, x, &basis, payloads); err != nil {
+	if len(basis.Actions) != 1 || len(payloads) != 0 {
+		t.Fatalf("retired timer generated an action: %+v", basis.Actions)
+	}
+	r.Hermes = &unavailableHermesOwner{}
+	p := hermesOwnerPayload{Source: r.HermesSource, ProjectID: x.Target.ProjectID, Resource: "review", Spec: &hs.ProjectSpec{Prompt: "Read README.md", Schedule: "1h", Status: "active"}}
+	raw, err := json.Marshal(p)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(basis.Actions) != 2 || basis.Actions[1].Owner != pc.DeclarationOwnerHermes {
-		t.Fatalf("wrong timer owner: %+v", basis.Actions)
-	}
-	var payload hermesOwnerPayload
-	if err := json.Unmarshal(payloads[basis.Actions[1].ID], &payload); err != nil {
-		t.Fatal(err)
-	}
-	if payload.Spec.Workdir != "/owned/project" || payload.Spec.Status != "paused" {
-		t.Fatalf("lost bound context/default pause: %+v", payload)
+	a := pc.DeclarationAction{Kind: pc.DeclarationReconcileHermesSchedule, Owner: pc.DeclarationOwnerHermes, Resource: "review", TargetRef: "project_test/review"}
+	if err := (HermesAgentOwner{Resolver: &r}).Validate(t.Context(), a, raw); err == nil {
+		t.Fatal("old native bridge action accepted")
 	}
 }
 

@@ -10,6 +10,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type applicationCredentialFixture struct {
@@ -107,6 +110,61 @@ func TestApplicationProtonPlanMaterializeReplay(t *testing.T) {
 	if _, err = r.Provision(t.Context(), p.InstallerUID, newPlan); err != nil || f.calls != 1 {
 		t.Fatal("data expansion changed credentials", err)
 	}
+}
+
+func TestCredentialReceiptAcrossDeviceRenumbering(t *testing.T) {
+	r, p, q, _ := applicationProtonFixture(t)
+	plan, err := r.PlanProvision(t.Context(), p.InstallerUID, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.Provision(t.Context(), p.InstallerUID, plan); err != nil {
+		t.Fatal(err)
+	}
+	g, err := r.resolveGrant(p, q.Owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := applicationCredentialIdentities(g, r.Store.OwnerUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ref = "fixture.auth"
+	saved := live[ref]
+	saved.Device++
+	applied := time.Now().Add(time.Second)
+	receipt := &ApplicationRuntimeReceipt{Owner: g.Owner, AppliedAt: &applied, Credentials: map[string]ApplicationCredentialIdentity{ref: saved}}
+	check := func(want bool) {
+		t.Helper()
+		receipt.Credentials[ref] = saved
+		if got := r.credentialsMatch(p, g, receipt, live); got != want || receipt.Credentials[ref] != saved {
+			t.Fatalf("match %v, want %v; historical receipt must stay immutable", got, want)
+		}
+	}
+	check(true)
+	// Even when the saved and supplied IDs agree, an unverified mount
+	// is not evidence that the file stayed on the same filesystem.
+	original := live[ref]
+	unverified := original
+	unverified.Filesystem = applicationFilesystemKey(unix.Statfs_t{})
+	live[ref], saved.Filesystem = unverified, unverified.Filesystem
+	check(false)
+	live[ref] = original
+	saved.Filesystem = "other"
+	check(false)
+	saved.Device = live[ref].Device
+	check(false)
+	saved.Device++
+	saved.Filesystem = ""
+	check(true)
+	saved.Inode++
+	check(false)
+	saved.Inode--
+	applied = time.Unix(1, 0)
+	check(false)
+	applied = time.Now().Add(time.Second)
+	p.Provisioning.Proton.CredentialRoot += "-different"
+	check(false)
 }
 
 func TestApplicationProtonFailureIsPrivateAndResumable(t *testing.T) {

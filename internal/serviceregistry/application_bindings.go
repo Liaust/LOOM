@@ -285,12 +285,13 @@ func applicationDropIn(grant ApplicationGrant, m ApplicationManifest, descriptor
 
 // Identity and policy revision only. Credential contents are never read here.
 type ApplicationCredentialIdentity struct {
-	Revision string `json:"revision"`
-	Device   uint64 `json:"device"`
-	Inode    uint64 `json:"inode"`
-	UID      uint32 `json:"uid"`
-	Mode     uint32 `json:"mode"`
-	Size     int64  `json:"size"`
+	Revision   string `json:"revision"`
+	Filesystem string `json:"filesystem,omitempty"`
+	Device     uint64 `json:"device"`
+	Inode      uint64 `json:"inode"`
+	UID        uint32 `json:"uid"`
+	Mode       uint32 `json:"mode"`
+	Size       int64  `json:"size"`
 }
 
 func applicationCredentialIdentities(grant ApplicationGrant, uid uint32) (map[string]ApplicationCredentialIdentity, error) {
@@ -300,10 +301,65 @@ func applicationCredentialIdentities(grant ApplicationGrant, uid uint32) (map[st
 	out := map[string]ApplicationCredentialIdentity{}
 	for ref, p := range grant.Credentials {
 		var st unix.Stat_t
-		if unix.Lstat(p.Path, &st) != nil {
+		fs, err := applicationFilesystem(p.Path)
+		if err != nil || unix.Lstat(p.Path, &st) != nil {
 			return nil, applicationError("credential.unavailable")
 		}
-		out[ref] = ApplicationCredentialIdentity{Revision: p.Revision, Device: uint64(st.Dev), Inode: st.Ino, UID: st.Uid, Mode: uint32(st.Mode), Size: st.Size}
+		out[ref] = ApplicationCredentialIdentity{Revision: p.Revision, Filesystem: fs, Device: uint64(st.Dev), Inode: st.Ino, UID: st.Uid, Mode: uint32(st.Mode), Size: st.Size}
 	}
 	return out, nil
+}
+
+// Linux may renumber block devices across boots. Compare the filesystem and
+// inode, never treating a matching device number as proof of filesystem identity.
+func (r ApplicationRuntime) credentialsMatch(policy ApplicationHostPolicy, grant ApplicationGrant, prior *ApplicationRuntimeReceipt, live map[string]ApplicationCredentialIdentity) bool {
+	if prior == nil || len(prior.Credentials) != len(live) || len(live) != len(grant.Credentials) {
+		return false
+	}
+	for ref, current := range live {
+		saved, ok := prior.Credentials[ref]
+		if !ok || current.Filesystem == "" {
+			return false
+		}
+		if saved.Device != current.Device && !current.verifiesRenumbering(grant.Credentials[ref].Path) {
+			return false
+		}
+		if saved.Filesystem == "" {
+			if saved.Device != current.Device && !r.legacyCredentialOnStateFilesystem(policy, grant, ref, prior, current) {
+				return false
+			}
+			saved.Filesystem = current.Filesystem
+		}
+		saved.Device = current.Device
+		if saved != current {
+			return false
+		}
+	}
+	return true
+}
+
+// A filesystem type alone cannot distinguish two mounts that omit their ID.
+func (id ApplicationCredentialIdentity) verifiesRenumbering(path string) bool {
+	var fs unix.Statfs_t
+	return unix.Statfs(path, &fs) == nil && fs.Fsid != (unix.Statfs_t{}).Fsid &&
+		applicationFilesystemKey(fs) == id.Filesystem
+}
+
+// Old receipts have no filesystem ID. Only the helper's original managed
+// credential, unchanged since apply and on the journal's own filesystem, can
+// survive legacy device renumbering. Do not rebind arbitrary external paths.
+func (r ApplicationRuntime) legacyCredentialOnStateFilesystem(policy ApplicationHostPolicy, grant ApplicationGrant, ref string, prior *ApplicationRuntimeReceipt, current ApplicationCredentialIdentity) bool {
+	if policy.Provisioning == nil || policy.Provisioning.Proton == nil || prior.AppliedAt == nil || prior.Owner != grant.Owner {
+		return false
+	}
+	root := policy.Provisioning.Proton.CredentialRoot
+	path := grant.Credentials[ref].Path
+	if path != filepath.Join(root, grant.Owner.Instance()+"-"+applicationCredentialName(ref)) {
+		return false
+	}
+	fs, err := applicationFilesystem(r.Store.Root)
+	var state, file unix.Stat_t
+	return err == nil && fs == current.Filesystem && unix.Lstat(r.Store.Root, &state) == nil &&
+		unix.Lstat(path, &file) == nil && file.Dev == state.Dev && uint64(file.Dev) == current.Device &&
+		file.Ino == current.Inode && file.Ctim.Sec > 0 && !time.Unix(file.Ctim.Unix()).After(*prior.AppliedAt)
 }

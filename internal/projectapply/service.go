@@ -19,6 +19,16 @@ func sortEffects(x []pc.DeclarationEffect) { sort.Slice(x, func(i, j int) bool {
 func sortStrings(x []string)               { sort.Strings(x) }
 
 func (s *Service) Apply(ctx context.Context, p Principal, r pc.DeclarationApplyRequest) (pc.DeclarationResult, error) {
+	return s.apply(ctx, p, r, false)
+}
+
+// Resume replays an exact operation in the declaration journal. It cannot
+// turn an old review or a new idempotency key into a declaration operation.
+func (s *Service) Resume(ctx context.Context, p Principal, r pc.DeclarationApplyRequest) (pc.DeclarationResult, error) {
+	return s.apply(ctx, p, r, true)
+}
+
+func (s *Service) apply(ctx context.Context, p Principal, r pc.DeclarationApplyRequest, resumeOnly bool) (pc.DeclarationResult, error) {
 	if e := s.config(true); e != nil {
 		return pc.DeclarationResult{}, e
 	}
@@ -40,6 +50,9 @@ func (s *Service) Apply(ctx context.Context, p Principal, r pc.DeclarationApplyR
 		if e != nil {
 			return pc.DeclarationResult{}, e
 		}
+	}
+	if id == "" && resumeOnly {
+		return pc.DeclarationResult{}, fail(pc.DeclarationUnsupported, "project_registration_retired")
 	}
 	if id != "" {
 		o, e := loadOperation(ctx, s.db, id)
@@ -125,6 +138,10 @@ func (s *Service) Apply(ctx context.Context, p Principal, r pc.DeclarationApplyR
 }
 
 func (s *Service) run(ctx context.Context, l *projectLock, p Principal, o *operation) (pc.DeclarationResult, error) {
+	if retiredApplicationPlan(o.Resolution.Plan.Basis) {
+		// Keep the journal intact, including receipts for other owners in this operation.
+		return pc.DeclarationResult{}, fail(pc.DeclarationUnsupported, "application_provisioning_retired")
+	}
 	if e := safeResolution(s, ctx, p, o); e != nil {
 		return s.stop(ctx, l, p, o, e)
 	}
@@ -540,7 +557,7 @@ func (s *Service) pending(ctx context.Context, l *projectLock, p Principal, o *o
 	}
 	// CauseCode is an explicitly supplied stable owner code, not an error string.
 	// Only an owner-qualified lexical code can augment the core outcome cause.
-	if causePattern.MatchString(obs.CauseCode) && (strings.HasPrefix(obs.CauseCode, string(a.Owner)+".") || (a.Owner == pc.DeclarationOwnerApplication && strings.HasPrefix(obs.CauseCode, "application."))) {
+	if causePattern.MatchString(obs.CauseCode) && strings.HasPrefix(obs.CauseCode, string(a.Owner)+".") {
 		cause = obs.CauseCode
 	}
 	ar := *o.Actions[a.ID]
@@ -578,7 +595,10 @@ func (s *Service) Operation(ctx context.Context, p Principal, id string) (pc.Dec
 		return pc.DeclarationResult{}, e
 	}
 	r := result(o)
-	if e = s.checkCurrent(ctx, p, o.Resolution, allReceipts(o)); e != nil {
+	if retiredApplicationPlan(o.Resolution.Plan.Basis) {
+		// Historical installer receipts say nothing about the native service now.
+		r.Readiness.Applied = pc.DeclarationFact{State: pc.DeclarationUnknown}
+	} else if e = s.checkCurrent(ctx, p, o.Resolution, allReceipts(o)); e != nil {
 		r.Readiness.Applied.State = pc.DeclarationUnknown
 		r.Errors = append(r.Errors, publicError(e, o, ""))
 	}
@@ -614,15 +634,7 @@ func (s *Service) Status(ctx context.Context, p Principal, req pc.DeclarationPla
 			}
 			notApplicable := pc.DeclarationFact{State: pc.DeclarationNotApplicable}
 			unknown := pc.DeclarationFact{State: pc.DeclarationUnknown}
-			workState := ""
-			if s.db != nil {
-				project, err := projects.NewService(s.db).ResolveProjectRef(ctx, target.ProjectID)
-				if err != nil {
-					return pc.DeclarationStatus{}, safeError(err, pc.DeclarationTargetUnavailable, "project_metadata_unavailable")
-				}
-				workState = projects.ProjectWorkState(project.Metadata)
-			}
-			return pc.DeclarationStatus{SchemaVersion: pc.DeclarationStatusSchemaV05, Lifecycle: "archived", WorkState: workState, Target: *target,
+			return pc.DeclarationStatus{SchemaVersion: pc.DeclarationStatusSchemaV05, Lifecycle: "archived", Target: *target,
 				Resources: map[pc.ResourceKey]pc.DeclarationResourceStatus{}, Errors: []pc.DeclarationError{},
 				Readiness:  pc.DeclarationReadiness{Desired: notApplicable, Queued: notApplicable, Applied: notApplicable, Processing: notApplicable, Healthy: notApplicable, Protected: unknown, Verified: unknown},
 				ObservedAt: time.Now().UTC().Format(time.RFC3339Nano)}, nil
@@ -656,7 +668,26 @@ func (s *Service) Status(ctx context.Context, p Principal, req pc.DeclarationPla
 func (s *Service) resourceStatus(ctx context.Context, x Resolution) pc.DeclarationStatus {
 	status := pc.DeclarationStatus{SchemaVersion: pc.DeclarationStatusSchemaV05, Target: x.Plan.Basis.Target, Revision: x.Plan.PlanID, Resources: map[pc.ResourceKey]pc.DeclarationResourceStatus{}, Readiness: readiness(x.Plan.PlanID), Errors: []pc.DeclarationError{}, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 	for key, b := range x.Plan.Basis.Bindings {
-		status.Resources[key] = pc.DeclarationResourceStatus{Binding: b, Readiness: readiness(x.Plan.PlanID), Errors: []pc.DeclarationError{}}
+		facts := readiness(x.Plan.PlanID)
+		if b.Kind == pc.DeclarationApplication {
+			for _, fact := range statusFacts(&facts)[1:] {
+				*fact = pc.DeclarationFact{State: pc.DeclarationNotApplicable}
+			}
+		}
+		status.Resources[key] = pc.DeclarationResourceStatus{Binding: b, Readiness: facts, Errors: []pc.DeclarationError{}}
+	}
+	if resolver, ok := s.resolver.(*LocalResolver); ok {
+		for key, reading := range x.applicationBackups {
+			resource := status.Resources[key]
+			protected, err := resolver.applicationProtection(ctx, x.Plan.Basis.Target, key, reading)
+			resource.Readiness.Protected = protected
+			if err != nil {
+				issue := publicError(err, nil, "")
+				issue.Resource = key
+				resource.Errors = append(resource.Errors, issue)
+			}
+			status.Resources[key] = resource
+		}
 	}
 	for _, action := range x.Plan.Basis.Actions {
 		if action.Kind != pc.DeclarationRegisterProject || action.Owner != pc.DeclarationOwnerProjects {
@@ -666,9 +697,7 @@ func (s *Service) resourceStatus(ctx context.Context, x Resolution) pc.Declarati
 		if json.Unmarshal(x.Payloads[action.ID], &registration) != nil || registration.Project.ID != status.Target.ProjectID || registration.ProjectRoot != status.Target.ProjectRoot {
 			continue
 		}
-		if pc.ValidProjectWorkState(registration.Project.WorkState) {
-			status.WorkState = registration.Project.WorkState
-		}
+
 		for _, member := range registration.Repositories {
 			key := pc.ResourceKey(member.Key)
 			resource, exists := status.Resources[key]

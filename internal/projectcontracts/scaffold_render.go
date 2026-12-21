@@ -144,7 +144,7 @@ func RenderAddProjectFacets(w io.Writer, result AddProjectFacetsResult) {
 	if len(result.AddedFacets) > 0 {
 		for _, facet := range result.AddedFacets {
 			switch facet {
-			case "scripts", "workflows", "connectors", "modules", "schedules", "direct_events":
+			case "scripts", "workflows", "connectors", "modules", "direct_events":
 				fmt.Fprintf(w, "  loom project activate %s --facet %s --project-root %s\n", result.Slug, facet, result.ProjectRoot)
 			}
 		}

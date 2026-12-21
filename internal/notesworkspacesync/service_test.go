@@ -147,6 +147,16 @@ func (m *sourceStore) SaveOperation(_ context.Context, v notesworkspace.Operatio
 }
 func (m *sourceStore) SaveRecovery(context.Context, notesworkspace.Recovery) error { return nil }
 
+func (m *sourceStore) FileOperationBusy(_ context.Context, fileID string) (bool, error) {
+	for _, operation := range m.ops {
+		if operation.File.ID == fileID && (operation.State == notesworkspace.Pending ||
+			(operation.State == notesworkspace.Held && operation.Journal != "")) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (m *sourceStore) FileAt(_ context.Context, collection, key string) (notesworkspace.File, error) {
 	for _, f := range m.files {
 		if !f.Deleted && f.CollectionID == collection && f.PathKey == key {

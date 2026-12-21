@@ -60,7 +60,6 @@ func TestHomeNavigationScreensFollowRenderedGroupOrder(t *testing.T) {
 		ScreenAutomations,
 		ScreenJobs,
 		ScreenNodes,
-		ScreenCapabilities,
 		ScreenBackground,
 		ScreenDatabase,
 	}

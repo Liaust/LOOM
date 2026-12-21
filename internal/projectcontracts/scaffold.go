@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"text/template"
@@ -135,6 +136,7 @@ type scaffoldData struct {
 	RepositoryMembers []RepoMemberSpec
 	Preset            string
 	Facets            []string
+	PresetDirectories []string
 	FacetList         string
 	ProjectProvider   string
 	ExampleCapability string
@@ -201,7 +203,7 @@ func ScaffoldProject(options ScaffoldOptions) (ScaffoldResult, error) {
 		Directories:       []ScaffoldDirectoryResult{},
 		Files:             make([]ScaffoldFileResult, 0, len(files)),
 	}
-	directories := scaffoldDirectories(data.Facets)
+	directories := scaffoldDirectories(slices.Concat(data.Facets, data.PresetDirectories))
 
 	if options.DryRun {
 		for _, directory := range directories {
@@ -361,8 +363,10 @@ func normalizeScaffoldOptions(options ScaffoldOptions) (ScaffoldOptions, scaffol
 	}
 	options.Preset = preset.Name
 	facets := append([]string{}, preset.Facets...)
+	presetDirectories := preset.directories
 	if len(options.Facets) > 0 {
 		facets = append([]string{}, options.Facets...)
+		presetDirectories = nil
 	}
 	normalizedFacets, err := NormalizeFacetList(facets)
 	if err != nil {
@@ -379,6 +383,7 @@ func normalizeScaffoldOptions(options ScaffoldOptions) (ScaffoldOptions, scaffol
 		RepositoryMembers: append([]RepoMemberSpec{}, options.RepositoryMembers...),
 		Preset:            options.Preset,
 		Facets:            normalizedFacets,
+		PresetDirectories: presetDirectories,
 		FacetList:         strings.Join(normalizedFacets, ", "),
 		ProjectProvider:   options.OwnerNode + "@" + options.Slug,
 		ExampleCapability: options.OwnerNode + "@" + options.Slug + ".hello_world",
@@ -688,74 +693,6 @@ func appendFacetFiles(files *[]scaffoldFile, data scaffoldData, facet string) er
 	switch facet {
 	case "notes":
 		return addRendered(".loom/contracts/notes.yaml", "notes_contract", notesContractTemplate, 0o644)
-	case "scripts":
-		if err := addRendered("scripts/hello_world/README.md", "script_readme", scriptPackageReadmeTemplate, 0o644); err != nil {
-			return err
-		}
-		if err := add("scripts/hello_world/examples/input.example.json", "script_example", "{\n  \"message\": \"hello\"\n}", 0o644); err != nil {
-			return err
-		}
-		if err := add("scripts/hello_world/run.sh", "script_entrypoint", scriptRunTemplate, 0o755); err != nil {
-			return err
-		}
-		if err := add("scripts/hello_world/loom.script.yaml", "script_manifest", scriptManifestTemplate, 0o644); err != nil {
-			return err
-		}
-		return add("scripts/hello_world/loom.exposure.yaml", "script_exposure", scriptExposureTemplate, 0o644)
-	case "workflows":
-		if err := add("workflows/example_workflow/examples/input.example.json", "workflow_example", "{\n  \"message\": \"hello\"\n}", 0o644); err != nil {
-			return err
-		}
-		if err := addRendered("workflows/example_workflow/README.md", "workflow_readme", workflowReadmeTemplate, 0o644); err != nil {
-			return err
-		}
-		if err := add("workflows/example_workflow/run.sh", "workflow_entrypoint", workflowRunTemplate, 0o755); err != nil {
-			return err
-		}
-		return addRendered("workflows/example_workflow/loom.workflow.yaml", "workflow_contract", workflowContractTemplate, 0o644)
-	case "connectors":
-		if err := addRendered("connectors/example_connector/README.md", "connector_readme", connectorReadmeTemplate, 0o644); err != nil {
-			return err
-		}
-		if err := add("connectors/example_connector/capabilities/ping.yaml", "connector_capability", connectorCapabilityTemplate, 0o644); err != nil {
-			return err
-		}
-		if err := addRendered("connectors/example_connector/scripts/ping/README.md", "connector_script_readme", connectorScriptReadmeTemplate, 0o644); err != nil {
-			return err
-		}
-		if err := add("connectors/example_connector/scripts/ping/loom.script.yaml", "connector_script_manifest", connectorScriptManifestTemplate, 0o644); err != nil {
-			return err
-		}
-		if err := add("connectors/example_connector/scripts/ping/run.sh", "connector_script", connectorPingTemplate, 0o755); err != nil {
-			return err
-		}
-		if err := add("connectors/example_connector/examples/input.example.json", "connector_example", "{\n  \"message\": \"ping\"\n}", 0o644); err != nil {
-			return err
-		}
-		return add("connectors/example_connector/loom.connector.yaml", "connector_contract", connectorContractTemplate, 0o644)
-	case "schedules":
-		if err := add("schedules/example_schedule/input.example.json", "schedule_input", "{\n  \"message\": \"scheduled run\"\n}", 0o644); err != nil {
-			return err
-		}
-		return addRendered("schedules/example_schedule/loom.schedule.yaml", "schedule_contract", scheduleContractTemplate, 0o644)
-	case "direct_events":
-		if err := add("direct_events/example_event/examples/payload.json", "direct_event_example", "{\n  \"id\": \"example-1\",\n  \"message\": \"hello\"\n}", 0o644); err != nil {
-			return err
-		}
-		if err := add("direct_events/example_event/examples/expected_mapped_input.json", "direct_event_example", "{\n  \"message\": \"hello\"\n}", 0o644); err != nil {
-			return err
-		}
-		return addRendered("direct_events/example_event/loom.direct_event.yaml", "direct_event_contract", directEventContractTemplate, 0o644)
-	case "modules":
-		if err := addRendered("modules/example_module/README.md", "module_readme", moduleReadmeTemplate, 0o644); err != nil {
-			return err
-		}
-		if err := addRendered("modules/example_module/module.json", "module_manifest", moduleManifestTemplate, 0o644); err != nil {
-			return err
-		}
-		return addRendered("modules/example_module/loom.module_project.yaml", "module_project_contract", moduleProjectContractTemplate, 0o644)
-	case "services":
-		return addRendered(".loom/contracts/services/example.yaml", "service_contract", serviceRegistrationContractTemplate, 0o644)
 	case "sync_policy", "backup_policy", "worker_policy":
 		return appendPolicyFiles(files, data)
 	case "repos":

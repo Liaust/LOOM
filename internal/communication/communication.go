@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/nodes"
 	"loom.local/loom/internal/requestctx"
@@ -227,36 +226,17 @@ func enqueueMessageTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, n
 		INSERT INTO communication.messages (
 			communication_message_id, node_id, direction, kind, status,
 			idempotency_key, correlation_id, route_id, capability_call_id,
-			payload_json, payload_hash, metadata, expires_at
+			payload_json, payload_hash, metadata, expires_at,
+			queued_by_actor_id, queued_from_node_id, request_scope_id
 		)
 		VALUES ($1, $2, 'main_to_node', $3, 'available',
 		        nullif($4, ''), nullif($5, ''), nullif($6, ''), nullif($7, ''),
-		        $8, $9, $10, $11)
+		        $8, $9, $10, $11, $12, $13, nullif($14, ''))
 		RETURNING `+messageColumns()+`
 	`, ids.NewCommunicationMessageID(), nodeID, input.Kind, input.IdempotencyKey,
 		req.CorrelationID, input.RouteID, input.CapabilityCallID, input.PayloadJSON,
-		payloadHash, input.Metadata, input.ExpiresAt))
+		payloadHash, input.Metadata, input.ExpiresAt, req.ActorID, req.OriginNodeID, req.ScopeID))
 	if err != nil {
-		return Message{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeCommunicationMessageCreated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    req.ScopeID,
-		TargetKind: "communication_message",
-		TargetID:   message.CommunicationMessageID,
-		Status:     message.Status,
-		Result:     "created",
-		Payload: map[string]any{
-			"communication_message_id": message.CommunicationMessageID,
-			"node_id":                  message.NodeID,
-			"direction":                message.Direction,
-			"kind":                     message.Kind,
-			"status":                   message.Status,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
 		return Message{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_notify('loom_node_delivery',$1)`, nodeID); err != nil {
@@ -390,27 +370,6 @@ func (s Service) Poll(ctx context.Context, req requestctx.Context, input PollInp
 	if err := rows.Err(); err != nil {
 		return PollResult{}, err
 	}
-	for _, message := range messages {
-		if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  events.TypeCommunicationMessageClaimed,
-			EventLevel: "node_activity",
-			Request:    req,
-			ScopeID:    req.ScopeID,
-			TargetKind: "communication_message",
-			TargetID:   message.CommunicationMessageID,
-			Status:     message.Status,
-			Result:     "delivered",
-			Payload: map[string]any{
-				"communication_message_id": message.CommunicationMessageID,
-				"node_id":                  message.NodeID,
-				"kind":                     message.Kind,
-				"attempt_count":            message.AttemptCount,
-			},
-			VisibilityClass: "internal",
-		}); err != nil {
-			return PollResult{}, err
-		}
-	}
 	var remaining int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*)
@@ -524,31 +483,6 @@ func (s Service) Ack(ctx context.Context, req requestctx.Context, input AckInput
 		RETURNING `+messageColumns()+`
 	`, message.CommunicationMessageID, nextStatus, input.ResultJSON, input.ErrorJSON))
 	if err != nil {
-		return AckResult{}, err
-	}
-	eventType := events.TypeCommunicationMessageAcked
-	eventResult := "acked"
-	if nextStatus != StatusAcked {
-		eventType = events.TypeCommunicationMessageFailed
-		eventResult = nextStatus
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  eventType,
-		EventLevel: "node_activity",
-		Request:    req,
-		ScopeID:    req.ScopeID,
-		TargetKind: "communication_message",
-		TargetID:   message.CommunicationMessageID,
-		Status:     message.Status,
-		Result:     eventResult,
-		Payload: map[string]any{
-			"communication_message_id": message.CommunicationMessageID,
-			"communication_ack_id":     ack.CommunicationAckID,
-			"node_id":                  message.NodeID,
-			"ack_status":               ack.AckStatus,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
 		return AckResult{}, err
 	}
 	if err := tx.Commit(); err != nil {

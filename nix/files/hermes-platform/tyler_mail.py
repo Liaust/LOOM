@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 from tyler_mail_tls import certificate, prepare_certificate
-from tyler_mail_client import check_clients, prepare_sender, sender_identity
+from tyler_mail_client import check_clients, prepare_sender
 
 
 def check_profile(binding):
@@ -84,7 +84,6 @@ def check_client(binding):
 
 
 def configure(binding):
-    address, display_name = sender_identity(binding)
     if not sys.stdin.isatty():
         raise ValueError("configure mail in your own terminal; never send a password through an agent")
     config = Path(binding["environment"]["XDG_CONFIG_HOME"]) / "himalaya/config.toml"
@@ -101,9 +100,7 @@ def configure(binding):
         raise ValueError("mail credential already exists; preserve it and request review")
     control(binding, "is-active", capture_output=True)
     cert = prepare_certificate(binding, control, environment(binding))
-    username = input("Bridge IMAP username from info: ").strip()
-    if not username:
-        raise ValueError("explicit Bridge username required")
+    username = input("Bridge IMAP username from info [company@example.invalid]: ").strip() or "company@example.invalid"
     if len(username) > 256 or any(ord(char) < 32 for char in username):
         raise ValueError("invalid Bridge username")
     password = getpass.getpass("Local Bridge password from info (NOT your Proton password): ")
@@ -120,7 +117,7 @@ def configure(binding):
                    input=password + "\n", text=True, env=environment(binding), check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     secret = shlex.join([binding["pass"], "show", "loom-tyler-proton-client"])
-    text = ('[accounts.tyler]\nemail = ' + json.dumps(address) + '\ndisplay-name = ' + json.dumps(display_name) + '\ndefault = true\n'
+    text = ('[accounts.tyler]\nemail = "company@example.invalid"\ndisplay-name = "Example Operator"\ndefault = true\n'
             'backend.type = "imap"\nbackend.host = "127.0.0.1"\nbackend.port = 1143\n'
             'backend.encryption.type = "start-tls"\nbackend.auth.type = "password"\n'
             'backend.login = ' + json.dumps(username) + '\nbackend.auth.cmd = ' + json.dumps(secret) + '\n'

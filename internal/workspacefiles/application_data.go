@@ -35,9 +35,12 @@ func (s *Service) applicationReadScope(ctx context.Context, q sr.ApplicationBrow
 	selection, scoped := boxregistry.FromContext(ctx)
 	scope := applicationProjectScope{restricted: scoped}
 	if !scoped {
+		if native, ok := s.Applications.(*sr.NativeApplicationBrowse); ok {
+			scope.boxes = native.BrowseBoxBindings()
+		}
 		return q, scope, nil
 	}
-	if s.ApplicationProjectBoxes == nil {
+	if _, native := s.Applications.(*sr.NativeApplicationBrowse); !native && s.ApplicationProjectBoxes == nil {
 		return q, scope, ErrApplicationBoxOwnership
 	}
 	if q.Ref != "" {
@@ -50,14 +53,12 @@ func (s *Service) applicationReadScope(ctx context.Context, q sr.ApplicationBrow
 		}
 		q.ProjectID = projectID
 	}
-	var requested []string
 	if q.ProjectID != "" {
 		if ids.Validate(ids.ProjectPrefix, q.ProjectID) != nil {
 			return q, scope, ErrInvalidPath
 		}
-		requested = []string{q.ProjectID}
 	}
-	current, err := s.ApplicationProjectBoxes(ctx, requested)
+	current, err := s.applicationBoxBindings(ctx, q.ProjectID)
 	if err != nil {
 		return q, scope, err
 	}
@@ -93,13 +94,49 @@ func (s *Service) applicationReadScope(ctx context.Context, q sr.ApplicationBrow
 	return q, scope, nil
 }
 
+func (s *Service) applicationBoxBindings(ctx context.Context, project string) (map[string]string, error) {
+	var requested []string
+	if project != "" {
+		requested = []string{project}
+	}
+	native, ok := s.Applications.(*sr.NativeApplicationBrowse)
+	if !ok {
+		if s.ApplicationProjectBoxes == nil {
+			return nil, ErrApplicationBoxOwnership
+		}
+		return s.ApplicationProjectBoxes(ctx, requested)
+	}
+	bindings := native.BrowseBoxBindings()
+	legacy := []string{}
+	for id, box := range bindings {
+		if project != "" && id != project {
+			delete(bindings, id)
+		} else if box == "" {
+			legacy = append(legacy, id)
+		}
+	}
+	if len(legacy) == 0 {
+		return bindings, nil
+	}
+	if s.ApplicationProjectBoxes == nil {
+		return nil, ErrApplicationBoxOwnership
+	}
+	sort.Strings(legacy)
+	current, err := s.ApplicationProjectBoxes(ctx, legacy)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range legacy {
+		bindings[id] = current[id]
+	}
+	return bindings, nil
+}
+
 func (scope applicationProjectScope) root(v sr.ApplicationBrowseRoot) (Root, error) {
 	root := rootFromApplication(v)
-	if scope.restricted {
-		root.BoxID = scope.boxes[v.ProjectID]
-		if root.BoxID == "" {
-			return Root{}, ErrApplicationBoxOwnership
-		}
+	root.BoxID = scope.boxes[v.ProjectID]
+	if scope.restricted && root.BoxID == "" {
+		return Root{}, ErrApplicationBoxOwnership
 	}
 	return root, nil
 }
@@ -322,7 +359,7 @@ func (s *Service) listApplication(ctx context.Context, in ListInput) (Page, erro
 	}
 	page := Page{Root: in.Root, Path: in.Path, Entries: []Entry{}, Order: "filesystem"}
 	// The daemon holds the admitted directory descriptor for O(n) pagination;
-	// one bounded helper batch supplies no-follow child metadata per page.
+	// one bounded reader batch supplies no-follow child metadata per page.
 	names := []string{}
 	for examined := 0; examined < maxExaminedPerPage && len(names) < in.Limit; examined++ {
 		if e = ctx.Err(); e != nil {

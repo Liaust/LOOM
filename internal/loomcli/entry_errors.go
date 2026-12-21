@@ -72,6 +72,29 @@ func renderOwnedCLIError(cmd *cobra.Command, original error, render func(*cobra.
 	return owned
 }
 
+type cliUsageError struct{ error }
+
+func (e *cliUsageError) Unwrap() error { return e.error }
+
+// ExitCode maps invalid invocations to 2 while retaining 1 for failed operations.
+func ExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var usage *cliUsageError
+	if errors.As(err, &usage) {
+		return 2
+	}
+	var failure *loomerrors.Error
+	if errors.As(err, &failure) {
+		switch failure.Code {
+		case "request.invalid_query", "request.invalid_input", "cli.usage", "output.invalid", "files.binary_json_unsupported", "notes.search_query_required":
+			return 2
+		}
+	}
+	return 1
+}
+
 type cliCallbackError struct{ error }
 
 func (e *cliCallbackError) Unwrap() error { return e.error }
@@ -100,11 +123,19 @@ func executeCLIEntry(root *cobra.Command, opts *options, args []string, stdout, 
 	if selected == nil {
 		selected = root
 	}
+	selected.InitDefaultHelpFlag()
 	recovered := recoverCLIOutput(selected, args)
 	var err error
 	usage := false
+	if recovered.json && recovered.plain && selected.Name() != "__complete" && selected.Name() != "__completeNoDesc" {
+		return renderError(selected, &options{jsonOutput: true}, correlation.Normalize(recovered.correlation),
+			loomerrors.New("output.invalid", "cli", "output", "--json and --plain cannot be combined."))
+	}
 	if findErr != nil {
 		err, usage = findErr, true
+	} else if selected == root && recovered.help && len(recovered.positionals) > 0 &&
+		recovered.positionals[0] != "__complete" && recovered.positionals[0] != "__completeNoDesc" {
+		err, usage = errors.New("unknown help topic"), true
 	} else if !selected.Runnable() {
 		// Cobra handles non-runnable groups as help before validating arguments.
 		// Validate their parsed positionals here, without running any hooks.
@@ -113,8 +144,7 @@ func executeCLIEntry(root *cobra.Command, opts *options, args []string, stdout, 
 		if err != nil {
 			usage = true
 		} else {
-			help, _ := selected.Flags().GetBool("help")
-			if !help && len(selected.Flags().Args()) > 0 {
+			if len(selected.Flags().Args()) > 0 {
 				err = errors.New("invalid group arguments")
 				usage = true
 			} else {
@@ -133,7 +163,8 @@ func executeCLIEntry(root *cobra.Command, opts *options, args []string, stdout, 
 			selected = called
 		}
 		var callback *cliCallbackError
-		usage = err != nil && !errors.As(err, &callback)
+		var invalid *cliUsageError
+		usage = err != nil && (!errors.As(err, &callback) || errors.As(err, &invalid))
 	}
 	if writeErr := writes.get(); writeErr != nil {
 		return &renderedCLIError{err: errors.Join(err, writeErr)}
@@ -185,9 +216,36 @@ func wrapCLIEntryCallbacks(selected *cobra.Command) func() {
 	}
 }
 
+type cliJSONErrorBody struct {
+	response.ErrorBody
+	Message string `json:"message"`
+}
+
+type cliJSONErrorEnvelope struct {
+	OK    bool             `json:"ok"`
+	Error cliJSONErrorBody `json:"error"`
+	Meta  response.Meta    `json:"meta"`
+}
+
+func cliJSONError(env response.ErrorEnvelope) cliJSONErrorEnvelope {
+	return cliJSONErrorEnvelope{env.OK, cliJSONErrorBody{env.Error, env.Error.Summary}, env.Meta}
+}
+
+func usesCLIErrorMessage(cmd *cobra.Command) bool {
+	for current := cmd; current != nil; current = current.Parent() {
+		if current.Hidden || current.Deprecated != "" {
+			return false
+		}
+	}
+	return cmd.Root().Name() == "loom"
+}
+
 type cliRecoveredOutput struct {
 	json        bool
+	plain       bool
+	help        bool
 	correlation string
+	positionals []string
 }
 type cliRecoveryValue struct {
 	kind string
@@ -218,6 +276,14 @@ func recoverCLIOutput(cmd *cobra.Command, args []string) cliRecoveredOutput {
 				if enabled, err := strconv.ParseBool(value); err == nil {
 					recovered.json = enabled
 				}
+			case "help":
+				if enabled, err := strconv.ParseBool(value); err == nil {
+					recovered.help = enabled
+				}
+			case "plain":
+				if enabled, err := strconv.ParseBool(value); err == nil {
+					recovered.plain = enabled
+				}
 			case "correlation-id":
 				recovered.correlation = value
 			}
@@ -229,6 +295,7 @@ func recoverCLIOutput(cmd *cobra.Command, args []string) cliRecoveredOutput {
 		current.PersistentFlags().VisitAll(add)
 	}
 	_ = flags.Parse(args)
+	recovered.positionals = flags.Args()
 	return recovered
 }
 
@@ -253,6 +320,7 @@ func renderCLIEntryFailure(cmd *cobra.Command, output cliRecoveredOutput, origin
 	}
 	code, summary := "cli.command_failed", "The command did not complete."
 	if usage {
+		original = &cliUsageError{original}
 		code, summary = "cli.usage", "Command arguments are invalid."
 	}
 	cid := strings.TrimSpace(output.correlation)
@@ -267,7 +335,7 @@ func renderCLIEntryFailure(cmd *cobra.Command, output cliRecoveredOutput, origin
 	}
 	return renderOwnedCLIError(cmd, original, func(cmd *cobra.Command) error {
 		if output.json {
-			data, err := json.Marshal(env)
+			data, err := json.Marshal(cliJSONError(env))
 			if err != nil {
 				return err
 			}

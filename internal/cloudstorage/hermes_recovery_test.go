@@ -169,45 +169,6 @@ func TestBorgHermesFrozenRecoveryOrdinaryReadme(t *testing.T) {
 	}
 }
 
-func TestBorgHermesFrozenRecoveryExactMultiplePackages(t *testing.T) {
-	fixture := newDirectArchiveCloudFixture(t)
-	root := strings.TrimPrefix(hermesprofile.WorkspaceRoot, "/") + "/recovery"
-	packages := []hermesprofile.Evidence{}
-	items := []directArchiveListItem{{Path: root, Type: "d", Mode: "drwxr-xr-x", Healthy: true}}
-	for _, id := range []string{"first", "second"} {
-		pkg := hermesprofile.Evidence{ID: id, Path: "/" + root + "/" + id, Files: []hermesprofile.File{{Path: "manifest.json", Mode: 0440, Size: 1, SHA256: strings.Repeat("a", 64)}, {Path: "profile.zip", Mode: 0440, Size: 2, SHA256: strings.Repeat("b", 64)}}}
-		packages = append(packages, pkg)
-		items = append(items, directArchiveListItem{Path: root + "/" + id, Type: "d", Mode: "drwxr-x---", Healthy: true})
-		for _, f := range pkg.Files {
-			items = append(items, directArchiveListItem{Path: root + "/" + id + "/" + f.Path, Type: "-", Mode: "-r--r-----", Size: f.Size, SHA256: f.SHA256, Healthy: true})
-		}
-	}
-	queries := 0
-	runner := BorgCommandRunner{Config: fixture.cfg, StreamExec: func(ctx context.Context, binary string, command BorgCommand, env []string, w io.Writer) error {
-		queries++
-		prefix := strings.TrimPrefix(command.Args[len(command.Args)-1], "pp:")
-		if prefix != root && path.Dir(prefix) != root {
-			return fmt.Errorf("unbounded query")
-		}
-		enc := json.NewEncoder(w)
-		for _, item := range items {
-			if item.Path == prefix || strings.HasPrefix(item.Path, prefix+"/") {
-				if err := enc.Encode(item); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}}
-	prepared := backupstrategy.PreparedDirectArchiveManifest{Manifest: backupstrategy.DirectArchiveManifest{HermesRecovery: packages}}
-	if err := verifyArchivedHermesRecovery(context.Background(), runner, "fixture-archive", prepared); err != nil {
-		t.Fatal(err)
-	}
-	if queries != 3 {
-		t.Fatalf("expected complete namespace and both exact packages: %d", queries)
-	}
-}
-
 func TestMinaBorgFrozenRetainedAndCurrentNamespaces(t *testing.T) {
 	for _, v2 := range []bool{false, true} {
 		for _, scenario := range []string{"exact", "mixed-namespace", "duplicate", "old-root-query"} {
@@ -233,22 +194,25 @@ func TestMinaBorgFrozenRetainedAndCurrentNamespaces(t *testing.T) {
 				queries := 0
 				runner := BorgCommandRunner{Config: fixture.cfg, StreamExec: func(ctx context.Context, binary string, command BorgCommand, env []string, w io.Writer) error {
 					queries++
-					prefix := strings.TrimPrefix(command.Args[len(command.Args)-1], "pp:")
-					if prefix != root && path.Dir(prefix) != root {
-						return fmt.Errorf("query escaped selected physical namespace")
-					}
-					encoder := json.NewEncoder(w)
-					for _, item := range items {
-						if item.Path == prefix || strings.HasPrefix(item.Path, prefix+"/") {
-							if scenario == "old-root-query" {
-								item.Path = strings.Replace(item.Path, "/mina/", "/morathustra/", 1)
-							}
-							if err := encoder.Encode(item); err != nil {
-								return err
+					switch queries {
+					case 1:
+						if err := checkHermesFixtureList(command, "immutable-original-archive-name", false, []string{root}); err != nil {
+							return err
+						}
+						if scenario == "old-root-query" {
+							for i := range items {
+								items[i].Path = strings.Replace(items[i].Path, "/mina/", "/morathustra/", 1)
 							}
 						}
+						return writeHermesFixtureItems(w, items)
+					case 2:
+						if err := checkHermesFixtureList(command, "immutable-original-archive-name", true, hermesFixturePackageRoots(packages)); err != nil {
+							return err
+						}
+						return writeHermesFixtureItems(w, items[1:])
+					default:
+						return fmt.Errorf("unexpected list after the metadata and hash passes")
 					}
-					return nil
 				}}
 				prepared := backupstrategy.PreparedDirectArchiveManifest{Manifest: backupstrategy.DirectArchiveManifest{HermesRecovery: packages}}
 				if v2 {
@@ -258,8 +222,8 @@ func TestMinaBorgFrozenRetainedAndCurrentNamespaces(t *testing.T) {
 				if (err == nil) != (scenario == "exact") {
 					t.Fatalf("%v", err)
 				}
-				if scenario == "exact" && queries != 4 {
-					t.Fatalf("expected namespace and all three packages, got %d", queries)
+				if scenario == "exact" && queries != 2 {
+					t.Fatalf("expected namespace and one hash list for all three packages, got %d", queries)
 				}
 			})
 		}

@@ -54,3 +54,15 @@ func TestScheduleDeclaration(t *testing.T) {
 		t.Fatalf("schedule declaration did not compile: %+v", a.Report)
 	}
 }
+
+func TestRetiredClock(t *testing.T) {
+	compilation := &DeclarationCompilation{Document: ProjectDeclaration{Resources: map[ResourceKey]ResourceDeclaration{
+		"old_clock":  {Kind: DeclarationSchedule, Schedule: &ScheduleDeclaration{}},
+		"old_bridge": {Kind: DeclarationHermesSchedule, HermesSchedule: &HermesScheduleDeclaration{}},
+		"reader":     {Kind: DeclarationAgent, Agent: &AgentDeclaration{}},
+	}}}
+	actions, _ := declarationPlanActions(compilation)
+	if len(actions) != 2 || actions[0].Action != "would_register_project" || actions[1].Action != "would_reconcile_agent" {
+		t.Fatalf("retired timing affected the project or agent plan: %+v", actions)
+	}
+}

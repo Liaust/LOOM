@@ -25,17 +25,54 @@ func (f *applicationBackupFixture) ListBackups(_ context.Context, filter mainten
 	return f.rows, nil
 }
 
+type applicationBackupInspectorFixture struct {
+	facts   sr.ApplicationPrerequisiteSnapshot
+	request *sr.ApplicationRuntimeRequest
+}
+
+func (f *applicationBackupInspectorFixture) QueryPrerequisites(context.Context, sr.ApplicationPrerequisiteQuery) (sr.ApplicationPrerequisiteSnapshot, error) {
+	return f.facts, nil
+}
+
+func (f *applicationBackupInspectorFixture) Execute(_ context.Context, q sr.ApplicationRuntimeRequest) (sr.ApplicationRuntimeReceipt, error) {
+	f.request = &q
+	return sr.ApplicationRuntimeReceipt{}, nil
+}
+
+func TestRetainedApplicationBackupInspectionBindsExistingData(t *testing.T) {
+	owner := sr.ApplicationOwner{ProjectID: "project_01ARZ3NDEKTSV4RRFFQ69G5FAV", NodeID: "node_01ARZ3NDEKTSV4RRFFQ69G5FAV", Resource: "app"}
+	target := pc.DeclarationTarget{ProjectID: owner.ProjectID, OwnerNodeID: owner.NodeID, LocationRevision: "location"}
+	f := &applicationBackupInspectorFixture{facts: sr.ApplicationPrerequisiteSnapshot{
+		Owner: owner, SchemaVersion: sr.ApplicationPrerequisiteSchema, LocationRevision: target.LocationRevision,
+		Publication:  sr.ApplicationPrerequisitePublication{Present: true, Revision: "publication", PolicyRevision: "policy"},
+		Installation: sr.ApplicationPrerequisiteInstallation{Present: true, Revision: "installation"},
+		Data:         map[string]sr.ApplicationPrerequisiteData{"files": {BindingRef: "application.app.files"}},
+	}}
+	r := &LocalResolver{Applications: f}
+	reading := applicationBackupReading{data: map[string]sr.ApplicationDataRequest{"files": {BindingRef: "application.app.files", Backup: "cloud_history"}}}
+	got, err := r.applicationProtection(t.Context(), target, "app", reading)
+	if err != nil || got.State != pc.DeclarationPending || f.request == nil || f.request.Owner != owner ||
+		f.request.Operation != "inspect" || f.request.ExpectedInstallationRevision != "installation" || f.request.ExpectedRevision != "publication" {
+		t.Fatalf("unexpected retained backup observation: %+v %v, request %+v", got, err, f.request)
+	}
+	f.request = nil
+	f.facts.Data["files"] = sr.ApplicationPrerequisiteData{BindingRef: "unrelated"}
+	got, err = r.applicationProtection(t.Context(), target, "app", reading)
+	if err != nil || got.State != pc.DeclarationPending || f.request != nil {
+		t.Fatalf("changed data binding was inspected: %+v %v", got, err)
+	}
+}
+
 func TestApplicationCloudBackupStatusUsesActualFreshArchive(t *testing.T) {
 	for _, name := range []string{"success", "none", "failed", "running", "uncommitted", "retryable", "old_installation", "expired", "future", "wrong_node", "wrong_root", "excluded_root", "missing_artifact", "wrong_hash", "wrong_artifact_root", "data_changed", "custody_unknown", "no_installation_time"} {
 		t.Run(name, func(t *testing.T) {
 			now := time.Date(2026, 9, 14, 12, 0, 0, 0, time.UTC)
 			installed := now.Add(-2 * time.Hour)
 			root := "/srv/loom/application-data"
-			call, _, _ := applicationFixture(t)
-			var payload applicationPayload
-			_ = json.Unmarshal(call.Payload, &payload)
-			q := payload.Request
-			q.Data = map[string]sr.ApplicationDataRequest{"files": {Backup: "cloud_history"}}
+			q := sr.ApplicationRuntimeRequest{
+				Owner: sr.ApplicationOwner{ProjectID: "project_01ARZ3NDEKTSV4RRFFQ69G5FAV", NodeID: "node_01ARZ3NDEKTSV4RRFFQ69G5FAV", Resource: "app"},
+				Data:  map[string]sr.ApplicationDataRequest{"files": {Backup: "cloud_history"}},
+			}
 			entry := backupcoverage.CloudRootEvidence{Name: "application_data", PathSHA256: backupcoverage.CloudRootPathSHA256(root), NodeID: "main", SnapshotAt: now.Add(-time.Hour)}
 			digest := strings.Repeat("a", 64)
 			operation := maintenance.Operation{MaintenanceOperationID: "maintenance_operation_fixture", OperationKind: maintenance.OperationKindCloudSnapshotUpload, SubjectKind: "node", SubjectID: q.Owner.NodeID, Status: maintenance.OperationSucceeded, FinishedAt: &now}

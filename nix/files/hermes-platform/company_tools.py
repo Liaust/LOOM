@@ -37,8 +37,7 @@ def prepare(context, tool, args, run=subprocess.run):
                 or not re.fullmatch(r"[a-zA-Z0-9_-]+", binding.get("profile", ""))
                 or binding["profile"] in ("mina", "codex", "morathustra", "default")
                 or type(binding["identity_id"]) is not int or binding["identity_id"] <= 0
-                or type(binding["account_id"]) is not int or binding["account_id"] <= 0
-                or binding["account_id"] in context.get("forbidden_basecamp_account_ids", [])):
+                or type(binding["account_id"]) is not int or binding["account_id"] <= 0 or binding["account_id"] == 9000005):
             raise ValueError("company Basecamp human binding unavailable")
         args = list(args)
         if args[:2] == ["--profile", binding["profile"]]:

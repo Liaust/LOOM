@@ -11,6 +11,7 @@ import (
 )
 
 func Rollback(ctx context.Context, input RollbackInput) (RollbackResult, error) {
+	production := isProductionMain(input.Runtime)
 	now := currentTime(input.Now)
 	manifestPath := strings.TrimSpace(input.ManifestPath)
 	if manifestPath == "" {
@@ -20,7 +21,7 @@ func Rollback(ctx context.Context, input RollbackInput) (RollbackResult, error) 
 		}
 		manifestPath = ActiveManifestPath(stateDir)
 	}
-	if input.Yes && !input.DryRun && (input.AllowNonProduction || isProductionMain(input.Runtime)) {
+	if input.Yes && !input.DryRun && (input.AllowNonProduction || production) {
 		stateDir := firstNonEmpty(input.StateDir, filepath.Dir(filepath.Clean(manifestPath)))
 		lease, err := acquireActivationLease(stateDir)
 		if err != nil {
@@ -42,7 +43,10 @@ func Rollback(ctx context.Context, input RollbackInput) (RollbackResult, error) 
 	if !input.Yes {
 		return refuseRollback(result, "update rollback requires --yes")
 	}
-	if !input.AllowNonProduction && !isProductionMain(input.Runtime) {
+	if production && input.AllowNonProduction {
+		return refuseRollback(result, productionDrillRefusal)
+	}
+	if !input.AllowNonProduction && !production {
 		return refuseRollback(result, "update rollback requires the production main runtime; pass --allow-non-production only for dev drills")
 	}
 	if input.SkipRebuild && !input.AllowNonProduction {
@@ -84,12 +88,19 @@ func Rollback(ctx context.Context, input RollbackInput) (RollbackResult, error) 
 	rollbackManifest.ReadinessTarget = nil
 	rollbackManifest.Readiness = nil
 	rollbackManifest.Active = manifest.Target
-	rollbackManifest.Target = ReleaseState{
-		ReleaseID: releaseID(toPath, manifest.Active.Version, manifest.Active.Commit),
-		Path:      filepath.Clean(toPath),
-		Version:   manifest.Active.Version,
-		Commit:    manifest.Active.Commit,
-		Source:    "rollback_target",
+	// An explicit --to can differ from the previous release. Preview and
+	// execution must both identify the package at the selected path.
+	release, _, err := discoverTargetRelease(UpdateSpec{ReleasePath: toPath})
+	if err != nil {
+		return result, err
+	}
+	rollbackManifest.Target = release
+	if !input.SkipHealthCheck {
+		head, err := migrations.LatestVersion(release.MigrationsDir)
+		if err != nil {
+			return result, err
+		}
+		rollbackManifest.Migrations.TargetLatestVersion = head
 	}
 	rollbackManifest.Metadata = map[string]any{
 		"schema_version":       "loom.update.rollback.metadata.v0.5.1",
@@ -117,20 +128,7 @@ func Rollback(ctx context.Context, input RollbackInput) (RollbackResult, error) 
 		return result, err
 	}
 	if !input.SkipHealthCheck {
-		// An explicit --to can name a different retained release. Read that
-		// release's own package and migrations, rather than borrowing the old
-		// active release's identity or schema head.
-		release, _, err := discoverTargetRelease(UpdateSpec{ReleasePath: toPath})
-		if err != nil {
-			return failRollback(result, paths, rollbackManifest, "target_identity", err)
-		}
-		head, err := migrations.LatestVersion(release.MigrationsDir)
-		if err != nil {
-			return failRollback(result, paths, rollbackManifest, "target_identity", err)
-		}
-		rollbackManifest.Target = release
-		rollbackManifest.Migrations.TargetLatestVersion = head
-		target, err := resolveReadinessTarget(ctx, runner, release, release.FlakeOutput, head)
+		target, err := resolveReadinessTarget(ctx, runner, release, release.FlakeOutput, rollbackManifest.Migrations.TargetLatestVersion)
 		if err != nil {
 			return failRollback(result, paths, rollbackManifest, "target_identity", err)
 		}

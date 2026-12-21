@@ -222,10 +222,51 @@ type DBStatus struct {
 	LatestVersion   int64             `json:"latest_version"`
 	Pending         int64             `json:"pending"`
 	LatestRun       *DBMaintenanceRun `json:"latest_run,omitempty"`
+	Overview        *DatabaseOverview `json:"overview,omitempty"`
 	Tables          []DatabaseTable   `json:"tables,omitempty"`
 	Retention       DatabaseRetention `json:"retention,omitempty"`
 	Rollups         []DatabaseRollup  `json:"rollups,omitempty"`
 	Warnings        []string          `json:"warnings,omitempty"`
+}
+
+type DatabaseOverview struct {
+	ObservedAt   time.Time                  `json:"observed_at"`
+	DatabaseKey  string                     `json:"database_key,omitempty"`
+	StatsResetAt *time.Time                 `json:"stats_reset_at"`
+	Pressure     string                     `json:"pressure"`
+	Tables       []DatabaseOverviewTable    `json:"tables"`
+	Migration    *DatabaseMigrationEvidence `json:"migration,omitempty"`
+	Warnings     []string                   `json:"warnings,omitempty"`
+}
+
+type DatabaseOverviewTable struct {
+	QualifiedName   string              `json:"qualified_name"`
+	RelationOID     *int64              `json:"relation_oid,omitempty"`
+	TotalBytes      *int64              `json:"total_bytes,omitempty"`
+	HeapBytes       *int64              `json:"heap_bytes,omitempty"`
+	IndexBytes      *int64              `json:"index_bytes,omitempty"`
+	ToastBytes      *int64              `json:"toast_bytes,omitempty"`
+	EstimatedRows   *int64              `json:"estimated_rows,omitempty"`
+	DeadRowEstimate *int64              `json:"dead_row_estimate,omitempty"`
+	LastAnalyzedAt  *time.Time          `json:"last_analyzed_at,omitempty"`
+	LastVacuumedAt  *time.Time          `json:"last_vacuumed_at,omitempty"`
+	Churn           *DatabaseTableChurn `json:"churn,omitempty"`
+	RetentionRole   string              `json:"retention_role"`
+	Pressure        string              `json:"pressure"`
+}
+
+type DatabaseTableChurn struct {
+	Inserted int64 `json:"inserted"`
+	Updated  int64 `json:"updated"`
+	Deleted  int64 `json:"deleted"`
+}
+
+type DatabaseMigrationEvidence struct {
+	CheckedAt      time.Time `json:"checked_at"`
+	Status         string    `json:"status"`
+	CurrentVersion *int64    `json:"current_version,omitempty"`
+	LatestVersion  *int64    `json:"latest_version,omitempty"`
+	Pending        *int64    `json:"pending,omitempty"`
 }
 
 type DBMaintenanceRun struct {
@@ -292,6 +333,7 @@ type DatabaseRollup struct {
 type DatabaseCompactInput struct {
 	DryRun            bool            `json:"dry_run"`
 	Confirm           bool            `json:"confirm"`
+	VerifyOnly        bool            `json:"verify_only,omitempty"`
 	RecentSuccessDays int             `json:"recent_success_days"`
 	PlanHash          string          `json:"plan_hash,omitempty"`
 	Plan              json.RawMessage `json:"plan,omitempty"`
@@ -302,6 +344,9 @@ type DatabaseCompactInput struct {
 
 type DatabaseCompactResult struct {
 	Status                  string                       `json:"status"`
+	PlanVersion             string                       `json:"plan_version,omitempty"`
+	DatabaseKey             string                       `json:"database_key,omitempty"`
+	SchemaFingerprint       string                       `json:"schema_fingerprint,omitempty"`
 	PlanID                  string                       `json:"plan_id,omitempty"`
 	PlanHash                string                       `json:"plan_hash,omitempty"`
 	DryRun                  bool                         `json:"dry_run"`
@@ -314,6 +359,10 @@ type DatabaseCompactResult struct {
 	MaxRowsPerBatch         int64                        `json:"max_rows_per_batch,omitempty"`
 	MaxTotalRows            int64                        `json:"max_total_rows,omitempty"`
 	Candidates              map[string]int64             `json:"candidates"`
+	Probes                  []DatabaseRetentionProbe     `json:"probes,omitempty"`
+	References              []DatabaseRetentionReference `json:"references,omitempty"`
+	EstimatedReusableBytes  int64                        `json:"estimated_reusable_bytes"`
+	Recommendation          string                       `json:"recommendation,omitempty"`
 	CandidateDrift          map[string]int64             `json:"candidate_drift,omitempty"`
 	Deleted                 map[string]int64             `json:"deleted,omitempty"`
 	Policy                  map[string]string            `json:"policy,omitempty"`
@@ -329,6 +378,23 @@ type DatabaseCompactResult struct {
 	CompletedAt             *time.Time                   `json:"completed_at,omitempty"`
 }
 
+type DatabaseRetentionProbe struct {
+	Table               string `json:"table"`
+	Signal              string `json:"signal"`
+	Coverage            string `json:"coverage"`
+	ExaminedRows        int64  `json:"examined_rows"`
+	MatchingRows        int64  `json:"matching_rows"`
+	WindowHash          string `json:"window_hash,omitempty"`
+	AllocatedShareBytes *int64 `json:"estimated_allocated_share_bytes,omitempty"`
+}
+
+type DatabaseRetentionReference struct {
+	Name   string `json:"name"`
+	Source string `json:"source"`
+	Target string `json:"target,omitempty"`
+	Effect string `json:"effect"`
+}
+
 type BackupOperation struct {
 	Operation Operation  `json:"operation"`
 	Artifacts []Artifact `json:"artifacts"`
@@ -340,7 +406,12 @@ type BackupStatus struct {
 	LatestSuccessful       *BackupOperation                         `json:"latest_successful,omitempty"`
 	LatestFailed           *BackupOperation                         `json:"latest_failed,omitempty"`
 	OpenFindings           FindingSummary                           `json:"open_findings"`
+	CurrentFindings        *FindingSummary                          `json:"current_findings,omitempty"`
+	HistoricalFindings     *FindingSummary                          `json:"historical_findings,omitempty"`
+	RetiredFindings        *FindingSummary                          `json:"retired_findings,omitempty"`
+	Freshness              string                                   `json:"freshness,omitempty"`
 	LatestRun              *BackupRunObservation                    `json:"latest_run,omitempty"`
+	ProtectionActive       *bool                                    `json:"protection_active,omitempty"`
 	EarlierFailure         bool                                     `json:"latest_failure_before_success"`
 	RecoveryInventory      *backupstrategy.RecoveryInventorySummary `json:"recovery_inventory,omitempty"`
 	RecoveryInventoryState string                                   `json:"recovery_inventory_state"`
@@ -355,19 +426,24 @@ type BackupRunObservation struct {
 }
 
 type CloudProtectionStatus struct {
-	ObservedAt        time.Time            `json:"observed_at"`
-	EvidenceBasis     string               `json:"evidence_basis"`
-	CurrentProtection string               `json:"current_protection"`
-	LatestUpload      *CloudUploadEvidence `json:"latest_upload,omitempty"`
-	Available         bool                 `json:"available"`
-	WorkerState       string               `json:"worker_state"`
-	LastSuccessAt     *time.Time           `json:"last_success_at,omitempty"`
-	LastFailureAt     *time.Time           `json:"last_failure_at,omitempty"`
-	Verification      string               `json:"verification_state"`
-	OpenFindingCount  int                  `json:"open_finding_count"`
-	WarningFindings   int                  `json:"warning_findings"`
-	CriticalFindings  int                  `json:"critical_findings"`
-	UpdatedAt         time.Time            `json:"updated_at"`
+	ObservedAt         time.Time            `json:"observed_at"`
+	EvidenceBasis      string               `json:"evidence_basis"`
+	CurrentProtection  string               `json:"current_protection"`
+	LatestUpload       *CloudUploadEvidence `json:"latest_upload,omitempty"`
+	LastSuccess        *CloudUploadEvidence `json:"last_success,omitempty"`
+	Available          bool                 `json:"available"`
+	WorkerState        string               `json:"worker_state"`
+	LastSuccessAt      *time.Time           `json:"last_success_at,omitempty"`
+	LastFailureAt      *time.Time           `json:"last_failure_at,omitempty"`
+	Verification       string               `json:"verification_state"`
+	OpenFindingCount   int                  `json:"open_finding_count"`
+	WarningFindings    int                  `json:"warning_findings"`
+	CriticalFindings   int                  `json:"critical_findings"`
+	CurrentFindings    *FindingSummary      `json:"current_findings,omitempty"`
+	HistoricalFindings *FindingSummary      `json:"historical_findings,omitempty"`
+	RetiredFindings    *FindingSummary      `json:"retired_findings,omitempty"`
+	Freshness          string               `json:"freshness,omitempty"`
+	UpdatedAt          time.Time            `json:"updated_at"`
 }
 
 // A bounded display projection of an upload receipt, not proof of restore or
@@ -379,6 +455,17 @@ type CloudUploadEvidence struct {
 	CapturedAt           *time.Time `json:"captured_at,omitempty"`
 	ArchiveRef           string     `json:"archive_ref,omitempty"`
 	ArchiveClass         string     `json:"archive_class"`
+	Committed            *bool      `json:"committed,omitempty"`
+	Coverage             string     `json:"coverage,omitempty"`
+	ProtectionNight      string     `json:"protection_night,omitempty"`
+	NotesCaptureID       string     `json:"notes_capture_id,omitempty"`
+	NotesCoverage        string     `json:"notes_coverage,omitempty"`
+	NotesMacCoverage     string     `json:"notes_mac_coverage,omitempty"`
+	OpenClawCoverage     string     `json:"openclaw_coverage,omitempty"`
+	FailureCode          string     `json:"failure_code,omitempty"`
+	DurationMS           *int64     `json:"duration_ms,omitempty"`
+	PackedBytes          *int64     `json:"packed_bytes,omitempty"`
+	DeduplicatedBytes    *int64     `json:"deduplicated_bytes,omitempty"`
 	BackupOperationID    string     `json:"backup_operation_id,omitempty"`
 	OperationalPackageID string     `json:"operational_package_id,omitempty"`
 	ProvenancePackageID  string     `json:"provenance_package_id,omitempty"`
@@ -438,6 +525,9 @@ type BackupRunInput struct {
 	Reason         string          `json:"reason,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	Metadata       json.RawMessage `json:"metadata,omitempty"`
+	NotesNight     string          `json:"notes_night,omitempty"`
+	NotesCaptureID string          `json:"notes_capture_id,omitempty"`
+	NotesSourceSHA string          `json:"notes_source_sha256,omitempty"`
 }
 
 type BackupVerifyInput struct {

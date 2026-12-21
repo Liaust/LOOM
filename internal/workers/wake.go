@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,13 +25,12 @@ func NotifyQueueTx(ctx context.Context, tx *sql.Tx, kind string) error {
 }
 
 type QueueWakes struct {
-	NodeDeliveryQueued      func(string)
-	NotesWorkspaceQueued    func()
-	NotesDependencyChanged  func([]byte)
-	jobs, notes, background chan struct{}
-	lanes                   map[string]chan struct{}
-	mu                      sync.Mutex
-	pending                 map[string]map[string]bool
+	NodeDeliveryQueued     func(string)
+	NotesWorkspaceQueued   func()
+	NotesDependencyChanged func([]byte)
+	lanes                  map[string]chan struct{}
+	mu                     sync.Mutex
+	pending                map[string]map[string]bool
 }
 
 func NewQueueWakes() *QueueWakes {
@@ -38,7 +38,6 @@ func NewQueueWakes() *QueueWakes {
 	for _, lane := range supervisorLanes {
 		w.lanes[lane] = make(chan struct{}, 1)
 	}
-	w.jobs, w.notes, w.background = w.lanes["jobs"], w.lanes["notes"], w.lanes["background"]
 	return w
 }
 func (w *QueueWakes) channel(lane string) <-chan struct{} {
@@ -48,7 +47,7 @@ func (w *QueueWakes) channel(lane string) <-chan struct{} {
 	return w.lanes[lane]
 }
 func (w *QueueWakes) signal(kind string) {
-	if w == nil {
+	if w == nil || slices.Contains(retiredKinds, kind) {
 		return
 	}
 	w.signalLane(workerLane(kind), kind)
@@ -56,12 +55,15 @@ func (w *QueueWakes) signal(kind string) {
 
 func (w *QueueWakes) signalLane(lane, kind string) {
 	ch := w.lanes[lane]
+	if ch == nil {
+		return
+	}
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.pending[lane] == nil {
 		w.pending[lane] = map[string]bool{}
 	}
 	w.pending[lane][kind] = true
-	w.mu.Unlock()
 	select {
 	case ch <- struct{}{}:
 	default:
@@ -73,6 +75,13 @@ func (w *QueueWakes) take(lane string) map[string]bool {
 	defer w.mu.Unlock()
 	kinds := w.pending[lane]
 	delete(w.pending, lane)
+	// A producer can send another kick after the lane receives and before it
+	// takes the pending kinds. Both kicks are covered by this take. Signals
+	// after the unlock always leave a kick for the next take.
+	select {
+	case <-w.lanes[lane]:
+	default:
+	}
 	return kinds
 }
 
@@ -84,6 +93,9 @@ func (w *QueueWakes) SignalLocal(kind string) {
 	}
 }
 func (w *QueueWakes) catchUp() {
+	if w.NotesWorkspaceQueued != nil {
+		w.NotesWorkspaceQueued()
+	}
 	if w.NotesDependencyChanged != nil {
 		w.NotesDependencyChanged(nil)
 	}
@@ -107,7 +119,7 @@ func (w *QueueWakes) Listen(ctx context.Context, dbURL string, logger *slog.Logg
 			backoff = time.Second
 			w.catchUp()
 			if logger != nil {
-				logger.Info("worker queue listener connected", "component", "workers", "fallback_seconds", 60)
+				logger.Info("owner notification listener connected", "fallback_seconds", 60)
 			}
 			for ctx.Err() == nil {
 				notification, waitErr := conn.WaitForNotification(ctx)
@@ -138,7 +150,7 @@ func (w *QueueWakes) Listen(ctx context.Context, dbURL string, logger *slog.Logg
 		}
 		// Connection errors may contain credentials; expose posture, not raw URLs.
 		if logger != nil {
-			logger.Warn("worker queue listener unavailable; deadline fallback active", "component", "workers", "retry_seconds", backoff.Seconds())
+			logger.Warn("owner notification listener unavailable", "retry_seconds", backoff.Seconds())
 		}
 		w.catchUp()
 		timer := time.NewTimer(backoff)

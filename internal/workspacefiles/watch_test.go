@@ -233,3 +233,63 @@ func TestFilesWatchDoesNotSilentlyTruncateLargerInventories(t *testing.T) {
 		t.Fatal("oversized inventory accepted", err)
 	}
 }
+
+func TestShallowWatchObservationBoundsAndFileIdentity(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"Notes/Deep", "Quiet", "Large"} {
+		if err := os.MkdirAll(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(relative, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, relative), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("Notes/one.md", "old")
+	write("Notes/Deep/other.md", "old")
+	for i := 0; i <= maxObservedChildren; i++ {
+		write(fmt.Sprintf("Large/%03d.md", i), "")
+	}
+	files := Service{Roots: []Root{{Ref: "box", SourcePath: root, BoxID: "box_fixture"}, {Ref: "box:other", SourcePath: root, BoxID: "box_other", SourceKind: "box"}}}
+	defer files.Close()
+	paths := []string{"Notes", "Quiet", "Missing", "Large", "../wrong"}
+	observe := func() map[string]string { return files.ObserveWatchDirectories(t.Context(), "box", paths) }
+	first := observe()
+	if len(first) != 2 || first["Notes"] == "" || first["Quiet"] == "" {
+		t.Fatalf("unexpected observations: %v", first)
+	}
+	write("Notes/Deep/other.md", "new")
+	if next := observe(); next["Notes"] != first["Notes"] || next["Quiet"] != first["Quiet"] {
+		t.Fatal("reading a shallow scope crossed into a grandchild")
+	}
+	at := time.Unix(1_730_000_000, 0)
+	old := filepath.Join(root, "Notes", "one.md")
+	if err := os.Chtimes(old, at, at); err != nil {
+		t.Fatal(err)
+	}
+	first = observe()
+	write("Notes/one.md", "new")
+	if err := os.Chtimes(old, at, at); err != nil {
+		t.Fatal(err)
+	}
+	afterWrite := observe()
+	if afterWrite["Notes"] == first["Notes"] || afterWrite["Quiet"] != first["Quiet"] {
+		t.Fatal("in-place same-size edit with preserved mtime escaped the bounded read")
+	}
+	write("Notes/next.md", "new")
+	if err := os.Chtimes(filepath.Join(root, "Notes/next.md"), at, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(root, "Notes/next.md"), old); err != nil {
+		t.Fatal(err)
+	}
+	afterReplacement := observe()
+	if afterReplacement["Notes"] == afterWrite["Notes"] || afterReplacement["Quiet"] != afterWrite["Quiet"] {
+		t.Fatal("same-byte replacement escaped the bounded read")
+	}
+	if other := files.ObserveWatchDirectories(t.Context(), "box:other", []string{"Quiet"}); other["Quiet"] == "" || other["Quiet"] == first["Quiet"] {
+		t.Fatal("a different Box reused the same observation")
+	}
+}

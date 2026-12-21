@@ -8,7 +8,6 @@ import subprocess
 import sys
 
 from company_tools import prepare
-from fixed_basecamp import prepare as prepare_personal_basecamp
 
 
 def read_binding(path):
@@ -38,6 +37,10 @@ def resolve(loom, box=None, run=subprocess.run):
 def dispatch(context, bindings, native, tool, args, *, load=read_binding, run=subprocess.run):
     if context.get("policy_status") != "available":
         raise ValueError("Box operating policy unavailable")
+    # Personal's established native profile/ambient config is intentionally
+    # unchanged. Named fixed-identity wrappers do not pass through this route.
+    if context["box_key"] == "personal":
+        return [native[tool], *args], dict(os.environ)
     selected = bindings.get(context["box_key"])
     if not isinstance(selected, dict) or not selected.get("HOME"):
         raise ValueError("Box account binding unavailable")
@@ -53,13 +56,6 @@ def dispatch(context, bindings, native, tool, args, *, load=read_binding, run=su
     # transcript or inference state into an ordinary CLI/coding invocation.
     tools = dict(tools, commands=dict(tools.get("commands", {}), **native))
     tools["environment"] = {k: v for k, v in env.items() if k != "HERMES_HOME"}
-    if context["box_key"] == "personal" and tool == "basecamp":
-        binding = tools.get("basecamp")
-        if not isinstance(binding, dict) or set(binding) != {"profile", "identity_id", "account_id"}:
-            raise ValueError("Personal account binding unavailable")
-        selected = dict(binding, binary=native[tool], home=str(home),
-                        config_home=env.get("XDG_CONFIG_HOME"), cache_home=env.get("XDG_CACHE_HOME"))
-        return prepare_personal_basecamp(selected, list(args), run)
     return prepare(tools, tool, args, run)
 
 

@@ -16,8 +16,18 @@ let
         ++ lib.optional cfg.postgres.pgSearch.enable pgSearch)
     else
       cfg.postgres.package;
+  coreSettings = config.services.postgresql.settings;
+  coreSocket = lib.findFirst (lib.hasPrefix "/") "" (
+    map lib.trim (lib.splitString "," (coreSettings.unix_socket_directories or "/run/postgresql"))
+  );
+  # A dbname argument can itself be interpreted as a DSN. Pass a conninfo
+  # string with only one quoted value so the database name stays literal.
+  coreDatabase = "dbname='${lib.replaceStrings [ "\\" "'" ] [ "\\\\" "\\'" ] cfg.postgres.database}'";
+  coreStartupUnits = [ "postgresql.service" "postgresql-setup.service" ];
 in
 {
+  imports = [ ./loom-search-postgres.nix ./loom-knowledge-postgres.nix ];
+
   options.loom.postgres = {
     enable = lib.mkOption {
       type = lib.types.bool;
@@ -58,7 +68,7 @@ in
     pgSearch.enable = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Load pinned pg_search. The Notes pg_search backend separately provisions it in the live database.";
+      description = "Load pinned pg_search. The legacy Notes backend uses a manual unit to provision it in the Core database.";
     };
 
     provenance = {
@@ -185,11 +195,6 @@ in
         psql -v ON_ERROR_STOP=1 -d template1 -c 'CREATE EXTENSION IF NOT EXISTS vector;'
         psql -v ON_ERROR_STOP=1 -d "${cfg.postgres.database}" -c 'CREATE EXTENSION IF NOT EXISTS vector;'
       ''}
-      ${lib.optionalString (cfg.postgres.pgSearch.enable && cfg.notesSearchBackend == "pg_search") ''
-        psql -v ON_ERROR_STOP=1 -d "${cfg.postgres.database}" -c "CREATE EXTENSION IF NOT EXISTS pg_search VERSION '0.25.11';"
-        test "$(psql -At -v ON_ERROR_STOP=1 -d "${cfg.postgres.database}" -c "SELECT extversion FROM pg_extension WHERE extname='pg_search'")" = '0.25.11'
-      ''}
-
       # The API already requires this setup owner. Repair OS/ICU collation
       # transitions before it starts, and leave versions unchanged on failure.
       for database in ${lib.escapeShellArgs [ "postgres" "template1" cfg.postgres.database provenanceCfg.database ]}; do
@@ -197,5 +202,42 @@ in
       done
     '';
     systemd.services.postgresql-setup.serviceConfig.TimeoutStartSec = "30min";
+
+    systemd.services.loom-legacy-search-maintenance =
+      lib.mkIf (cfg.postgres.pgSearch.enable && cfg.notesSearchBackend == "pg_search") {
+        description = "Provision the pinned legacy Notes search extension in Core";
+        after = coreStartupUnits;
+        unitConfig.Requisite = coreStartupUnits;
+        restartIfChanged = false;
+        stopIfChanged = false;
+        serviceConfig = {
+          Type = "oneshot";
+          User = "postgres";
+          Group = "postgres";
+          RestrictAddressFamilies = [ "AF_UNIX" ];
+          TimeoutStartSec = "2min";
+        };
+        script = ''
+          if [ -z ${lib.escapeShellArg coreSocket} ] || [ -z ${lib.escapeShellArg cfg.postgres.database} ]; then
+            echo "Legacy Notes search requires a configured Core database and filesystem socket" >&2
+            exit 1
+          fi
+          ${pkgs.coreutils}/bin/env -i ${postgresPackage}/bin/psql -X --no-password \
+            --username=postgres --host=${lib.escapeShellArg coreSocket} \
+            --port=${lib.escapeShellArg (toString coreSettings.port)} \
+            --dbname=${lib.escapeShellArg coreDatabase} --set=ON_ERROR_STOP=1 <<'SQL'
+          BEGIN;
+          SET LOCAL search_path = pg_catalog;
+          CREATE EXTENSION IF NOT EXISTS pg_search VERSION '0.25.11';
+          DO $version$ BEGIN
+            IF NOT EXISTS (SELECT FROM pg_catalog.pg_extension
+                           WHERE extname = 'pg_search' AND extversion = '0.25.11') THEN
+              RAISE EXCEPTION 'pinned pg_search version mismatch';
+            END IF;
+          END $version$;
+          COMMIT;
+          SQL
+        '';
+      };
   };
 }

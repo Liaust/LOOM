@@ -165,6 +165,17 @@ func (s Server) handleCloudSnapshotRun(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "cloud", "bootstrap", "Could not resolve request context.", err)
 		return
 	}
+	if s.services.Protection != nil {
+		idemRecord, proceed := s.beginRecoverableIdempotency(w, r, ctx, correlationID, req, "cloud.snapshot.run", input)
+		if !proceed {
+			return
+		}
+		operation, err := s.services.Protection.Archive(ctx, req, maintenance.BackupRunInput{
+			Reason: input.Reason, Metadata: input.Metadata, IdempotencyKey: input.IdempotencyKey,
+		}, false)
+		s.writeProtectionAttempt(w, ctx, correlationID, idemRecord, operation, err)
+		return
+	}
 	idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "cloud.snapshot.run", input)
 	if !proceed {
 		return
@@ -358,6 +369,7 @@ func (s Server) cloudSnapshotRestoreDrillLive(w http.ResponseWriter, r *http.Req
 func configureCloudRestoreDrillAuthority(input *cloudstorage.CloudRestoreDrillInput, runtimeConfig config.Config, provenanceTarget string) error {
 	input.ActiveDatabase = runtimeConfig.RestoreOperationalDatabase
 	input.Owner = runtimeConfig.RestoreOperationalOwner
+	input.MigrationsDir = runtimeConfig.MigrationsDir
 	input.ProvenanceDatabaseURL = runtimeConfig.ProvenanceDBURL
 	input.ProvenanceTargetDatabase = strings.TrimSpace(provenanceTarget)
 	input.ProvenanceActiveDatabase = runtimeConfig.RestoreProvenanceDatabase

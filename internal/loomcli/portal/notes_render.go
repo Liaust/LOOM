@@ -524,7 +524,11 @@ func renderNotesSearchResults(builder *strings.Builder, state ScreenState, searc
 func renderNotesSearchResultRow(builder *strings.Builder, row int, selected int, result knowledge.NotesSearchResult, raw bool) {
 	if result.FileID != "" {
 		fmt.Fprintf(builder, "  %s %s\n      %s\n", renderSelectedMarker(row, selected), trimForWidth(result.Title, usableWidth(portalRenderContext().Width, 8)), trimForWidth(result.CanonicalPath, usableWidth(portalRenderContext().Width, 8)))
-		fmt.Fprintf(builder, "      %s\n", strings.Join([]string{result.FileID, firstNonEmpty(result.ProjectName, result.SourceCategory), string(result.SourceLifecycle)}, "  "))
+		details := []string{result.FileID, firstNonEmpty(result.ProjectName, result.SourceCategory), string(result.SourceLifecycle)}
+		if !result.MetadataOnly && result.StructuralPath != "" {
+			details = append(details, result.StructuralPath)
+		}
+		fmt.Fprintf(builder, "      %s\n", strings.Join(details, "  "))
 		if result.Snippet != "" {
 			fmt.Fprintf(builder, "      %s\n", compactPortalText(result.Snippet, usableWidth(portalRenderContext().Width, 8)))
 		} else {
@@ -646,7 +650,7 @@ func renderNotesSearchResultSetHeader(builder *strings.Builder, search NotesSear
 	if search.ResultSet.CandidateRetrievalTruncated {
 		parts = append(parts, "candidates=bounded")
 	}
-	fmt.Fprintf(builder, "  %s\n", strings.Join(parts, " "))
+	fmt.Fprintf(builder, "  %s · Published index coverage is unknown.\n", strings.Join(parts, " "))
 }
 
 func notesSearchMatchLabel(result knowledge.NotesSearchResult) string {

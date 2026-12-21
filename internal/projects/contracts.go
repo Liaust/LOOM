@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"loom.local/loom/internal/boxregistry"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/requestctx"
 )
@@ -827,8 +826,7 @@ func registerPreparedProjectContractTx(ctx context.Context, tx *sql.Tx, req requ
 	if err != nil {
 		return RegisterProjectContractResult{}, err
 	}
-	projectStatus := projectStatusFromContract(input.Project.Status)
-	if err := updateProjectFromContractTx(ctx, tx, project, homeNodeID, projectStatus, projectMetadata, input); err != nil {
+	if err := updateProjectFromContractTx(ctx, tx, project, homeNodeID, projectMetadata, input); err != nil {
 		return RegisterProjectContractResult{}, err
 	}
 
@@ -871,47 +869,15 @@ func registerPreparedProjectContractTx(ctx context.Context, tx *sql.Tx, req requ
 		}
 	}
 
-	eventIDs := []string{}
-	eventType := events.TypeProjectContractRegistered
-	status := "registered"
-	if registrationExists && len(changedKeys) > 0 {
-		eventType = events.TypeProjectContractUpdated
-		status = "updated"
-	}
 	if !registrationExists || len(changedKeys) > 0 {
-		event, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  eventType,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    project.ProjectScopeID,
-			TargetKind: "project_contract_registration",
-			TargetID:   registration.ProjectContractRegistrationID,
-			Status:     status,
-			Result:     "ok",
-			Payload: map[string]any{
-				"project_id":                       project.ProjectID,
-				"project_slug":                     project.Slug,
-				"project_contract_registration_id": registration.ProjectContractRegistrationID,
-				"contract_hash":                    input.ContractHash,
-				"registration_revision":            revision,
-				"changed_keys":                     changedKeys,
-				"source":                           "project.register",
-			},
-			VisibilityClass: "internal",
-		})
-		if err != nil {
-			return RegisterProjectContractResult{}, err
+		action := "registered"
+		if registrationExists {
+			action = "updated"
 		}
-		eventIDs = append(eventIDs, event.EventID)
-	}
-	for _, changed := range changedKeys {
-		if changed == "project.work_state" {
-			// Delivered only after commit. The Notes owner rechecks current
-			// registration and source policy; this hint is not write authority.
-			if _, err := tx.ExecContext(ctx, `SELECT pg_notify('loom_worker_wake','notes_workspace_sync')`); err != nil {
-				return RegisterProjectContractResult{}, err
-			}
-			break
+		if err := recordProjectRegistrationAction(ctx, tx, req, registration.ProjectContractRegistrationID, project.ProjectScopeID, action, map[string]any{
+			"contract_hash": input.ContractHash, "registration_revision": revision, "changed_keys": changedKeys,
+		}); err != nil {
+			return RegisterProjectContractResult{}, err
 		}
 	}
 
@@ -924,7 +890,6 @@ func registerPreparedProjectContractTx(ctx context.Context, tx *sql.Tx, req requ
 		Updated:     updated,
 		Unchanged:   !created && !updated,
 		ChangedKeys: changedKeys,
-		EventIDs:    eventIDs,
 	}
 	if repositoryPlan != nil {
 		result.RepositorySource = &ProjectRepositoryRegistrationResult{
@@ -1068,24 +1033,8 @@ func (s Service) ActivateProjectBase(ctx context.Context, req requestctx.Context
 		return ProjectRegistrationDetail{}, err
 	}
 
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeProjectBaseActivated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    detail.Project.Project.ProjectScopeID,
-		TargetKind: "project_contract_registration",
-		TargetID:   detail.Registration.ProjectContractRegistrationID,
-		Status:     ProjectActivationStatusBaseActive,
-		Result:     "ok",
-		Payload: map[string]any{
-			"project_id":                       detail.Project.Project.ProjectID,
-			"project_slug":                     detail.Project.Project.Slug,
-			"project_contract_registration_id": detail.Registration.ProjectContractRegistrationID,
-			"source":                           "project.activate",
-			"activated_facets":                 []string{},
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
+	if err := recordProjectRegistrationAction(ctx, tx, req, detail.Registration.ProjectContractRegistrationID,
+		detail.Project.Project.ProjectScopeID, "base_activated", nil); err != nil {
 		return ProjectRegistrationDetail{}, err
 	}
 
@@ -2013,24 +1962,8 @@ func (s Service) MarkProjectFacetDeactivated(ctx context.Context, req requestctx
 	if err != nil {
 		return err
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeProjectFacetDeactivated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    project.ProjectScopeID,
-		TargetKind: "project_contract_facet",
-		TargetID:   registrationID + ":" + facetKey,
-		Status:     ProjectFacetStatusDisabled,
-		Result:     "ok",
-		Payload: map[string]any{
-			"project_id":                       project.ProjectID,
-			"project_slug":                     project.Slug,
-			"project_contract_registration_id": registrationID,
-			"facet_key":                        facetKey,
-			"source":                           "project.deactivate",
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
+	if err := recordProjectRegistrationAction(ctx, tx, req, registrationID, project.ProjectScopeID,
+		"facet_deactivated", map[string]any{"facet_key": facetKey}); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -2255,27 +2188,34 @@ func (s Service) MarkProjectFacetActivated(ctx context.Context, req requestctx.C
 	if err != nil {
 		return err
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeProjectFacetActivated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    project.ProjectScopeID,
-		TargetKind: "project_contract_facet",
-		TargetID:   registrationID + ":" + facetKey,
-		Status:     ProjectFacetStatusActivated,
-		Result:     "ok",
-		Payload: map[string]any{
-			"project_id":                       project.ProjectID,
-			"project_slug":                     project.Slug,
-			"project_contract_registration_id": registrationID,
-			"facet_key":                        facetKey,
-			"source":                           "project.activate",
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
+	if err := recordProjectRegistrationAction(ctx, tx, req, registrationID, project.ProjectScopeID,
+		"facet_activated", map[string]any{"facet_key": facetKey}); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func recordProjectRegistrationAction(ctx context.Context, tx *sql.Tx, req requestctx.Context, registrationID, scopeID, action string, evidence map[string]any) error {
+	data, err := json.Marshal(evidence)
+	if err != nil {
+		return err
+	}
+	var matched string
+	err = tx.QueryRowContext(ctx, `
+		UPDATE projects.project_contract_registrations
+		SET control_history = control_history || jsonb_build_array(jsonb_build_object(
+			'action', $2::text, 'actor_id', $3::text, 'origin_node_id', $4::text,
+			'scope_id', $5::text, 'correlation_id', $6::text, 'evidence', $7::jsonb, 'recorded_at', now()))
+		WHERE project_contract_registration_id = $1
+		  AND EXISTS (SELECT 1 FROM identity.actors WHERE actor_id = $3)
+		  AND EXISTS (SELECT 1 FROM nodes.nodes WHERE node_id = $4)
+		  AND EXISTS (SELECT 1 FROM scopes.scopes WHERE scope_id = $5)
+		RETURNING project_contract_registration_id
+	`, registrationID, action, req.ActorID, req.OriginNodeID, scopeID, req.CorrelationID, data).Scan(&matched)
+	if err != nil {
+		return fmt.Errorf("record project registration action: %w", err)
+	}
+	return nil
 }
 
 func normalizeRegisterProjectContractInput(input RegisterProjectContractInput) (RegisterProjectContractInput, error) {
@@ -2325,9 +2265,7 @@ func normalizeRegisterProjectContractFields(input RegisterProjectContractInput) 
 	if !map[string]bool{"draft": true, "active": true, "paused": true, "archived": true}[input.Project.Status] {
 		return input, fmt.Errorf("project status is not supported")
 	}
-	if input.Project.WorkState != "" && input.Project.WorkState != "working" && input.Project.WorkState != "passive" {
-		return input, fmt.Errorf("project.work_state must be working or passive")
-	}
+
 	if input.ProjectRoot == "" {
 		return input, fmt.Errorf("project root is required")
 	}
@@ -2438,9 +2376,6 @@ func buildProjectRepositoryValidatedSourceInput(input RegisterProjectContractInp
 	}
 	if input.RepositorySource == nil {
 		return ProjectRepositoryValidatedSourceInput{}, fmt.Errorf("repository source metadata is required")
-	}
-	if strings.EqualFold(strings.TrimSpace(input.Project.Status), "archived") {
-		return ProjectRepositoryValidatedSourceInput{}, fmt.Errorf("archived project source cannot mutate repository registration")
 	}
 
 	var contract projectRepositoryContractDocument
@@ -3286,15 +3221,11 @@ func changedProjectKeys(project Project, homeNodeID string, input RegisterProjec
 	if ptrValue(project.HomeNodeID) != homeNodeID {
 		keys = append(keys, "project.owner_node")
 	}
-	if project.Status != projectStatusFromContract(input.Project.Status) {
-		keys = append(keys, "project.status")
-	}
-	if ProjectWorkState(project.Metadata) != input.Project.WorkState {
-		keys = append(keys, "project.work_state")
-	}
+
 	return keys
 }
 
+// Historical archive envelopes still bind the contract status recorded then.
 func projectStatusFromContract(status string) string {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "paused":
@@ -3322,20 +3253,20 @@ func projectRegistrationMetadata(existing json.RawMessage, input RegisterProject
 		}
 		metadata["home_box_id"] = input.verifiedHomeBoxID
 	}
-	if input.Project.WorkState == "" {
-		delete(metadata, "work_state")
-	} else {
-		metadata["work_state"] = input.Project.WorkState
-	}
-	metadata["v0_3_project_contract"] = map[string]any{
+	registration := map[string]any{
 		"source":                  "project.register",
 		"project_root":            input.ProjectRoot,
 		"contract_path":           input.ContractPath,
 		"contract_hash":           input.ContractHash,
 		"last_contract_hash":      input.ContractHash,
-		"contract_status":         input.Project.Status,
 		"contract_schema_version": input.ContractSchemaVersion,
 	}
+	if previous, ok := metadata["v0_3_project_contract"].(map[string]any); ok {
+		if status, recorded := previous["contract_status"]; recorded {
+			registration["contract_status"] = status
+		}
+	}
+	metadata["v0_3_project_contract"] = registration
 	raw, err := json.Marshal(metadata)
 	if err != nil {
 		return nil, err
@@ -3343,27 +3274,25 @@ func projectRegistrationMetadata(existing json.RawMessage, input RegisterProject
 	return json.RawMessage(raw), nil
 }
 
-func updateProjectFromContractTx(ctx context.Context, tx *sql.Tx, project Project, homeNodeID, status string, metadata json.RawMessage, input RegisterProjectContractInput) error {
+func updateProjectFromContractTx(ctx context.Context, tx *sql.Tx, project Project, homeNodeID string, metadata json.RawMessage, input RegisterProjectContractInput) error {
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE projects.projects
 		SET name = $2,
 		    description = $3,
 		    home_node_id = $4,
-		    status = $5,
-		    metadata = $6,
+		    metadata = $5,
 		    updated_at = now()
 		WHERE project_id = $1
-	`, project.ProjectID, input.Project.Name, input.Project.Description, homeNodeID, status, metadata); err != nil {
+	`, project.ProjectID, input.Project.Name, input.Project.Description, homeNodeID, metadata); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `
 		UPDATE scopes.scopes
 		SET display_name = $2,
 		    home_node_id = $3,
-		    status = CASE WHEN $4 = 'archived' THEN 'archived' WHEN $4 = 'paused' THEN 'paused' ELSE 'active' END,
 		    updated_at = now()
 		WHERE scope_id = $1
-	`, project.ProjectScopeID, input.Project.Name, homeNodeID, status)
+	`, project.ProjectScopeID, input.Project.Name, homeNodeID)
 	return err
 }
 

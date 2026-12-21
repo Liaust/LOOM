@@ -45,6 +45,10 @@ var (
 )
 
 type DirectArchiveInput struct {
+	// The native Notes owner supplies published cohorts inside a disk root.
+	ApplicationDataRoot string `json:"-"`
+	OpenClawSHA256      string `json:"-"`
+
 	// Trusted injection for isolated acceptance; runtime callers use daemon config.
 	HermesPolicy                  *hermesprofile.Policy `json:"-"`
 	NotesRecoveryPublicationsRoot string                `json:"-"`
@@ -56,6 +60,7 @@ type DirectArchiveInput struct {
 }
 
 type DirectArchiveResult struct {
+	RecoveryProfile                  string                                  `json:"recovery_profile,omitempty"`
 	Status                           string                                  `json:"status"`
 	Code                             string                                  `json:"code,omitempty"`
 	Backend                          string                                  `json:"backend"`
@@ -139,7 +144,8 @@ type directArchiveResumeEnvelopeV2 struct {
 	Exclusions          []backupstrategy.DirectArchiveExclusion                  `json:"exclusions"`
 	Roots               []backupstrategy.DirectArchiveRootManifestV2             `json:"roots"`
 	OperationalPackage  backupstrategy.DirectArchiveOperationalPackageManifestV2 `json:"operational_package"`
-	ProvenancePackage   backupstrategy.DirectArchiveProvenancePackageManifestV2  `json:"provenance_package"`
+	RecoveryProfile     string                                                   `json:"recovery_profile,omitempty"`
+	ProvenancePackage   backupstrategy.DirectArchiveProvenancePackageManifestV2  `json:"provenance_package,omitzero"`
 }
 
 type directArchiveResumeMarker struct {
@@ -204,9 +210,11 @@ func applyPreparedDirectArchiveResult(result *DirectArchiveResult, prepared back
 	result.ManifestSHA256 = prepared.ManifestSHA256
 	result.ManifestSchema = preparedDirectArchiveSchema(prepared)
 	result.VerificationProfile = preparedDirectArchiveVerificationProfile(prepared)
+	result.RecoveryProfile = ""
 	if prepared.ManifestV2 != nil {
 		manifest := *prepared.ManifestV2
 		result.ManifestV2 = &manifest
+		result.RecoveryProfile = manifest.RecoveryProfile
 		result.Manifest = nil
 		result.OperationalPackageID = manifest.OperationalPackage.PackageID
 		result.OperationalPackageManifestSHA256 = manifest.OperationalPackage.ManifestSHA256
@@ -234,8 +242,8 @@ func ArchiveCanonicalRoots(ctx context.Context, input DirectArchiveInput) (Direc
 	if cfg.Snapshots.Backend != SnapshotBackendBorg {
 		return DirectArchiveResult{}, fmt.Errorf("direct canonical-root archives require the existing Borg snapshot backend")
 	}
-	backend := NewBorgSnapshotBackend(cfg)
-	return backend.ArchiveCanonicalRoots(ctx, DirectArchiveInput{Config: cfg, Request: input.Request, RequestV2: input.RequestV2, RequestV3: input.RequestV3, NotesRecoveryPublicationsRoot: input.NotesRecoveryPublicationsRoot, Progress: input.Progress})
+	input.Config = cfg
+	return NewBorgSnapshotBackend(cfg).ArchiveCanonicalRoots(ctx, input)
 }
 
 func (b BorgSnapshotBackend) ArchiveCanonicalRoots(ctx context.Context, input DirectArchiveInput) (DirectArchiveResult, error) {
@@ -375,10 +383,18 @@ func (b BorgSnapshotBackend) ArchiveCanonicalRoots(ctx context.Context, input Di
 	} else {
 		result.StageDurationsMS["source_manifest_preparation"] = time.Since(prepareStarted).Milliseconds()
 	}
+	if prepared.ManifestV2.HasFilesystems() {
+		if _, err := wholeRootSourceIdentity(prepared); err != nil {
+			return result, directArchiveFailure(&result, DirectArchiveCodeSourceUnstable, false, err)
+		}
+	}
 	applyPreparedDirectArchiveResult(&result, prepared)
 	roots := input.Request.Roots
 	if input.RequestV2 != nil {
 		roots = input.RequestV2.Roots
+	}
+	if prepared.ManifestV2.HasFilesystems() && input.ApplicationDataRoot != "" {
+		roots = []backupstrategy.DirectArchiveRoot{{Name: "application_data", Path: input.ApplicationDataRoot}}
 	}
 	notesSelected, notesHeld := collectNotesRecoveryPublications(ctx, roots, input.NotesRecoveryPublicationsRoot, cfg)
 	result.NotesRecovery = notesHeld
@@ -418,9 +434,20 @@ func (b BorgSnapshotBackend) ArchiveCanonicalRoots(ctx context.Context, input Di
 	operationErr := WithRemoteLock(ctx, cfg, RemoteLockOptions{
 		Operation: "borg.direct_archive", Wait: RemoteLockEffectfulWait(cfg),
 	}, func(ctx context.Context) error {
+		if prepared.ManifestV2.HasFilesystems() {
+			if err := requireEncryptedBorgRepository(ctx, runner); err != nil {
+				return directArchiveFailure(&result, DirectArchiveCodeArchiveInvalid, false, err)
+			}
+		}
 		defer func() {
 			if result.Committed && result.Status == DirectArchiveStatusSucceeded {
 				protectArchivedNotesRecovery(ctx, runner, cfg, &result, notesSelected)
+				if input.OpenClawSHA256 != "" {
+					result.Checks["openclaw_recovery"] = DirectArchiveStatusFailed
+					if archivedOpenClawMatches(ctx, runner, result.Archive, input.ApplicationDataRoot, input.OpenClawSHA256) {
+						result.Checks["openclaw_recovery"] = DirectArchiveStatusSucceeded
+					}
+				}
 			}
 		}()
 		archives, listErr := listBorgArchives(ctx, runner)
@@ -482,9 +509,20 @@ func (b BorgSnapshotBackend) ArchiveCanonicalRoots(ctx context.Context, input Di
 				createCommand.Args = append([]string{"create", "--progress", "--log-json"}, createArgs[1:]...)
 				createCommand.Progress = func(progress BorgProgress) { notify("borg.create", &progress) }
 			}
+			sourceBefore, err := wholeRootSourceIdentity(prepared)
+			if err != nil {
+				return directArchiveFailure(&result, DirectArchiveCodeSourceUnstable, false, err)
+			}
 			createStarted := time.Now()
 			createOut, createErr := runner.Run(ctx, createCommand)
 			result.StageDurationsMS["create"] = time.Since(createStarted).Milliseconds()
+			sourceAfter, err := wholeRootSourceIdentity(prepared)
+			if err != nil {
+				return directArchiveFailure(&result, DirectArchiveCodeSourceUnstable, false, err)
+			}
+			if !sameArchiveSourceRoots(sourceBefore, sourceAfter) {
+				return directArchiveFailure(&result, DirectArchiveCodeSourceUnstable, false, fmt.Errorf("archive source directory changed during capture"))
+			}
 			if createErr != nil {
 				result.Checks["borg_create_pending"] = DirectArchiveStatusFailed
 				if v2 && ctx.Err() == nil && !errors.Is(createErr, context.Canceled) && !errors.Is(createErr, context.DeadlineExceeded) && borgCommandHasExitCode(createErr) {
@@ -743,7 +781,7 @@ func verifyCompatibleDirectArchiveResumeEnvelope(actual, expected backupstrategy
 	if preparedDirectArchiveIsV2(actual) == preparedDirectArchiveIsV2(expected) {
 		return verifyDirectArchiveResumeEnvelope(actual, expected)
 	}
-	if preparedDirectArchiveIsV2(actual) || !preparedDirectArchiveIsV2(expected) {
+	if preparedDirectArchiveIsV2(actual) || !preparedDirectArchiveIsV2(expected) || expected.ManifestV2.RecoveryProfile != "" {
 		return fmt.Errorf("direct archive manifest schema transition is not compatible")
 	}
 	actualRaw, err := json.Marshal(compatibleDirectArchiveResumeEnvelope(actual))
@@ -825,6 +863,7 @@ func immutableDirectArchiveResumeEnvelope(prepared backupstrategy.PreparedDirect
 			Exclusions:          append([]backupstrategy.DirectArchiveExclusion(nil), manifest.Exclusions...),
 			Roots:               append([]backupstrategy.DirectArchiveRootManifestV2(nil), manifest.Roots...),
 			OperationalPackage:  manifest.OperationalPackage,
+			RecoveryProfile:     manifest.RecoveryProfile,
 			ProvenancePackage:   manifest.ProvenancePackage,
 		}
 	}
@@ -997,8 +1036,14 @@ func writeDirectArchiveEvidence(stateDir string, prepared backupstrategy.Prepare
 func directArchiveCreateArgs(cfg Config, pendingArchive string, prepared backupstrategy.PreparedDirectArchiveManifest) []string {
 	archiveTimestamp := preparedDirectArchiveCreatedAt(prepared).UTC().Truncate(time.Second).Format(time.RFC3339)
 	args := []string{"create", "--json", "--stats", "--timestamp", archiveTimestamp}
-	if prepared.ManifestV2 != nil {
+	if manifest := prepared.ManifestV2; manifest != nil {
 		args = append(args, "--files-cache", "ctime,size,inode", "--files-changed", "ctime")
+		if manifest.HasFilesystems() {
+			args = append(args, "--one-file-system")
+		}
+		if manifest.HasWholeUserRoots() {
+			args = append(args, "--one-file-system", "--pattern=! "+unownedStoragePattern(manifest))
+		}
 	}
 	if cfg.Snapshots.Borg.Compression != "" {
 		args = append(args, "--compression", cfg.Snapshots.Borg.Compression)
@@ -1037,14 +1082,48 @@ func directArchiveCreateArgs(cfg Config, pendingArchive string, prepared backups
 	for _, root := range roots {
 		rootArchivePaths[root.name] = root.archivePath
 	}
+	if prepared.ManifestV2.HasFilesystems() {
+		packageSources := []string{operationalSource}
+		for _, dep := range backupstrategy.AdditionalNotesRecoveryPackages(prepared) {
+			packageSources = append(packageSources, dep.Package.SourcePath)
+		}
+		for _, source := range packageSources {
+			args = append(args, "--pattern=+ pp:"+strings.TrimPrefix(filepath.ToSlash(source), "/"))
+		}
+		for _, exclusion := range exclusions {
+			args = append(args, "--pattern=! pp:"+path.Join(rootArchivePaths[exclusion.Root], exclusion.RelativePath))
+		}
+		args = append(args, "::"+pendingArchive, backupstrategy.DirectArchiveEvidenceDir)
+		args = append(args, packageSources...)
+		// Canonical sort places data before system. Starting at the mounted
+		// data root keeps Borg from emitting its mountpoint twice.
+		for _, root := range roots {
+			args = append(args, root.sourcePath)
+		}
+		return args
+	}
 	for _, exclusion := range exclusions {
 		args = append(args, "--exclude", "pp:"+path.Join(rootArchivePaths[exclusion.Root], exclusion.RelativePath))
 	}
 	args = append(args, "::"+pendingArchive, backupstrategy.DirectArchiveEvidenceDir)
-	for _, root := range roots {
-		args = append(args, root.sourcePath)
+	var storage backupstrategy.DirectArchiveRoot
+	if prepared.ManifestV2.HasWholeUserRoots() {
+		for _, root := range roots {
+			if root.name == backupstrategy.UserStorageArchiveRoot {
+				storage = backupstrategy.DirectArchiveRoot{Name: root.name, Path: root.sourcePath}
+				break
+			}
+		}
 	}
-	args = append(args, operationalSource, provenanceSource)
+	for _, root := range roots {
+		if !backupstrategy.DirectArchiveStorageContains(storage, backupstrategy.DirectArchiveRoot{Name: root.name, Path: root.sourcePath}) {
+			args = append(args, root.sourcePath)
+		}
+	}
+	args = append(args, operationalSource)
+	if provenanceSource != "" {
+		args = append(args, provenanceSource)
+	}
 	for _, dep := range backupstrategy.AdditionalNotesRecoveryPackages(prepared) {
 		args = append(args, dep.Package.SourcePath)
 	}
@@ -1101,33 +1180,28 @@ func readAndVerifyDirectArchiveForExpected(ctx context.Context, runner BorgComma
 		}
 	}
 
+	if err := verifyWholeRootArchive(ctx, runner, archive, prepared); err != nil {
+		return backupstrategy.PreparedDirectArchiveManifest{}, evidence, err
+	}
 	if err := verifyArchivedHermesRecovery(ctx, runner, archive, prepared); err != nil {
 		return backupstrategy.PreparedDirectArchiveManifest{}, evidence, err
 	}
 	return prepared, evidence, nil
 }
 
-// readAndVerifyDirectArchive preserves the existing v1 reader contract for
-// fetch and retention callers outside Slice 2. New routine creates use the
-// expected-schema variant above so v2 can take its bounded verification path.
-func readAndVerifyDirectArchive(ctx context.Context, runner BorgCommandRunner, cfg Config, archive string) (backupstrategy.PreparedDirectArchiveManifest, error) {
+// verifyLegacyDirectArchive checks the complete v1 payload against its
+// authenticated manifest for fetch and retention.
+func verifyLegacyDirectArchive(ctx context.Context, runner BorgCommandRunner, archive string, prepared backupstrategy.PreparedDirectArchiveManifest) error {
+	if prepared.ManifestV2 != nil {
+		return fmt.Errorf("legacy direct archive verification requires a v1 manifest")
+	}
 	if _, err := runner.Run(ctx, BorgCommand{Args: []string{"info", "--json", "::" + archive}}); err != nil {
-		return backupstrategy.PreparedDirectArchiveManifest{}, err
+		return err
 	}
 	if _, err := runner.Run(ctx, BorgCommand{Args: []string{"check", "::" + archive}}); err != nil {
-		return backupstrategy.PreparedDirectArchiveManifest{}, err
+		return err
 	}
-	prepared, err := readAuthenticatedDirectArchiveManifest(ctx, runner, cfg, archive)
-	if err != nil {
-		return backupstrategy.PreparedDirectArchiveManifest{}, err
-	}
-	if prepared.ManifestV2 != nil {
-		return backupstrategy.PreparedDirectArchiveManifest{}, fmt.Errorf("v2 direct archive fetch and restore verification is not available before Slice 3")
-	}
-	if err := verifyDirectArchivePayload(ctx, runner, archive, prepared); err != nil {
-		return backupstrategy.PreparedDirectArchiveManifest{}, err
-	}
-	return prepared, nil
+	return verifyDirectArchivePayload(ctx, runner, archive, prepared)
 }
 
 func applyDirectArchiveVerificationEvidence(result *DirectArchiveResult, evidence directArchiveVerificationEvidence) {
@@ -1471,6 +1545,18 @@ func borgArchiveExists(archives []borgArchiveItem, name string) bool {
 	return false
 }
 
+// Check the committed member, including canonical replay. Never infer inclusion
+// from the live export or from the enclosing root being selected.
+func archivedOpenClawMatches(ctx context.Context, runner BorgCommandRunner, archive, appRoot, digest string) bool {
+	name := strings.TrimPrefix(filepath.ToSlash(filepath.Join(appRoot, "openclaw-recovery", "latest.tar.gz")), "/")
+	out, err := runner.Run(ctx, BorgCommand{Args: []string{
+		"list", "--json-lines", "--format", "{path}{type}{mode}{health}{size}{sha256}", "::" + archive, "pp:" + name,
+	}})
+	var item directArchiveListItem
+	return err == nil && json.Unmarshal(out, &item) == nil && item.Path == name && item.Type == "-" &&
+		item.Mode == "-rw-------" && item.Healthy && item.Size > 0 && item.SHA256 == digest
+}
+
 func directArchiveFailure(result *DirectArchiveResult, code string, retryable bool, err error) error {
 	result.Status = DirectArchiveStatusFailed
 	result.Code = code
@@ -1487,136 +1573,185 @@ func directArchiveFailure(result *DirectArchiveResult, code string, retryable bo
 	return err
 }
 
+const (
+	hermesRecoveryNamespaceListLimit = 16 << 20
+	hermesRecoveryHashListLimit      = 1 << 20
+	hermesRecoveryHashMaxPrefixes    = 32
+	hermesRecoveryHashMaxArgBytes    = 16 << 10
+)
+
+type hermesRecoveryListItem struct {
+	directArchiveListItem
+	UID *uint32 `json:"uid"`
+}
+
 func verifyArchivedHermesRecovery(ctx context.Context, runner BorgCommandRunner, archive string, prepared backupstrategy.PreparedDirectArchiveManifest) error {
 	packages := prepared.Manifest.HermesRecovery
 	if prepared.ManifestV2 != nil {
 		packages = prepared.ManifestV2.HermesRecovery
 	}
-	if len(packages) > 0 {
-		// Prove the entire recovery namespace first. A transient rogue sibling
-		// captured by Borg cannot hide outside the per-package hash queries.
-		recoveryRoot := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(packages[0].Path)), "/")
-		files := map[string]hermesprofile.File{}
-		dirs := map[string]bool{recoveryRoot: true}
-		for _, pkg := range packages {
-			root := strings.TrimPrefix(filepath.ToSlash(pkg.Path), "/")
-			if path.Dir(root) != recoveryRoot || dirs[root] || len(pkg.Files) != 2 {
-				return fmt.Errorf("mixed Hermes recovery namespaces")
-			}
-			dirs[root] = true
-			for _, f := range pkg.Files {
-				if (f.Path != hermesprofile.ManifestFile && f.Path != hermesprofile.PayloadFile) || f.Mode != 0440 {
-					return fmt.Errorf("invalid Hermes package file declaration")
-				}
-				if _, exists := files[root+"/"+f.Path]; exists {
-					return fmt.Errorf("duplicate Hermes package file declaration")
-				}
-				files[root+"/"+f.Path] = f
-			}
+	if len(packages) == 0 {
+		return nil
+	}
+
+	recoveryRoot := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(packages[0].Path)), "/")
+	files := make(map[string]hermesprofile.File, 2*len(packages))
+	dirs := map[string]bool{recoveryRoot: true}
+	packageRoots := make([]string, 0, len(packages))
+	for _, pkg := range packages {
+		root := strings.TrimPrefix(filepath.ToSlash(pkg.Path), "/")
+		if path.Dir(root) != recoveryRoot || dirs[root] || len(pkg.Files) != 2 {
+			return fmt.Errorf("mixed Hermes recovery namespaces")
 		}
-		seen := map[string]bool{}
-		readmePath := recoveryRoot + "/" + hermesprofile.RecoveryReadmeFile
-		var rootOwner, readmeOwner *uint32
-		command := BorgCommand{Args: []string{"list", "--json-lines", "--format", "{path}{type}{mode}{size}{uid}{linktarget}{health}", "::" + archive, "pp:" + recoveryRoot}}
-		err := consumeBorgStream(ctx, runner, command, func(reader io.Reader) error {
-			decoder := json.NewDecoder(io.LimitReader(reader, 16<<20))
-			for {
-				var item struct {
-					directArchiveListItem
-					UID *uint32 `json:"uid"`
-				}
-				if err := decoder.Decode(&item); err == io.EOF {
-					break
-				} else if err != nil {
-					return err
-				}
-				mode, kind, err := parseDirectArchiveBorgMode(item.Mode)
-				if err != nil || seen[item.Path] || !item.Healthy || item.LinkTarget != "" {
-					return fmt.Errorf("unsafe frozen Hermes namespace")
-				}
-				seen[item.Path] = true
-				if dirs[item.Path] {
-					if kind != "directory" || (item.Path != recoveryRoot && mode != 0750) {
-						return fmt.Errorf("invalid frozen Hermes directory")
-					}
-					if item.Path == recoveryRoot {
-						rootOwner = item.UID
-					}
-				} else if item.Path == readmePath {
-					// README is an ordinary workspace contract. Inspect only its
-					// bounded metadata here; v1 retains ordinary-source hashes and
-					// v2 deliberately does not add an ordinary-source hash pass.
-					if kind != "file" || item.Type != "-" || item.Mode != "-rw-r--r--" || mode != hermesprofile.RecoveryReadmeMode || item.Size < 0 || item.Size > hermesprofile.RecoveryReadmeMaxBytes || item.UID == nil {
-						return fmt.Errorf("unsafe frozen recovery README")
-					}
-					readmeOwner = item.UID
-				} else if f, ok := files[item.Path]; !ok || kind != "file" || mode != f.Mode || item.Size != f.Size {
-					return fmt.Errorf("undeclared frozen Hermes recovery entry")
-				}
+		dirs[root] = true
+		packageRoots = append(packageRoots, root)
+		for _, f := range pkg.Files {
+			if (f.Path != hermesprofile.ManifestFile && f.Path != hermesprofile.PayloadFile) || f.Mode != 0440 {
+				return fmt.Errorf("invalid Hermes package file declaration")
 			}
-			expected := len(dirs) + len(files)
-			if seen[readmePath] {
-				expected++
-				if rootOwner == nil || readmeOwner == nil || *readmeOwner != *rootOwner {
-					return fmt.Errorf("frozen recovery README owner mismatch")
-				}
+			filePath := root + "/" + f.Path
+			if _, exists := files[filePath]; exists {
+				return fmt.Errorf("duplicate Hermes package file declaration")
 			}
-			if len(seen) != expected {
-				return fmt.Errorf("incomplete frozen Hermes namespace")
-			}
-			return nil
-		})
-		if err != nil {
-			return err
+			files[filePath] = f
 		}
 	}
-	for _, pkg := range packages {
-		archiveRoot := strings.TrimPrefix(filepath.ToSlash(pkg.Path), "/")
-		want := make(map[string]hermesprofile.File, 2)
-		for _, file := range pkg.Files {
-			want[archiveRoot+"/"+file.Path] = file
+
+	// Prove the entire namespace first so rogue siblings cannot hide outside
+	// the exact package prefixes used by the hash lists.
+	if err := verifyArchivedHermesNamespace(ctx, runner, archive, recoveryRoot, dirs, files); err != nil {
+		return err
+	}
+	for len(packageRoots) > 0 {
+		command := BorgCommand{Args: []string{"list", "--json-lines", "--format", "{path}{type}{mode}{size}{linktarget}{sha256}{health}", "::" + archive}}
+		// Reserve 32 bytes for --lock-wait and its integer value, including
+		// their NUL terminators. Count the terminator of every list argument.
+		argBytes := 32
+		for _, arg := range command.Args {
+			argBytes += len(arg) + 1
 		}
-		seen := map[string]bool{}
-		// Borg computes hashes only for the bounded recovery prefix. Listing also
-		// proves that no substituted links, special files, modes or extra entries
-		// entered the frozen package during its source enumeration.
-		command := BorgCommand{Args: []string{"list", "--json-lines", "--format", "{path}{type}{mode}{size}{linktarget}{sha256}{health}", "::" + archive, "pp:" + archiveRoot}}
-		err := consumeBorgStream(ctx, runner, command, func(reader io.Reader) error {
-			decoder := json.NewDecoder(io.LimitReader(reader, 1<<20))
-			for {
-				var item directArchiveListItem
-				if err := decoder.Decode(&item); err == io.EOF {
-					break
-				} else if err != nil {
-					return err
-				}
-				if seen[item.Path] {
-					return fmt.Errorf("duplicate archived Hermes entry")
-				}
-				seen[item.Path] = true
-				mode, kind, err := parseDirectArchiveBorgMode(item.Mode)
-				if err != nil || !item.Healthy || item.LinkTarget != "" {
-					return fmt.Errorf("unsafe archived Hermes entry")
-				}
-				if item.Path == archiveRoot {
-					if kind != "directory" || mode != 0750 {
-						return fmt.Errorf("invalid archived Hermes directory")
-					}
-					continue
-				}
-				file, ok := want[item.Path]
-				if !ok || kind != "file" || mode != file.Mode || item.Size != file.Size || item.SHA256 != file.SHA256 {
-					return fmt.Errorf("archived Hermes recovery differs from authenticated evidence")
-				}
+		batchSize := min(len(packageRoots), hermesRecoveryHashMaxPrefixes)
+		batchRoots := make(map[string]bool, batchSize)
+		for _, root := range packageRoots[:batchSize] {
+			prefix := "pp:" + root
+			argBytes += len(prefix) + 1
+			if argBytes > hermesRecoveryHashMaxArgBytes {
+				break
 			}
-			if len(seen) != 3 {
-				return fmt.Errorf("archived Hermes recovery is incomplete")
-			}
-			return nil
-		})
-		if err != nil {
+			command.Args = append(command.Args, prefix)
+			batchRoots[root] = true
+		}
+		if len(batchRoots) == 0 {
+			return fmt.Errorf("Hermes package prefix exceeds Borg argument budget")
+		}
+		if err := verifyArchivedHermesHashBatch(ctx, runner, command, batchRoots, files); err != nil {
 			return err
 		}
+		packageRoots = packageRoots[len(batchRoots):]
 	}
 	return nil
+}
+
+func verifyArchivedHermesNamespace(ctx context.Context, runner BorgCommandRunner, archive, recoveryRoot string, dirs map[string]bool, files map[string]hermesprofile.File) error {
+	seen := map[string]bool{}
+	readmePath := recoveryRoot + "/" + hermesprofile.RecoveryReadmeFile
+	var rootOwner, readmeOwner *uint32
+	command := BorgCommand{Args: []string{"list", "--json-lines", "--format", "{path}{type}{mode}{size}{uid}{linktarget}{health}", "::" + archive, "pp:" + recoveryRoot}}
+	err := consumeHermesRecoveryList(ctx, runner, command, hermesRecoveryNamespaceListLimit, func(item hermesRecoveryListItem) error {
+		mode, kind, err := parseDirectArchiveBorgMode(item.Mode)
+		if err != nil || item.Type != item.Mode[:1] || seen[item.Path] || !item.Healthy || item.LinkTarget != "" {
+			return fmt.Errorf("unsafe frozen Hermes namespace")
+		}
+		seen[item.Path] = true
+		if dirs[item.Path] {
+			if kind != "directory" || (item.Path != recoveryRoot && mode != 0750) {
+				return fmt.Errorf("invalid frozen Hermes directory")
+			}
+			if item.Path == recoveryRoot {
+				rootOwner = item.UID
+			}
+		} else if item.Path == readmePath {
+			// README is an ordinary workspace contract. Inspect only its
+			// bounded metadata here; v1 retains ordinary-source hashes and
+			// v2 deliberately does not add an ordinary-source hash pass.
+			if kind != "file" || item.Mode != "-rw-r--r--" || mode != hermesprofile.RecoveryReadmeMode || item.Size < 0 || item.Size > hermesprofile.RecoveryReadmeMaxBytes || item.UID == nil {
+				return fmt.Errorf("unsafe frozen recovery README")
+			}
+			readmeOwner = item.UID
+		} else if f, ok := files[item.Path]; !ok || kind != "file" || mode != f.Mode || item.Size != f.Size {
+			return fmt.Errorf("undeclared frozen Hermes recovery entry")
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	expected := len(dirs) + len(files)
+	if seen[readmePath] {
+		expected++
+		if rootOwner == nil || readmeOwner == nil || *readmeOwner != *rootOwner {
+			return fmt.Errorf("frozen recovery README owner mismatch")
+		}
+	}
+	if len(seen) != expected {
+		return fmt.Errorf("incomplete frozen Hermes namespace")
+	}
+	return nil
+}
+
+func verifyArchivedHermesHashBatch(ctx context.Context, runner BorgCommandRunner, command BorgCommand, batchRoots map[string]bool, files map[string]hermesprofile.File) error {
+	seen := map[string]bool{}
+	err := consumeHermesRecoveryList(ctx, runner, command, hermesRecoveryHashListLimit, func(item hermesRecoveryListItem) error {
+		if seen[item.Path] {
+			return fmt.Errorf("duplicate archived Hermes entry")
+		}
+		seen[item.Path] = true
+		mode, kind, err := parseDirectArchiveBorgMode(item.Mode)
+		if err != nil || item.Type != item.Mode[:1] || !item.Healthy || item.LinkTarget != "" {
+			return fmt.Errorf("unsafe archived Hermes entry")
+		}
+		if batchRoots[item.Path] {
+			if kind != "directory" || mode != 0750 {
+				return fmt.Errorf("invalid archived Hermes directory")
+			}
+			return nil
+		}
+		file, ok := files[item.Path]
+		if !ok || !batchRoots[path.Dir(item.Path)] || kind != "file" || mode != file.Mode || item.Size != file.Size || item.SHA256 != file.SHA256 {
+			return fmt.Errorf("archived Hermes recovery differs from authenticated evidence")
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(seen) != 3*len(batchRoots) {
+		return fmt.Errorf("archived Hermes recovery is incomplete")
+	}
+	return nil
+}
+
+func consumeHermesRecoveryList(ctx context.Context, runner BorgCommandRunner, command BorgCommand, limit int64, check func(hermesRecoveryListItem) error) error {
+	return consumeBorgStream(ctx, runner, command, func(reader io.Reader) error {
+		// Read one byte past the budget so a complete-looking prefix cannot
+		// conceal more output behind the artificial EOF of a limited reader.
+		bounded := &io.LimitedReader{R: reader, N: limit + 1}
+		decoder := json.NewDecoder(bounded)
+		for {
+			var item hermesRecoveryListItem
+			err := decoder.Decode(&item)
+			if bounded.N == 0 {
+				return fmt.Errorf("Hermes recovery list exceeds %d bytes", limit)
+			}
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if err := check(item); err != nil {
+				return err
+			}
+		}
+	})
 }

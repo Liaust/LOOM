@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"time"
 
-	"loom.local/loom/internal/modules"
 	"loom.local/loom/internal/scripts"
 )
 
@@ -715,36 +714,31 @@ type ConnectorUsageDocumentItem struct {
 }
 
 type ModuleFacetItem struct {
-	Key                   string                    `json:"key"`
-	Folder                string                    `json:"folder"`
-	ManifestPath          string                    `json:"manifest_path"`
-	ProjectContractPath   string                    `json:"project_contract_path,omitempty"`
-	ManifestHash          string                    `json:"manifest_hash"`
-	ProjectContractHash   string                    `json:"project_contract_hash,omitempty"`
-	PackageHash           string                    `json:"package_hash"`
-	PackageSizeBytes      int64                     `json:"package_size_bytes"`
-	ModuleID              string                    `json:"module_id"`
-	ModuleName            string                    `json:"module_name"`
-	Version               string                    `json:"version"`
-	ModuleKind            string                    `json:"module_kind"`
-	Description           string                    `json:"description,omitempty"`
-	SourceRef             string                    `json:"source_ref,omitempty"`
-	Manifest              modules.Manifest          `json:"manifest"`
-	ContractStatus        string                    `json:"contract_status"`
-	RegistrationEnabled   bool                      `json:"registration_enabled"`
-	OwnedByProject        bool                      `json:"owned_by_project"`
-	ExposeInProjectPortal bool                      `json:"expose_in_project_portal"`
-	InstallPlan           ModuleProjectInstallPlan  `json:"install_plan"`
-	ExposurePlan          ModuleProjectExposurePlan `json:"exposure_plan"`
-	Validation            ModuleProjectValidation   `json:"validation"`
-	RequirementCount      int                       `json:"requirement_count"`
-	ObjectTypeCount       int                       `json:"object_type_count"`
-	ProviderCount         int                       `json:"provider_count"`
-	CapabilityCount       int                       `json:"capability_count"`
-	UsageDocumentCount    int                       `json:"usage_document_count"`
-	BackupHookCount       int                       `json:"backup_hook_count"`
-	ActivationStatus      string                    `json:"activation_status"`
-	Metadata              map[string]any            `json:"metadata,omitempty"`
+	Key                   string                   `json:"key"`
+	Folder                string                   `json:"folder"`
+	ManifestPath          string                   `json:"manifest_path"`
+	ProjectContractPath   string                   `json:"project_contract_path,omitempty"`
+	ManifestHash          string                   `json:"manifest_hash"`
+	ProjectContractHash   string                   `json:"project_contract_hash,omitempty"`
+	PackageHash           string                   `json:"package_hash"`
+	PackageSizeBytes      int64                    `json:"package_size_bytes"`
+	ModuleID              string                   `json:"module_id"`
+	ModuleName            string                   `json:"module_name"`
+	Version               string                   `json:"version"`
+	ModuleKind            string                   `json:"module_kind"`
+	Description           string                   `json:"description,omitempty"`
+	SourceRef             string                   `json:"source_ref,omitempty"`
+	ContractStatus        string                   `json:"contract_status"`
+	RegistrationEnabled   bool                     `json:"registration_enabled"`
+	OwnedByProject        bool                     `json:"owned_by_project"`
+	ExposeInProjectPortal bool                     `json:"expose_in_project_portal"`
+	InstallPlan           ModuleProjectInstallPlan `json:"install_plan"`
+	Validation            ModuleProjectValidation  `json:"validation"`
+	RequirementCount      int                      `json:"requirement_count"`
+	ObjectTypeCount       int                      `json:"object_type_count"`
+	BackupHookCount       int                      `json:"backup_hook_count"`
+	ActivationStatus      string                   `json:"activation_status"`
+	Metadata              map[string]any           `json:"metadata,omitempty"`
 }
 
 type ModuleProjectContract struct {
@@ -754,7 +748,7 @@ type ModuleProjectContract struct {
 	Project       ModuleProjectProjectSpec  `json:"project,omitempty" yaml:"project"`
 	Registration  ModuleProjectRegistration `json:"registration,omitempty" yaml:"registration"`
 	Install       ModuleProjectInstallPlan  `json:"install,omitempty" yaml:"install"`
-	Exposure      ModuleProjectExposurePlan `json:"exposure,omitempty" yaml:"exposure"`
+	Exposure      ModuleProjectExposurePlan `json:"-" yaml:"exposure"` // Legacy input.
 	Validation    ModuleProjectValidation   `json:"validation,omitempty" yaml:"validation"`
 	Metadata      map[string]any            `json:"metadata,omitempty" yaml:"metadata"`
 }
@@ -774,7 +768,7 @@ type ModuleProjectRegistration struct {
 	Register     *bool `json:"register,omitempty" yaml:"register"`
 	AutoRegister *bool `json:"auto_register,omitempty" yaml:"auto_register"`
 	AutoInstall  *bool `json:"auto_install,omitempty" yaml:"auto_install"`
-	AutoExpose   *bool `json:"auto_expose,omitempty" yaml:"auto_expose"`
+	AutoExpose   *bool `json:"-" yaml:"auto_expose"` // Legacy input.
 }
 
 type ModuleProjectInstallPlan struct {
@@ -792,7 +786,7 @@ type ModuleProjectExposurePlan struct {
 }
 
 type ModuleProjectValidation struct {
-	RequireUsageDocsForCapabilities      bool `json:"require_usage_docs,omitempty" yaml:"require_usage_docs"`
+	RequireUsageDocsForCapabilities      bool `json:"-" yaml:"require_usage_docs"` // Legacy input.
 	RequireBackupHooksForStatefulStorage bool `json:"require_backup_hooks_for_stateful_storage,omitempty" yaml:"require_backup_hooks_for_stateful_storage"`
 }
 

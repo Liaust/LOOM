@@ -1,12 +1,40 @@
 package portal
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
 	"loom.local/loom/internal/knowledge"
+	"loom.local/loom/internal/response"
 )
+
+type compactNotesSearchClient struct{ *fakePortalClient }
+
+func (compactNotesSearchClient) SearchKnowledgeFiles(context.Context, string, knowledge.NotesSearchInput) (response.Envelope[knowledge.FileSearchResultSet], error) {
+	return response.Success("search", knowledge.FileSearchResultSet{Query: "orchid", Mode: "lexical", Results: []knowledge.FileSearchResult{
+		{FileID: "indexed", Title: "Field report", Path: "/synthetic/brief.pdf", Content: "indexed_text", Location: "page:2", Excerpt: "An orchid under glass"},
+		{FileID: "metadata", Title: "Draft name", Path: "/synthetic/brief-draft.pdf", Content: "metadata_only", Location: "page:9"},
+	}}), nil
+}
+
+func TestPortalCompactFileSearchKeepsPassageLocation(t *testing.T) {
+	msg := notesSearchCmd(compactNotesSearchClient{newFakePortalClient()}, "search", "orchid")().(notesSearchLoadedMsg)
+	if msg.Err != nil {
+		t.Fatal(msg.Err)
+	}
+	data := NotesSearchData{Query: msg.Query, Input: msg.Input, ResultSet: msg.ResultSet, Status: ScreenLoadLoaded}
+	output := RenderNotesSearchWithSelection(testMode(), data.Query, data, 0, 160, 60)
+	for _, want := range []string{"/synthetic/brief.pdf", "page:2", "coverage is unknown"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("file result lost %q", want)
+		}
+	}
+	if strings.Contains(output, "page:9") {
+		t.Fatal("metadata result displayed a passage location")
+	}
+}
 
 func TestNotesArchivePortalRequestIdentity(t *testing.T) {
 	active := notesSearchInputFromQuery("cobalt lifecycle:active")

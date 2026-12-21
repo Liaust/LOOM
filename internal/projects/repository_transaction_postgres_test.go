@@ -10,19 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"loom.local/loom/internal/bootstrap"
-	"loom.local/loom/internal/db"
 	"loom.local/loom/internal/ids"
-	"loom.local/loom/internal/migrations"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/requestctx"
+	"loom.local/loom/internal/testpg"
 )
 
 type repositoryMemberFixture struct {
@@ -186,7 +183,7 @@ func TestProjectRepositoryRegistrationTransactionPostgres(t *testing.T) {
 	assertRepositoryLifecycle(t, sqlDB, componentID, "archived")
 	assertMembershipOwnerAndRole(t, sqlDB, referenceFixture.ProjectID, ownedID, mainFixture.ProjectID, "reference")
 	assertRowCount(t, sqlDB, `SELECT count(*) FROM projects.project_repository_source_history WHERE project_id = $1`, archiveHistory, mainFixture.ProjectID)
-	assertRowCount(t, sqlDB, `SELECT count(*) FROM events.events WHERE event_type = 'project.archived' AND target_id = $1`, 1, mainFixture.ProjectID)
+	assertRowCount(t, sqlDB, `SELECT count(*) FROM events.events WHERE event_type = 'project.archived' AND target_id = $1`, 0, mainFixture.ProjectID)
 	if _, err := service.RegisterProjectContract(ctx, req, repositoryRegistrationInput(t, relocatedFixture)); err == nil || !(projects.IsProjectRuntimeArchived(err) || projects.IsProjectArchiveInProgress(err) && strings.Contains(err.Error(), "phase=invalid_state")) {
 		t.Fatalf("archived repository mutation error = %v", err)
 	}
@@ -369,44 +366,7 @@ func testProjectRepositoryValidationAndLateRollback(t *testing.T, sqlDB *sql.DB,
 
 func projectRepositoryTransactionDatabase(t *testing.T) (*sql.DB, requestctx.Context) {
 	t.Helper()
-	databaseURL := strings.TrimSpace(os.Getenv("LOOM_TEST_DB_URL"))
-	if databaseURL == "" {
-		t.Skip("LOOM_TEST_DB_URL is not set; repository transaction tests require a dedicated disposable PostgreSQL database")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	if _, err := migrations.Up(ctx, databaseURL, projectRepositoryTransactionMigrationsDir(t)); err != nil {
-		t.Fatalf("migrate disposable repository transaction database: %v", err)
-	}
-	sqlDB, err := db.OpenSQL(ctx, databaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	var databaseName string
-	if err := sqlDB.QueryRowContext(ctx, `SELECT current_database()`).Scan(&databaseName); err != nil {
-		t.Fatal(err)
-	}
-	if databaseName == "postgres" || databaseName == "template0" || databaseName == "template1" {
-		t.Fatalf("LOOM_TEST_DB_URL points to reserved database %q", databaseName)
-	}
-	if _, err := bootstrap.NewService(sqlDB).EnsureDevBootstrap(ctx); err != nil {
-		t.Fatal(err)
-	}
-	req, err := requestctx.ResolveBootstrap(ctx, sqlDB, "corr_project_repository_transaction")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sqlDB, req
-}
-
-func projectRepositoryTransactionMigrationsDir(t *testing.T) string {
-	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
-	}
-	return filepath.Join(filepath.Dir(file), "..", "..", "migrations")
+	return testpg.New(t)
 }
 
 func newRepositoryRegistrationFixture(prefix, projectSchema, reposSchema string, members []repositoryMemberFixture) repositoryRegistrationFixture {

@@ -38,7 +38,14 @@ func ResumeMaintenance(ctx context.Context, input ResumeMaintenanceInput) (Resum
 		result.Status = "refused"
 		return result, nil
 	}
-	if !input.AllowNonProduction && !isProductionMain(input.Runtime) {
+	production := isProductionMain(input.Runtime)
+	if production && input.AllowNonProduction {
+		result.Refused = true
+		result.Refusal = productionDrillRefusal
+		result.Status = "refused"
+		return result, nil
+	}
+	if !input.AllowNonProduction && !production {
 		result.Refused = true
 		result.Refusal = "update maintenance resume requires the production main runtime; pass --allow-non-production only for dev drills"
 		result.Status = "refused"

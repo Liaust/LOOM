@@ -1,6 +1,7 @@
 export const themeOptions=Object.freeze([
   Object.freeze({id:'graphite-jade',name:'Graphite + Jade'}),
   Object.freeze({id:'coffee-cream',name:'Coffee & Cream'}),
+  Object.freeze({id:'vira',name:'VIRA'}),
 ]);
 export const defaultTheme='graphite-jade';
 export const themeKey='workspace-theme';

@@ -262,9 +262,6 @@ func normalizeManifest(manifest Manifest) Manifest {
 		}
 		capability.InputSchemaJSON = objectOrDefault(capability.InputSchemaJSON)
 		capability.OutputSchemaJSON = objectOrDefault(capability.OutputSchemaJSON)
-		if capability.ExecutionAuthorizationLevel == 0 {
-			capability.ExecutionAuthorizationLevel = 1
-		}
 		capability.RiskLevel = strings.TrimSpace(capability.RiskLevel)
 		if capability.RiskLevel == "" {
 			capability.RiskLevel = capabilities.RiskLevelLow
@@ -380,9 +377,6 @@ func validateManifest(root string, manifest Manifest) error {
 		}
 		if !validCapabilityForm(capability.Form) {
 			return fmt.Errorf("capability %q form %q is invalid", capability.EndpointName, capability.Form)
-		}
-		if capability.ExecutionAuthorizationLevel < 1 || capability.ExecutionAuthorizationLevel > 5 {
-			return fmt.Errorf("capability %q execution_authorization_level must be 1-5", capability.EndpointName)
 		}
 		if !validRiskLevel(capability.RiskLevel) {
 			return fmt.Errorf("capability %q risk_level %q is invalid", capability.EndpointName, capability.RiskLevel)

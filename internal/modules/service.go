@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/requestctx"
 )
+
+// LegacyRegistryRequirement is accepted in historical manifests and excluded from native requirements.
+const LegacyRegistryRequirement = "capability_registry"
 
 type Service struct {
 	DB      *sql.DB
@@ -34,22 +37,22 @@ func (s Service) RegisterPackage(ctx context.Context, req requestctx.Context, in
 	input.PackagePath = strings.TrimSpace(input.PackagePath)
 	if input.PackagePath == "" {
 		err := fmt.Errorf("package_path is required")
-		s.appendRegistrationFailed(ctx, req, "", err)
+		reportRegistrationFailure(ctx, req, err)
 		return ModuleRegistration{}, err
 	}
 	if err := requireJSONObject(input.Metadata, "metadata"); err != nil {
-		s.appendRegistrationFailed(ctx, req, input.PackagePath, err)
+		reportRegistrationFailure(ctx, req, err)
 		return ModuleRegistration{}, err
 	}
 
 	loaded, err := LoadPackage(input.PackagePath)
 	if err != nil {
-		s.appendRegistrationFailed(ctx, req, input.PackagePath, err)
+		reportRegistrationFailure(ctx, req, err)
 		return ModuleRegistration{}, err
 	}
 	manifestJSON, err := json.Marshal(loaded.Manifest)
 	if err != nil {
-		s.appendRegistrationFailed(ctx, req, loaded.SourceURI, err)
+		reportRegistrationFailure(ctx, req, err)
 		return ModuleRegistration{}, err
 	}
 
@@ -60,25 +63,22 @@ func (s Service) RegisterPackage(ctx context.Context, req requestctx.Context, in
 	if err == nil {
 		if existing.ManifestHash != loaded.ManifestHash {
 			conflict := fmt.Errorf("module %s version %s already exists with a different manifest hash", loaded.Manifest.Module.ID, loaded.Manifest.Module.Version)
-			s.appendRegistrationFailed(ctx, req, loaded.SourceURI, conflict)
+			reportRegistrationFailure(ctx, req, conflict)
 			return ModuleRegistration{}, conflict
 		}
-		detail, err := s.InspectModuleVersion(ctx, existing.ModuleVersionID)
+		detail, err := inspectModuleVersion(ctx, s.DB, existing.ModuleVersionID, false)
 		if err != nil {
 			return ModuleRegistration{}, err
 		}
 		return ModuleRegistration{
-			Package:        detail.Package,
-			Version:        detail.Version,
-			Requirements:   detail.Requirements,
-			ObjectTypes:    detail.ObjectTypes,
-			Providers:      detail.Providers,
-			Capabilities:   detail.Capabilities,
-			UsageDocuments: detail.UsageDocuments,
-			BackupHooks:    detail.BackupHooks,
-			Registered:     false,
-			Idempotent:     true,
-			Message:        "module version already registered with identical manifest hash",
+			Package:      detail.Package,
+			Version:      detail.Version,
+			Requirements: detail.Requirements,
+			ObjectTypes:  detail.ObjectTypes,
+			BackupHooks:  detail.BackupHooks,
+			Registered:   false,
+			Idempotent:   true,
+			Message:      "module version already registered with identical manifest hash",
 		}, nil
 	}
 
@@ -104,76 +104,23 @@ func (s Service) RegisterPackage(ctx context.Context, req requestctx.Context, in
 	if err != nil {
 		return ModuleRegistration{}, err
 	}
-	providers, err := insertProviderDeclarations(ctx, tx, version.ModuleVersionID, loaded.Manifest)
-	if err != nil {
-		return ModuleRegistration{}, err
-	}
-	capabilityDecls, err := insertCapabilityDeclarations(ctx, tx, version.ModuleVersionID, loaded.Manifest)
-	if err != nil {
-		return ModuleRegistration{}, err
-	}
-	usageDocs, err := insertUsageDocumentDeclarations(ctx, tx, version.ModuleVersionID, loaded.Manifest)
-	if err != nil {
-		return ModuleRegistration{}, err
-	}
 	backupHooks, err := insertBackupHookDeclarations(ctx, tx, version.ModuleVersionID, loaded.Manifest)
 	if err != nil {
 		return ModuleRegistration{}, err
 	}
 
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeModuleManifestValidated,
-		EventLevel:      "audit",
-		Request:         req,
-		TargetKind:      "module_version",
-		TargetID:        version.ModuleVersionID,
-		Status:          "valid",
-		Result:          "validated",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"module_id":         version.ModuleID,
-			"module_version_id": version.ModuleVersionID,
-			"manifest_hash":     version.ManifestHash,
-		},
-	}); err != nil {
-		return ModuleRegistration{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeModuleRegistered,
-		EventLevel:      "audit",
-		Request:         req,
-		TargetKind:      "module_version",
-		TargetID:        version.ModuleVersionID,
-		Status:          version.Status,
-		Result:          "registered",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"module_id":            version.ModuleID,
-			"module_version_id":    version.ModuleVersionID,
-			"module_package_id":    pkg.ModulePackageID,
-			"provider_count":       len(providers),
-			"capability_count":     len(capabilityDecls),
-			"usage_document_count": len(usageDocs),
-			"backup_hook_count":    len(backupHooks),
-		},
-	}); err != nil {
-		return ModuleRegistration{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return ModuleRegistration{}, err
 	}
 
 	return ModuleRegistration{
-		Package:        pkg,
-		Version:        version,
-		Requirements:   requirements,
-		ObjectTypes:    objectTypes,
-		Providers:      providers,
-		Capabilities:   capabilityDecls,
-		UsageDocuments: usageDocs,
-		BackupHooks:    backupHooks,
-		Registered:     true,
-		Message:        "module package registered; no installation or capability exposure was created",
+		Package:      pkg,
+		Version:      version,
+		Requirements: requirements,
+		ObjectTypes:  objectTypes,
+		BackupHooks:  backupHooks,
+		Registered:   true,
+		Message:      "module package registered",
 	}, nil
 }
 
@@ -271,45 +218,27 @@ func (s Service) InspectModule(ctx context.Context, ref string) (ModuleInspectio
 	if err != nil {
 		return ModuleInspection{}, err
 	}
-	latest, err := inspectModuleVersion(ctx, s.DB, list[0].LatestVersionID)
+	latest, err := inspectModuleVersion(ctx, s.DB, list[0].LatestVersionID, false)
 	if err != nil {
 		return ModuleInspection{}, err
 	}
 	return ModuleInspection{
-		Module:         list[0],
-		Versions:       versions,
-		LatestVersion:  latest.Version,
-		Requirements:   latest.Requirements,
-		ObjectTypes:    latest.ObjectTypes,
-		Providers:      latest.Providers,
-		Capabilities:   latest.Capabilities,
-		UsageDocuments: latest.UsageDocuments,
-		BackupHooks:    latest.BackupHooks,
+		Module:        list[0],
+		Versions:      versions,
+		LatestVersion: latest.Version,
+		Requirements:  latest.Requirements,
+		ObjectTypes:   latest.ObjectTypes,
+		BackupHooks:   latest.BackupHooks,
 	}, nil
 }
 
 func (s Service) InspectModuleVersion(ctx context.Context, ref string) (ModuleVersionInspection, error) {
-	return inspectModuleVersion(ctx, s.DB, ref)
+	return inspectModuleVersion(ctx, s.DB, ref, true)
 }
 
-func (s Service) appendRegistrationFailed(ctx context.Context, req requestctx.Context, target string, cause error) {
-	if s.DB == nil || strings.TrimSpace(req.ActorID) == "" || strings.TrimSpace(req.OriginNodeID) == "" {
-		return
-	}
-	_, _ = events.NewService(s.DB).Append(ctx, events.AppendInput{
-		EventType:       events.TypeModuleRegistrationFailed,
-		EventLevel:      "audit",
-		Request:         req,
-		TargetKind:      "module_package",
-		TargetID:        target,
-		Status:          "invalid",
-		Result:          "failed",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"package_path": target,
-			"error":        cause.Error(),
-		},
-	})
+func reportRegistrationFailure(ctx context.Context, req requestctx.Context, cause error) {
+	slog.WarnContext(ctx, "module registration failed", "correlation_id", req.CorrelationID,
+		"error_type", fmt.Sprintf("%T", cause))
 }
 
 func insertPackage(ctx context.Context, tx *sql.Tx, req requestctx.Context, loaded LoadedPackage, metadata json.RawMessage) (ModulePackage, error) {
@@ -384,6 +313,9 @@ func insertRequirements(ctx context.Context, tx *sql.Tx, moduleVersionID string,
 		return nil
 	}
 	for _, key := range manifest.Requires.RuntimeFeatures {
+		if key == LegacyRegistryRequirement {
+			continue
+		}
 		if err := add(RequirementKindRuntimeFeature, key); err != nil {
 			return nil, err
 		}
@@ -426,107 +358,6 @@ func insertObjectTypeDeclarations(ctx context.Context, tx *sql.Tx, moduleVersion
 			obj.Metadata,
 		)
 		decl, err := scanObjectTypeDeclaration(row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, decl)
-	}
-	return out, nil
-}
-
-func insertProviderDeclarations(ctx context.Context, tx *sql.Tx, moduleVersionID string, manifest Manifest) ([]ProviderDeclaration, error) {
-	out := make([]ProviderDeclaration, 0, len(manifest.Provides.Providers))
-	for _, provider := range manifest.Provides.Providers {
-		row := tx.QueryRowContext(ctx, providerDeclarationSelectSQL(`
-			INSERT INTO modules.provider_declarations (
-				module_declaration_id, module_version_id, provider_key, display_name,
-				description, runtime_requirements, health_check_spec, metadata
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		`),
-			ids.NewModuleDeclarationID(),
-			moduleVersionID,
-			provider.ProviderKey,
-			provider.DisplayName,
-			provider.Description,
-			provider.RuntimeRequirements,
-			provider.HealthCheckSpec,
-			provider.Metadata,
-		)
-		decl, err := scanProviderDeclaration(row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, decl)
-	}
-	return out, nil
-}
-
-func insertCapabilityDeclarations(ctx context.Context, tx *sql.Tx, moduleVersionID string, manifest Manifest) ([]CapabilityDeclaration, error) {
-	out := make([]CapabilityDeclaration, 0, len(manifest.Provides.Capabilities))
-	for _, capability := range manifest.Provides.Capabilities {
-		row := tx.QueryRowContext(ctx, capabilityDeclarationSelectSQL(`
-			INSERT INTO modules.capability_declarations (
-				module_declaration_id, module_version_id, provider_key, endpoint_name,
-				capability_class_namespace, capability_class_name, display_name, description,
-				form, input_schema_json, output_schema_json, execution_authorization_level,
-				risk_level, side_effects_json, credential_requirements_json,
-				policy_requirements_json, metadata
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-		`),
-			ids.NewModuleDeclarationID(),
-			moduleVersionID,
-			capability.ProviderKey,
-			capability.EndpointName,
-			capability.CapabilityClassNamespace,
-			capability.CapabilityClassName,
-			capability.DisplayName,
-			capability.Description,
-			capability.Form,
-			capability.InputSchemaJSON,
-			capability.OutputSchemaJSON,
-			capability.ExecutionAuthorizationLevel,
-			capability.RiskLevel,
-			capability.SideEffectsJSON,
-			capability.CredentialRequirementsJSON,
-			capability.PolicyRequirementsJSON,
-			capability.Metadata,
-		)
-		decl, err := scanCapabilityDeclaration(row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, decl)
-	}
-	return out, nil
-}
-
-func insertUsageDocumentDeclarations(ctx context.Context, tx *sql.Tx, moduleVersionID string, manifest Manifest) ([]UsageDocumentDeclaration, error) {
-	out := make([]UsageDocumentDeclaration, 0, len(manifest.Provides.UsageDocuments))
-	for _, doc := range manifest.Provides.UsageDocuments {
-		row := tx.QueryRowContext(ctx, usageDocumentDeclarationSelectSQL(`
-			INSERT INTO modules.usage_document_declarations (
-				module_declaration_id, module_version_id, target_kind, target_ref, title,
-				path, body_format, section_map_json, visibility_policy_json, review_status,
-				content_hash, metadata
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-		`),
-			ids.NewModuleDeclarationID(),
-			moduleVersionID,
-			doc.TargetKind,
-			doc.TargetRef,
-			doc.Title,
-			doc.Path,
-			doc.BodyFormat,
-			doc.SectionMapJSON,
-			doc.VisibilityPolicyJSON,
-			doc.ReviewStatus,
-			doc.ContentHash,
-			doc.Metadata,
-		)
-		decl, err := scanUsageDocumentDeclaration(row)
 		if err != nil {
 			return nil, err
 		}

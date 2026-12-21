@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/url"
 	"sort"
 	"strings"
@@ -19,16 +18,11 @@ const (
 	KindNodeAgent      = "node_agent"
 	KindServiceManager = "service_manager"
 
-	ValidationModeRegister ValidationMode = "register"
-	ValidationModeExecute  ValidationMode = "execute"
-
 	DefaultTimeoutSeconds   = 30
 	DefaultMaxStdoutBytes   = 65536
 	DefaultMaxStderrBytes   = 32768
 	DefaultMaxHTTPBodyBytes = 65536
 )
-
-type ValidationMode string
 
 type Diagnostic struct {
 	Code       string `json:"code"`
@@ -101,23 +95,15 @@ type HTTPConfig struct {
 	Metadata       map[string]any    `json:"metadata,omitempty" yaml:"metadata"`
 }
 
-type ServiceManagerConfig struct {
-	AllowlistKey string `json:"allowlist_key" yaml:"allowlist_key"`
-	Operation    string `json:"operation" yaml:"operation"`
-}
-
-func NormalizeAndValidate(kind string, raw json.RawMessage, mode ValidationMode) ValidationResult {
+func ValidateRegistration(kind string, raw json.RawMessage) ValidationResult {
 	kind = strings.TrimSpace(kind)
 	switch kind {
-	case KindCommand:
-		_, result := DecodeCommand(raw, mode)
-		return result
-	case KindHTTP:
-		_, result := DecodeHTTP(raw, mode)
-		return result
-	case KindServiceManager:
-		_, result := DecodeServiceManager(raw)
-		return result
+	case "script", "workflow", KindCommand, KindHTTP, KindServiceManager:
+		return ValidationResult{
+			RuntimeKind:    kind,
+			Errors:         []Diagnostic{{Code: "generic_execution.retired", Message: "Generic LOOM runtime registration has retired. Use the program or service directly."}},
+			RedactedConfig: Redact(kind, raw),
+		}
 	default:
 		raw = normalizeObject(raw)
 		return ValidationResult{
@@ -129,28 +115,7 @@ func NormalizeAndValidate(kind string, raw json.RawMessage, mode ValidationMode)
 	}
 }
 
-func DecodeServiceManager(raw json.RawMessage) (ServiceManagerConfig, ValidationResult) {
-	result := ValidationResult{RuntimeKind: KindServiceManager}
-	raw = normalizeObject(raw)
-	var cfg ServiceManagerConfig
-	if err := decodeStrict(raw, &cfg); err != nil {
-		result.Errors = append(result.Errors, Diagnostic{Code: "runtime_service_manager.config_invalid", Message: "service manager runtime config must match the closed schema: " + err.Error()})
-		return ServiceManagerConfig{}, finish(result, cfg)
-	}
-	cfg.AllowlistKey = strings.TrimSpace(cfg.AllowlistKey)
-	cfg.Operation = strings.TrimSpace(cfg.Operation)
-	if cfg.AllowlistKey == "" || len(cfg.AllowlistKey) > 63 {
-		result.Errors = append(result.Errors, Diagnostic{Code: "runtime_service_manager.allowlist_key_invalid", Message: "allowlist_key is required and bounded"})
-	}
-	switch cfg.Operation {
-	case "status", "start", "stop", "restart", "logs":
-	default:
-		result.Errors = append(result.Errors, Diagnostic{Code: "runtime_service_manager.operation_invalid", Message: "operation is not supported"})
-	}
-	return cfg, finish(result, cfg)
-}
-
-func DecodeCommand(raw json.RawMessage, mode ValidationMode) (CommandConfig, ValidationResult) {
+func DecodeCommand(raw json.RawMessage) (CommandConfig, ValidationResult) {
 	result := ValidationResult{RuntimeKind: KindCommand}
 	raw = normalizeObject(raw)
 	var cfg CommandConfig
@@ -159,11 +124,11 @@ func DecodeCommand(raw json.RawMessage, mode ValidationMode) (CommandConfig, Val
 		return CommandConfig{}, finish(result, cfg)
 	}
 	cfg = normalizeCommand(cfg)
-	validateCommand(cfg, mode, &result)
+	validateCommand(cfg, &result)
 	return cfg, finish(result, cfg)
 }
 
-func DecodeHTTP(raw json.RawMessage, mode ValidationMode) (HTTPConfig, ValidationResult) {
+func DecodeHTTP(raw json.RawMessage) (HTTPConfig, ValidationResult) {
 	result := ValidationResult{RuntimeKind: KindHTTP}
 	raw = normalizeObject(raw)
 	var cfg HTTPConfig
@@ -172,45 +137,12 @@ func DecodeHTTP(raw json.RawMessage, mode ValidationMode) (HTTPConfig, Validatio
 		return HTTPConfig{}, finish(result, cfg)
 	}
 	cfg = normalizeHTTP(cfg)
-	validateHTTP(cfg, mode, &result)
+	validateHTTP(cfg, &result)
 	return cfg, finish(result, cfg)
 }
 
 func Redact(kind string, raw json.RawMessage) json.RawMessage {
 	return redaction.JSON(normalizeObject(raw), redaction.DefaultProfile())
-}
-
-func IsPrivateOrAllowedHTTPHost(cfg HTTPConfig) bool {
-	if cfg.Network.AllowPublic {
-		return true
-	}
-	parsed, err := url.Parse(cfg.URL)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-	if host == "" {
-		return false
-	}
-	allowed := map[string]bool{
-		"localhost": true,
-		"127.0.0.1": true,
-		"::1":       true,
-	}
-	for _, item := range cfg.Network.AllowedHosts {
-		item = strings.ToLower(strings.TrimSpace(item))
-		if item != "" {
-			allowed[item] = true
-		}
-	}
-	if allowed[host] {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	return ip.IsLoopback() || ip.IsPrivate()
 }
 
 func normalizeCommand(cfg CommandConfig) CommandConfig {
@@ -246,7 +178,7 @@ func normalizeCommand(cfg CommandConfig) CommandConfig {
 	return cfg
 }
 
-func validateCommand(cfg CommandConfig, mode ValidationMode, result *ValidationResult) {
+func validateCommand(cfg CommandConfig, result *ValidationResult) {
 	if len(cfg.Argv) == 0 {
 		addError(result, "runtime_command.argv_required", "argv must contain at least one command element", "argv")
 	}
@@ -284,7 +216,6 @@ func validateCommand(cfg CommandConfig, mode ValidationMode, result *ValidationR
 			addError(result, "runtime_command.env_ref_invalid", "env_refs entries require a target env var and source env name", "env_refs")
 		}
 	}
-	_ = mode
 }
 
 func normalizeHTTP(cfg HTTPConfig) HTTPConfig {
@@ -318,7 +249,7 @@ func normalizeHTTP(cfg HTTPConfig) HTTPConfig {
 	return cfg
 }
 
-func validateHTTP(cfg HTTPConfig, mode ValidationMode, result *ValidationResult) {
+func validateHTTP(cfg HTTPConfig, result *ValidationResult) {
 	switch cfg.Method {
 	case "GET", "POST", "PUT", "PATCH", "DELETE":
 	default:
@@ -361,9 +292,7 @@ func validateHTTP(cfg HTTPConfig, mode ValidationMode, result *ValidationResult)
 			addError(result, "runtime_http.header_env_ref_invalid", "headers_from_env entries require a header name and source env name", "headers_from_env")
 		}
 	}
-	if mode == ValidationModeExecute && !IsPrivateOrAllowedHTTPHost(cfg) {
-		addError(result, "runtime_http.network_denied", "http runtime target is not allowed by network policy", "network")
-	}
+
 }
 
 func finish[T any](result ValidationResult, cfg T) ValidationResult {

@@ -56,6 +56,20 @@ class WorkspaceControlsTest(unittest.TestCase):
         self.call()
         with self.assertRaises(owner.Conflict):self.call(spec=dict(name="Other",prompt="Other",schedule="0 9 * * 1"))
 
+    def test_named_inventory_is_explicit_and_does_not_return_prompts(self):
+        first = self.call()["job"]
+        jobs = owner.strict_jobs(self.home)
+        jobs[-1].get("origin", {}).pop(workspace.MARKER, None)
+        self.path.write_text(json.dumps({"jobs": jobs}))
+        plain = self.call(operation="workspace_info", spec=None)
+        named = self.call(operation="workspace_info", spec=None, include_names=True)
+        self.assertIn("routine", plain["items"][-1]["name"])
+        self.assertEqual(named["items"][-1]["name"], "Review")
+        self.assertNotIn("prompt", named["items"][-1])
+        self.assertEqual(named["items"][-1]["revision"], plain["items"][-1]["revision"])
+        with self.assertRaises(ValueError):self.call(include_names=True)
+        with self.assertRaises(ValueError):self.call(operation="workspace_info", spec=None, include_names="true")
+
     def test_old_resume_cannot_undo_later_pause_or_revive_project_events(self):
         first=self.call()["job"]
         request=dict(operation="workspace_resume",id=first["id"],expected_revision=first["revision"],token="workspace-resume-0001",spec=None)

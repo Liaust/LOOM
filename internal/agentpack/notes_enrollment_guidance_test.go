@@ -15,13 +15,15 @@ func TestNotesEnrollmentGuidanceSeparatesSelectionAndPlacement(t *testing.T) {
 		"Existing collections retain their earlier client roots",
 		"category: research",
 		"does not shorten it",
-		"previews each declared knowledge source's indexing and client selection",
 		"optional `workspace.path`",
-		"Correct `workspace.path`, inspect the fresh plan",
-		"workspace: {include: ['**/*'], exclude: ['**/*']}",
-		"Empty includes default to all files, not none",
+		"An empty include inherits all files",
+		"records that included and excluded every path express no delivery",
+		"Preserve collection/file identities, sync bases, existing exclusions and pending edits",
 		"Do not delete/recreate the collection",
-		"not client placement",
+		"native layout owner",
+		"source move is a different case from client placement",
+		"Keep indexing and bulk transfers paused",
+		"reference_held",
 	} {
 		if !strings.Contains(ref, boundary) {
 			t.Errorf("Notes enrollment guidance lacks %q", boundary)

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -42,103 +41,6 @@ func TestOverviewFilterBoundsAndCursor(t *testing.T) {
 	}
 	if _, err := (Service{}).Overview(t.Context(), OverviewFilter{}); err == nil {
 		t.Fatal("nil database accepted")
-	}
-}
-
-func TestOverviewOccurrenceTiming(t *testing.T) {
-	for _, tc := range []struct {
-		name, kind, expr, zone, next, start, lower, end string
-		status, want                                    string
-	}{
-		{name: "spring skips gap", kind: "cron", expr: "30 2 * * *", zone: "Europe/Amsterdam", next: "2026-03-28T01:30:00Z", lower: "2026-03-29T00:00:00Z", end: "2026-03-31T00:00:00Z", want: "2026-03-30T00:30:00Z"},
-		{name: "fold only first copy", kind: "cron", expr: "30 2 * * *", zone: "Europe/Amsterdam", next: "2026-10-25T00:30:00Z", lower: "2026-10-25T00:00:00Z", end: "2026-10-26T02:00:00Z", want: "2026-10-25T00:30:00Z,2026-10-26T01:30:00Z"},
-		{name: "fold inside repeated hour", kind: "cron", expr: "30 2 * * *", zone: "Europe/Amsterdam", next: "2026-10-25T00:30:00Z", lower: "2026-10-25T01:15:00Z", end: "2026-10-26T02:00:00Z", want: "2026-10-26T01:30:00Z"},
-		{name: "start policy", kind: "cron", expr: "0 * * * *", zone: "UTC", next: "2026-11-02T00:00:00Z", start: "2026-11-02T02:00:00Z", lower: "2026-11-02T00:00:00Z", end: "2026-11-02T03:00:00Z", want: "2026-11-02T02:00:00Z"},
-		{name: "interval keeps phase", kind: "interval", expr: "1h", next: "2020-01-01T00:15:00Z", lower: "2026-11-02T00:30:00Z", end: "2026-11-02T02:15:00Z", want: "2026-11-02T01:15:00Z"},
-		{name: "interval inclusive start", kind: "interval", expr: "1h", next: "2020-01-01T00:15:00Z", lower: "2026-11-02T00:15:00Z", end: "2026-11-02T01:15:00Z", want: "2026-11-02T00:15:00Z"},
-		{name: "interval start bound", kind: "interval", expr: "1h", next: "2026-11-02T00:15:00Z", start: "2026-11-02T01:30:00Z", lower: "2026-11-02T00:00:00Z", end: "2026-11-02T03:00:00Z", want: "2026-11-02T02:15:00Z"},
-		{name: "once persisted now", kind: "one_shot", expr: "now", next: "2026-11-02T01:00:00Z", lower: "2026-11-02T00:00:00Z", end: "2026-11-03T00:00:00Z", want: "2026-11-02T01:00:00Z"},
-		{name: "overdue once not rearmed", kind: "one_shot", expr: "now", next: "2026-11-01T00:00:00Z", lower: "2026-11-02T00:00:00Z", end: "2026-11-03T00:00:00Z"},
-		{name: "paused", kind: "interval", expr: "1h", next: "2026-11-02T01:00:00Z", status: "paused", lower: "2026-11-02T00:00:00Z", end: "2026-11-03T00:00:00Z"},
-		{name: "disabled", kind: "interval", expr: "1h", next: "2026-11-02T01:00:00Z", status: "disabled", lower: "2026-11-02T00:00:00Z", end: "2026-11-03T00:00:00Z"},
-		{name: "completed", kind: "one_shot", expr: "now", next: "2026-11-02T01:00:00Z", status: "completed", lower: "2026-11-02T00:00:00Z", end: "2026-11-03T00:00:00Z"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			at := calendarTime(t, tc.next)
-			status := tc.status
-			if status == "" {
-				status = ScheduleStatusActive
-			}
-			schedule := Schedule{ScheduleID: "schedule_a", Status: status, ScheduleKind: tc.kind, ScheduleExpr: tc.expr, Timezone: tc.zone, NextFireAt: &at}
-			if tc.start != "" {
-				start := calendarTime(t, tc.start)
-				schedule.StartAt = &start
-			}
-			before, _ := json.Marshal(schedule)
-			got, truncated, unavailable, err := overviewOccurrences(t.Context(), []overviewRow{{Item: OverviewSchedule{ScheduleID: schedule.ScheduleID}, Timing: schedule}}, OverviewWindow{Start: calendarTime(t, tc.lower), End: calendarTime(t, tc.end)})
-			if err != nil || truncated || len(unavailable) != 0 {
-				t.Fatalf("preview: %+v %v %v %v", got, truncated, unavailable, err)
-			}
-			var timestamps []string
-			for _, occurrence := range got {
-				timestamps = append(timestamps, occurrence.At.Format(time.RFC3339))
-			}
-			if strings.Join(timestamps, ",") != tc.want {
-				t.Fatalf("got %v, want %s", timestamps, tc.want)
-			}
-			after, _ := json.Marshal(schedule)
-			if string(before) != string(after) {
-				t.Fatal("preview changed schedule")
-			}
-		})
-	}
-}
-
-func TestOverviewOccurrencesFairBoundAndUnavailable(t *testing.T) {
-	start := calendarTime(t, "2026-11-02T00:00:00Z")
-	selected := []overviewRow{}
-	for index := range 100 {
-		id := fmt.Sprintf("schedule_%03d", index)
-		expr := "1s"
-		if index == 99 {
-			expr = "12h"
-		}
-		selected = append(selected, overviewRow{Item: OverviewSchedule{ScheduleID: id}, Timing: Schedule{ScheduleID: id,
-			Status: "active", ScheduleKind: "interval", ScheduleExpr: expr, NextFireAt: &start}})
-	}
-	window := OverviewWindow{Start: start, End: start.Add(24 * time.Hour)}
-	got, truncated, unavailable, err := overviewOccurrences(t.Context(), selected, window)
-	if err != nil || !truncated || len(got) != 500 || len(unavailable) != 0 {
-		t.Fatalf("bound: len=%d truncated=%v unavailable=%v err=%v", len(got), truncated, unavailable, err)
-	}
-	counts := map[string]int{}
-	for index, occurrence := range got {
-		counts[occurrence.ScheduleID]++
-		if index > 0 && got[index-1].At.After(occurrence.At) {
-			t.Fatal("occurrences not chronological")
-		}
-	}
-	if len(counts) != 100 || counts["schedule_099"] != 2 {
-		t.Fatalf("frequent schedule starved slow schedule: %v", counts)
-	}
-	selected = selected[:3]
-	selected[0].Timing.NextFireAt = nil
-	selected[1].Timing.ScheduleExpr = "invalid"
-	selected[2].Timing.Status = "paused"
-	got, truncated, unavailable, err = overviewOccurrences(t.Context(), selected, window)
-	if err != nil || len(got) != 0 || truncated || !reflect.DeepEqual(unavailable, []string{"schedule_000", "schedule_001"}) {
-		t.Fatalf("unavailable timing: %v %v %v %v", got, truncated, unavailable, err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, _, _, err := overviewOccurrences(ctx, selected, window); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancellation: %v", err)
-	}
-	// Exactly 500 matches is complete, not a false-positive cap warning.
-	selected = []overviewRow{{Item: OverviewSchedule{ScheduleID: "schedule_exact"}, Timing: Schedule{Status: "active", ScheduleKind: "interval", ScheduleExpr: "1s", NextFireAt: &start}}}
-	got, truncated, _, err = overviewOccurrences(t.Context(), selected, OverviewWindow{Start: start, End: start.Add(500 * time.Second)})
-	if err != nil || truncated || len(got) != 500 {
-		t.Fatalf("exact bound: %d %v %v", len(got), truncated, err)
 	}
 }
 
@@ -333,13 +235,14 @@ func TestOverviewInventoryBeyondDefaultPageAndPayloadBound(t *testing.T) {
 	}
 }
 
-func TestOverviewEmptyAndUnavailableCoverage(t *testing.T) {
-	for _, withUnavailable := range []bool{false, true} {
-		t.Run(fmt.Sprintf("unavailable_%v", withUnavailable), func(t *testing.T) {
+func TestRetiredClockHistoricalOverview(t *testing.T) {
+	for _, withLegacySchedule := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy_%v", withLegacySchedule), func(t *testing.T) {
 			values := [][]driver.Value{}
-			if withUnavailable {
+			if withLegacySchedule {
 				row := overviewTestValues("schedule_missing_next", time.Now().UTC())
 				row[3] = "active"
+				row[8] = time.Now().UTC().Add(time.Hour)
 				values = append(values, row)
 			}
 			db := overviewTestDB(t, func(query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -349,7 +252,7 @@ func TestOverviewEmptyAndUnavailableCoverage(t *testing.T) {
 				return &overviewTestRows{values: values}, nil
 			})
 			page, err := (Service{DB: db}).Overview(t.Context(), OverviewFilter{Days: 7})
-			if err != nil || !page.Complete || page.PreviewLimited != withUnavailable || page.Coverage.Complete == withUnavailable || page.Window.End.Sub(page.Window.Start) != 7*24*time.Hour {
+			if err != nil || !page.Complete || page.PreviewLimited || !page.Coverage.Complete || len(page.Occurrences) != 0 || page.Window.End.Sub(page.Window.Start) != 7*24*time.Hour {
 				t.Fatalf("coverage: %+v %v", page, err)
 			}
 			if page.Occurrences == nil || page.Items == nil || page.Coverage.UnavailableScheduleIDs == nil {

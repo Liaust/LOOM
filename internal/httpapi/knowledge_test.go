@@ -20,6 +20,7 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"loom.local/loom/internal/boxregistry"
 	"loom.local/loom/internal/config"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/knowledge"
@@ -190,7 +191,8 @@ func TestKnowledgeNotesPassageRejectsIncompleteOrAmbiguousBinding(t *testing.T) 
 	handler := NewServer(Services{}, slog.Default()).Handler()
 	path := "/v1/knowledge/notes/passages/" + ids.NewKnowledgeChunkID()
 	query := url.Values{"object_id": {ids.NewKnowledgeObjectID()}, "version_id": {ids.NewKnowledgeObjectVersionID()}, "source_hash": {"sha256:" + strings.Repeat("a", 64)}}
-	for _, suffix := range []string{"", "?object_id=latest", "?" + query.Encode() + "&latest=true", "?" + query.Encode() + "&version_id=latest", "?" + query.Encode() + "&bad=%zz"} {
+	for _, suffix := range []string{"", "?object_id=latest", "?" + query.Encode() + "&latest=true", "?" + query.Encode() + "&version_id=latest",
+		"?" + query.Encode() + "&bad=%zz", "?" + query.Encode() + "&require_current=invalid", "?" + query.Encode() + "&require_current=true&require_current=false"} {
 		res := httptest.NewRecorder()
 		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path+suffix, nil))
 		if res.Code != 400 || !strings.Contains(res.Body.String(), "knowledge.invalid_passage") {
@@ -201,6 +203,26 @@ func TestKnowledgeNotesPassageRejectsIncompleteOrAmbiguousBinding(t *testing.T) 
 	handler.ServeHTTP(res, httptest.NewRequest(http.MethodPost, path+"?"+query.Encode(), nil))
 	if res.Code != 405 {
 		t.Fatal("non-read reached passage DB")
+	}
+}
+
+func TestKnowledgeNotesPassageAcceptsBoundBoxSelector(t *testing.T) {
+	server := NewServer(Services{}, slog.Default())
+	boxID := ids.NewBoxID()
+	query := url.Values{"object_id": {ids.NewKnowledgeObjectID()}, "version_id": {ids.NewKnowledgeObjectVersionID()},
+		"source_hash": {"sha256:" + strings.Repeat("a", 64)}, "source_lifecycle": {"active"}, "box_id": {boxID}}
+	path := "/v1/knowledge/notes/passages/" + ids.NewKnowledgeChunkID() + "?" + query.Encode()
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	unbound := httptest.NewRecorder()
+	server.handleKnowledgeNotesPassage(unbound, request)
+	if unbound.Code != http.StatusBadRequest {
+		t.Fatalf("unbound selector reached passage reader: %d", unbound.Code)
+	}
+	bound := httptest.NewRecorder()
+	ctx := boxregistry.WithSelection(request.Context(), boxregistry.ResolvedSelection{Origin: "explicit", BoxIDs: []string{boxID}})
+	server.handleKnowledgeNotesPassage(bound, request.WithContext(ctx))
+	if bound.Code != http.StatusInternalServerError || !strings.Contains(bound.Body.String(), "knowledge.notes_passage_failed") {
+		t.Fatalf("bound selector was not passed to the unavailable passage store: %d", bound.Code)
 	}
 }
 

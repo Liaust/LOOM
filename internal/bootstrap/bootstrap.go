@@ -4,12 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 
 	"loom.local/loom/internal/db"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
-	"loom.local/loom/internal/requestctx"
 )
 
 type Summary struct {
@@ -154,35 +151,35 @@ func (s Service) EnsureDevBootstrap(ctx context.Context) (Summary, error) {
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE identity.actors
 		SET home_node_id = $1, default_scope_id = $2, updated_at = now()
-		WHERE actor_id = $3
+		WHERE actor_id = $3 AND (home_node_id, default_scope_id) IS DISTINCT FROM ($1, $2)
 	`, mainNode.ID, actorScope.ID, owner.ID); err != nil {
 		return Summary{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE identity.actors
 		SET home_node_id = $1, default_scope_id = $2, updated_at = now()
-		WHERE actor_id = $3
+		WHERE actor_id = $3 AND (home_node_id, default_scope_id) IS DISTINCT FROM ($1, $2)
 	`, mainNode.ID, systemScope.ID, serviceActor.ID); err != nil {
 		return Summary{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE identity.actors
 		SET home_node_id = $1, default_scope_id = $2, updated_at = now()
-		WHERE actor_id = $3
+		WHERE actor_id = $3 AND (home_node_id, default_scope_id) IS DISTINCT FROM ($1, $2)
 	`, mainNode.ID, systemScope.ID, schedulerActor.ID); err != nil {
 		return Summary{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE identity.actors
 		SET home_node_id = $1, default_scope_id = $2, updated_at = now()
-		WHERE actor_id = $3
+		WHERE actor_id = $3 AND (home_node_id, default_scope_id) IS DISTINCT FROM ($1, $2)
 	`, mainNode.ID, systemScope.ID, devLowActor.ID); err != nil {
 		return Summary{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE nodes.nodes
 		SET home_scope_id = $1, updated_at = now()
-		WHERE node_id = $2
+		WHERE node_id = $2 AND home_scope_id IS DISTINCT FROM $1
 	`, nodeScope.ID, mainNode.ID); err != nil {
 		return Summary{}, err
 	}
@@ -206,12 +203,6 @@ func (s Service) EnsureDevBootstrap(ctx context.Context) (Summary, error) {
 
 	created := ownerCreated || serviceCreated || schedulerCreated || devLowCreated || nodeCreated || systemCreated || nodeScopeCreated || actorScopeCreated || authOwnerCreated || authServiceCreated || authSchedulerCreated || authDevLowCreated
 
-	eventID, eventCreated, err := ensureBootstrapEvent(ctx, tx, serviceActor.ID, mainNode.ID, systemScope.ID)
-	if err != nil {
-		return Summary{}, err
-	}
-	created = created || eventCreated
-
 	if err := tx.Commit(); err != nil {
 		return Summary{}, err
 	}
@@ -221,9 +212,6 @@ func (s Service) EnsureDevBootstrap(ctx context.Context) (Summary, error) {
 		return Summary{}, err
 	}
 	status.Created = created
-	if eventID != "" {
-		status.BootstrapEventID = eventID
-	}
 	return status, nil
 }
 
@@ -256,17 +244,13 @@ func (s Service) BootstrapStatus(ctx context.Context) (Summary, error) {
 	}
 
 	if err := s.DB.QueryRowContext(ctx, `
-		SELECT count(*)
+		SELECT count(*), coalesce((array_agg(event_id ORDER BY created_at, event_id))[1], '')
 		FROM events.events
 		WHERE event_type = 'system.bootstrapped'
-	`).Scan(&summary.BootstrapEventCount); err != nil {
+	`).Scan(&summary.BootstrapEventCount, &summary.BootstrapEventID); err != nil {
 		return Summary{}, err
 	}
-	if summary.BootstrapEventCount == 0 {
-		summary.Missing = append(summary.Missing, "system.bootstrapped event")
-	}
-
-	summary.Ready = len(summary.Missing) == 0 && summary.BootstrapEventCount == 1
+	summary.Ready = len(summary.Missing) == 0
 	return summary, nil
 }
 
@@ -400,55 +384,4 @@ func ensureAuthorization(ctx context.Context, tx *sql.Tx, authorizationID, actor
 		return false, nil
 	}
 	return false, err
-}
-
-func ensureBootstrapEvent(ctx context.Context, tx *sql.Tx, serviceActorID, mainNodeID, systemScopeID string) (string, bool, error) {
-	var existing string
-	err := tx.QueryRowContext(ctx, `
-		SELECT event_id
-		FROM events.events
-		WHERE event_type = 'system.bootstrapped'
-		ORDER BY created_at ASC
-		LIMIT 1
-	`).Scan(&existing)
-	if err == nil {
-		return existing, false, nil
-	}
-	if err != sql.ErrNoRows {
-		return "", false, err
-	}
-
-	req := requestctx.Context{
-		ActorID:       serviceActorID,
-		ActorKey:      "service:loomd",
-		OriginNodeID:  mainNodeID,
-		OriginNodeKey: "main",
-		ScopeID:       systemScopeID,
-		ScopeKey:      "system",
-		CorrelationID: "bootstrap",
-		FreshnessMode: "live_required",
-		Source:        "dev-bootstrap",
-	}
-
-	event, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeSystemBootstrapped,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    systemScopeID,
-		TargetKind: "system",
-		TargetID:   systemScopeID,
-		Status:     "created",
-		Result:     "ok",
-		Payload: map[string]any{
-			"owner_actor_key":   "owner",
-			"service_actor_key": "service:loomd",
-			"main_node_key":     "main",
-			"system_scope_key":  "system",
-		},
-		VisibilityClass: "internal",
-	})
-	if err != nil {
-		return "", false, fmt.Errorf("append bootstrap event: %w", err)
-	}
-	return event.EventID, true, nil
 }

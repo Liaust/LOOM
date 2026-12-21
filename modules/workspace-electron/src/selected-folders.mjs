@@ -79,7 +79,14 @@ export class SelectedFolders {
     const work=JSON.parse(row.record);let page;
     if(work.root&&work.root!==s.root||work.box_id&&work.box_id!==s.box_id)throw Error('Saved selection cursor belongs to another Box.');
     try{page=(await this.remote.json('entries',{root:s.root,box_id:s.box_id,path:row.path,limit:100,...(work.cursor?{cursor:work.cursor}:{})})).data;}
-    catch(error){if(error.status===404){if(!this.active(s))return;if(row.path===s.path){const live=this.list().find(current=>current.id===s.id);live.sourceMissing=true;this.persist(live);}await this.missing(s,row.path);this.db.prepare('DELETE FROM sync_dirty WHERE id=? AND generation=?').run(row.id,row.generation);this.notes.startWatch();return;}throw error;}
+    catch(error){
+      if(error.status!==404||error.code!=='files.not_found')throw error;
+      if(!this.active(s))return;
+      await this.missing(s,row.path);
+      if(!this.active(s))return;
+      if(row.path===s.path){const live=this.list().find(current=>current.id===s.id);live.sourceMissing=true;this.persist(live);}
+      this.db.prepare('DELETE FROM sync_dirty WHERE id=? AND generation=?').run(row.id,row.generation);this.notes.startWatch();return;
+    }
     if(!this.active(s))return;
     if(row.path===s.path&&s.sourceMissing){s.sourceMissing=false;const live=this.list().find(current=>current.id===s.id);delete live.sourceMissing;this.persist(live);}
     if(!Array.isArray(page.entries))throw Error('Invalid selected-folder inventory.');
@@ -123,12 +130,7 @@ export class SelectedFolders {
   }
   async missing(s,relative){
     const records=[...this.notes.records.values()].filter(r=>r.root===s.root&&within(r.path,relative)).sort((a,b)=>b.path.length-a.path.length);
-    for(const r of records){
-      try{await this.notes.refresh(r.path,s.root);}catch(error){
-        if(error.status!==404)throw error;
-        await this.notes.change(()=>this.notes.retireObserved(r,{exists:false,observation:{kind:'source_path_absent',path:relative,at:new Date().toISOString()}}));
-      }
-    }
+    for(const r of records)await this.notes.refresh(r.path,s.root);
     for(const e of this.members(s).filter(e=>within(e.relative_path,relative))){this.db.prepare('DELETE FROM sync_members WHERE id=?').run(id(s.id,e.relative_path));this.db.prepare('DELETE FROM sync_dirty WHERE id=?').run(id(s.id,e.relative_path));}
   }
   syncWatchers(){

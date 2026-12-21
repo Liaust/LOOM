@@ -67,6 +67,25 @@ func receiveDirectory(t *testing.T, s Service, id, kind, destination string, bas
 	return op
 }
 
+func TestInvalidDirectoryRenamesArePermanentWithoutChangingSource(t *testing.T) {
+	s, store, resolver := fixture(t)
+	mkdir(t, resolver.root, "Folder")
+	b := readDirectory(t, s, "Folder")
+	for _, target := range []string{"Folder", "folder", "Folder/child"} {
+		_, err := s.ReceiveDirectory(t.Context(), Request{OperationID: "invalid", Kind: KindRename,
+			FileID: b.File.ID, BaseID: b.Base.ID, Generation: b.Base.Generation, DestinationPath: target})
+		if !errors.Is(err, ErrInvalidOperation) {
+			t.Fatalf("target=%s err=%v", target, err)
+		}
+		if _, err := store.Operation(t.Context(), "invalid"); err == nil {
+			t.Fatal("invalid request queued")
+		}
+	}
+	if _, err := os.Stat(filepath.Join(resolver.root, "Folder")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func mkdir(t *testing.T, root, relative string) string {
 	t.Helper()
 	full := filepath.Join(root, relative)

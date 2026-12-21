@@ -1,4 +1,4 @@
-const samePage=(a,b)=>a?.kind===b?.kind&&a?.root===b?.root&&a?.path===b?.path&&a?.view===b?.view&&JSON.stringify(a?.center)===JSON.stringify(b?.center)&&JSON.stringify(a?.member)===JSON.stringify(b?.member);
+const samePage=(a,b)=>a?.kind===b?.kind&&a?.root===b?.root&&a?.path===b?.path&&(!a?.box_id||!b?.box_id||a.box_id===b.box_id)&&a?.view===b?.view&&JSON.stringify(a?.center)===JSON.stringify(b?.center)&&JSON.stringify(a?.member)===JSON.stringify(b?.member);
 const pageKinds=new Set(['empty','file','directory','knowledge','timeline']);
 const boolean=(value,name)=>{if(typeof value!=='boolean')throw TypeError(`${name} must be a boolean.`);};
 const validPage=page=>{
@@ -33,11 +33,11 @@ export class DocumentTabs {
     if(!slots.has(session.active))throw TypeError('Invalid active tab in session.');
     this.slots=slots;this.activeTab=session.active;this.serial=serial;this.closed=[];
   }
-  key(root,path,member){return JSON.stringify(member?[root,path,member.id,member.archiveRevision]:[root,path]);}
-  get(root,path,member){return this.items.get(this.key(root,path,member));}
+  key(root,path,member,boxID){return JSON.stringify(member?[root,path,member.id,member.archiveRevision]:boxID?[root,path,boxID]:[root,path]);}
+  get(root,path,member,boxID){return this.items.get(this.key(root,path,member,boxID));}
   page(id=this.activeTab){const slot=this.slots.get(id);return slot?.history[slot.cursor];}
-  get active(){const page=this.page();return page?.kind==='file'?this.key(page.root,page.path,page.member):null;}
-  visible(){return [...this.slots].map(([id,slot])=>{const page=this.page(id);return{id,page,value:page.kind==='file'?this.get(page.root,page.path,page.member):null,pinned:slot.pinned===true};});}
+  get active(){const page=this.page();return page?.kind==='file'?this.key(page.root,page.path,page.member,page.box_id):null;}
+  visible(){return [...this.slots].map(([id,slot])=>{const page=this.page(id);return{id,page,value:page.kind==='file'?this.get(page.root,page.path,page.member,page.box_id):null,pinned:slot.pinned===true};});}
   newTab({activate=true,reuseEmpty=true}={}){
     boolean(activate,'activate');boolean(reuseEmpty,'reuseEmpty');
     if(activate&&reuseEmpty&&this.page()?.kind==='empty')return this.activeTab;
@@ -52,14 +52,16 @@ export class DocumentTabs {
     if(step){
       if(!samePage(slot.history[slot.cursor+step],page))throw Error('Navigation changed. Try Back or Forward again.');
       slot.cursor+=step;
+      if(page.box_id&&!slot.history[slot.cursor].box_id)slot.history[slot.cursor].box_id=page.box_id;
     }else if(record&&!samePage(this.page(tab),page)){
       slot.history.splice(slot.cursor+1);slot.history.push({...page});slot.cursor=slot.history.length-1;
       if(slot.history.length>this.historyLimit){slot.history.shift();slot.cursor--;}
     }else if(!record)slot.history[slot.cursor]={...page};
+    else if(page.box_id&&!slot.history[slot.cursor].box_id)slot.history[slot.cursor].box_id=page.box_id;
     if(activate)this.activeTab=tab;return page;
   }
   open(value,{newTab=false,background=false,activate=!background,tab=this.activeTab,step=0,record=true}={}){
-    const page={kind:'file',root:value?.root,path:value?.path,...value?.member?{member:value.member}:{}};
+    const page={kind:'file',root:value?.root,path:value?.path,...value?.member?{member:value.member}:{},...value?.box_id?{box_id:value.box_id}:{}};
     validPage(page);navigationArgs(step,record,activate);boolean(newTab,'newTab');boolean(background,'background');
     if(background&&activate)throw TypeError('A background open cannot activate a tab.');
     const create=newTab||background;
@@ -68,18 +70,19 @@ export class DocumentTabs {
       tab=this.newTab({activate,reuseEmpty:!background});
     }
     this.visit(page,{tab,step,record,activate});
-    const key=this.key(value.root,value.path,value.member);this.items.delete(key);this.items.set(key,value);return value;
+    const key=this.key(value.root,value.path,value.member,value.box_id);this.items.delete(key);this.items.set(key,value);return value;
   }
-  move(root,from,to,localPath){
-    const affected=[...this.items].filter(([,value])=>value.root===root&&(value.path===from||value.path.startsWith(`${from}/`)));
-    if(affected.some(([,value])=>this.items.has(this.key(root,to+value.path.slice(from.length)))))return false;
+  move(root,from,to,localPath,boxID){
+    const within=value=>value.root===root&&(!value.box_id||value.box_id===boxID)&&(value.path===from||value.path?.startsWith(`${from}/`));
+    const affected=[...this.items].filter(([,value])=>within(value));
+    if(affected.some(([,value])=>this.items.has(this.key(root,to+value.path.slice(from.length),value.member,value.box_id))))return false;
     for(const [key]of affected)this.items.delete(key);
     for(const [,value]of affected){
       const suffix=value.path.slice(from.length);value.path=to+suffix;
       value.entry={...value.entry,name:value.path.split('/').pop(),relative_path:value.path};value.local_path=localPath===undefined?undefined:localPath+suffix;
-      this.items.set(this.key(root,value.path),value);
+      this.items.set(this.key(root,value.path,value.member,value.box_id),value);
     }
-    for(const slot of [...this.slots.values(),...this.closed.map(entry=>entry.slot)])for(const page of slot.history)if(page.root===root&&(page.path===from||page.path?.startsWith(`${from}/`)))page.path=to+page.path.slice(from.length);
+    for(const slot of [...this.slots.values(),...this.closed.map(entry=>entry.slot)])for(const page of slot.history)if(within(page))page.path=to+page.path.slice(from.length);
     return true;
   }
   close(id=this.activeTab){
@@ -114,7 +117,7 @@ export class DocumentTabs {
     this.activeTab=order[(index+step%order.length+order.length)%order.length];return this.activeTab;
   }
   prune(protectedDocument=()=>false){
-    const visible=new Set(this.visible().filter(slot=>slot.page.kind==='file').map(slot=>this.key(slot.page.root,slot.page.path,slot.page.member))),removed=[];
+    const visible=new Set(this.visible().filter(slot=>slot.page.kind==='file').map(slot=>this.key(slot.page.root,slot.page.path,slot.page.member,slot.page.box_id))),removed=[];
     for(const [key,value]of this.items){
       if(this.items.size<=this.cacheLimit)break;
       if(visible.has(key)||value.dirty||value.held||protectedDocument(value))continue;

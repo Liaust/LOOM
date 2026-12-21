@@ -3,13 +3,10 @@ package portal
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"loom.local/loom/internal/automation"
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/jobs"
 	"loom.local/loom/internal/nodes"
-	"loom.local/loom/internal/routing"
 	loomsync "loom.local/loom/internal/sync"
 	mainwatchedroots "loom.local/loom/internal/watchedroots"
 )
@@ -71,80 +68,12 @@ func NewScheduleInspectAction(schedule automation.Schedule, sourceScreen string)
 	return action
 }
 
-func NewScheduleFireNowAction(schedule automation.Schedule, sourceScreen string) PortalAction {
-	ref := firstNonEmpty(schedule.ScheduleID, schedule.ScheduleKey)
-	action := PortalAction{
-		ID:            fmt.Sprintf("automation.schedule.%s.fire_now", safeActionID(firstNonEmpty(ref, scheduleLabel(schedule)))),
-		Label:         "Fire Schedule Now",
-		Description:   "Create one manual schedule fire and run the dispatcher immediately.",
-		Domain:        "automation",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "schedule",
-		TargetRef:     ref,
-		TargetLabel:   scheduleLabel(schedule),
-		Risk:          ActionRiskSafeRun,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorScheduleFireNow, Target: ref, Payload: schedulePayload(schedule)},
-		RawCommand:    []string{"loom", "schedule", "fire", ref, "--reason", "portal manual fire"},
-		RawDetails:    schedulePayload(schedule),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This schedule row does not include a schedule ref."
-	} else if schedule.Status == automation.ScheduleStatusDisabled || schedule.Status == automation.ScheduleStatusCompleted {
-		action.State = ActionDisabled
-		action.DisabledReason = "This schedule is not active enough to fire manually."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewSchedulePauseAction(schedule automation.Schedule, sourceScreen string) PortalAction {
-	return scheduleStatusAction(schedule, sourceScreen, "pause", PortalExecutorSchedulePause, "Pause Schedule", "Pause this active schedule.", automation.ScheduleStatusActive)
-}
-
-func NewScheduleResumeAction(schedule automation.Schedule, sourceScreen string) PortalAction {
-	return scheduleStatusAction(schedule, sourceScreen, "resume", PortalExecutorScheduleResume, "Resume Schedule", "Resume this paused schedule.", automation.ScheduleStatusPaused)
-}
-
-func scheduleStatusAction(schedule automation.Schedule, sourceScreen, actionName, executorKind, label, description, requiredStatus string) PortalAction {
-	ref := firstNonEmpty(schedule.ScheduleID, schedule.ScheduleKey)
-	action := PortalAction{
-		ID:            fmt.Sprintf("automation.schedule.%s.%s", safeActionID(firstNonEmpty(ref, scheduleLabel(schedule))), actionName),
-		Label:         label,
-		Description:   description,
-		Domain:        "automation",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "schedule",
-		TargetRef:     ref,
-		TargetLabel:   scheduleLabel(schedule),
-		Risk:          ActionRiskSensitive,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: executorKind, Target: ref, Payload: schedulePayload(schedule)},
-		RawCommand:    []string{"loom", "schedule", actionName, ref, "--reason", "portal action"},
-		RawDetails:    schedulePayload(schedule),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This schedule row does not include a schedule ref."
-	} else if schedule.Status != requiredStatus {
-		action.State = ActionDisabled
-		action.DisabledReason = fmt.Sprintf("This action is available only when the schedule is %s.", requiredStatus)
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
 func NewScheduleFireInspectAction(fire automation.ScheduleFire, sourceScreen string) PortalAction {
 	ref := fire.ScheduleFireID
 	action := PortalAction{
 		ID:            fmt.Sprintf("automation.schedule_fire.%s.inspect", safeActionID(ref)),
 		Label:         "Inspect Schedule Fire",
-		Description:   "Inspect this schedule fire and linked invocation/job/capability call.",
+		Description:   "Inspect this schedule fire and its recorded dispatch references.",
 		Domain:        "automation",
 		SourceScreen:  NormalizeScreen(sourceScreen),
 		TargetKind:    "schedule_fire",
@@ -188,29 +117,6 @@ func NewDirectEventEndpointInspectAction(endpoint automation.DirectEventEndpoint
 	if ref == "" {
 		action.State = ActionDisabled
 		action.DisabledReason = "This endpoint row does not include an endpoint ref."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewDirectEventEndpointTestAction(endpoint automation.DirectEventEndpoint, sourceScreen string) PortalAction {
-	ref := firstNonEmpty(endpoint.EndpointID, endpoint.EndpointSlug)
-	action := PortalAction{
-		ID:             fmt.Sprintf("automation.direct_endpoint.%s.test", safeActionID(firstNonEmpty(ref, endpointLabel(endpoint)))),
-		Label:          "Test Direct Event Endpoint",
-		Description:    "Submit a local endpoint test payload when a dedicated backend test API exists.",
-		Domain:         "automation",
-		SourceScreen:   NormalizeScreen(sourceScreen),
-		TargetKind:     "direct_event_endpoint",
-		TargetRef:      ref,
-		TargetLabel:    endpointLabel(endpoint),
-		Risk:           ActionRiskSensitive,
-		State:          ActionDisabled,
-		DisabledReason: "Direct event endpoint test requires a dedicated backend test API.",
-		InputValues:    map[string]string{},
-		Executor:       PortalActionExecutor{Kind: PortalExecutorUnsupported, Target: ref, Payload: endpointPayload(endpoint)},
-		RawDetails:     endpointPayload(endpoint),
-		RefreshScreen:  NormalizeScreen(sourceScreen),
 	}
 	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
 	return action
@@ -297,205 +203,6 @@ func NewInvocationInspectAction(invocation automation.Invocation, sourceScreen s
 	return action
 }
 
-func NewProviderInspectAction(provider capabilities.ProviderListItem, sourceScreen string) PortalAction {
-	ref := firstNonEmpty(provider.Provider.ProviderID, provider.Provider.ProviderKey, provider.Provider.CompactAddress)
-	action := PortalAction{
-		ID:            fmt.Sprintf("capability.provider.%s.inspect", safeActionID(firstNonEmpty(ref, providerLabel(provider)))),
-		Label:         "Inspect Provider",
-		Description:   "Inspect provider registration, health, endpoints, and usage docs.",
-		Domain:        "capabilities",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "provider",
-		TargetRef:     ref,
-		TargetLabel:   providerLabel(provider),
-		Risk:          ActionRiskInspect,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorProviderInspect, Target: ref, Payload: providerPayload(provider)},
-		RawCommand:    []string{"loom", "provider", "inspect", ref},
-		RawDetails:    providerPayload(provider),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This provider row does not include a provider ref."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewProviderHealthAction(provider capabilities.ProviderListItem, sourceScreen string) PortalAction {
-	ref := firstNonEmpty(provider.Provider.ProviderID, provider.Provider.ProviderKey, provider.Provider.CompactAddress)
-	action := PortalAction{
-		ID:            fmt.Sprintf("capability.provider.%s.health", safeActionID(firstNonEmpty(ref, providerLabel(provider)))),
-		Label:         "Provider Health",
-		Description:   "Inspect the provider health and availability state.",
-		Domain:        "capabilities",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "provider",
-		TargetRef:     ref,
-		TargetLabel:   providerLabel(provider),
-		Risk:          ActionRiskInspect,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorProviderHealth, Target: ref, Payload: providerPayload(provider)},
-		RawCommand:    []string{"loom", "provider", "health", ref},
-		RawDetails:    providerPayload(provider),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This provider row does not include a provider ref."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewProviderAdvertisementInspectAction(ad capabilities.ProviderAdvertisement, sourceScreen string) PortalAction {
-	ref := ad.ProviderAdvertisementID
-	action := PortalAction{
-		ID:            fmt.Sprintf("capability.provider_advertisement.%s.inspect", safeActionID(ref)),
-		Label:         "Inspect Provider Advertisement",
-		Description:   "Inspect provider advertisement validation, review, and upsert state.",
-		Domain:        "capabilities",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "provider_advertisement",
-		TargetRef:     ref,
-		TargetLabel:   ref,
-		Risk:          ActionRiskInspect,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorProviderAdInspect, Target: ref, Payload: providerAdvertisementPayload(ad)},
-		RawCommand:    []string{"loom", "provider-advertisement", "inspect", ref},
-		RawDetails:    providerAdvertisementPayload(ad),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This advertisement row does not include an advertisement ref."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewCapabilityInspectAction(capability capabilities.CapabilityListItem, sourceScreen string) PortalAction {
-	ref := capability.CapabilityEndpoint.CapabilityEndpointID
-	label := capabilityLabel(capability)
-	action := PortalAction{
-		ID:            fmt.Sprintf("capability.endpoint.%s.inspect", safeActionID(firstNonEmpty(ref, label))),
-		Label:         "Inspect Capability",
-		Description:   "Inspect capability schema, risk, provider, endpoint, and docs.",
-		Domain:        "capabilities",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "capability",
-		TargetRef:     ref,
-		TargetLabel:   label,
-		Risk:          ActionRiskInspect,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorCapabilityInspect, Target: firstNonEmpty(ref, capability.CapabilityEndpoint.CompactAddress), Payload: capabilityPayload(capability)},
-		RawCommand:    []string{"loom", "capability", "inspect", firstNonEmpty(ref, capability.CapabilityEndpoint.CompactAddress)},
-		RawDetails:    capabilityPayload(capability),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" && capability.CapabilityEndpoint.CompactAddress == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This capability row does not include a capability ref."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewCapabilityUsageDocsAction(capability capabilities.CapabilityListItem, sourceScreen string) PortalAction {
-	ref := firstNonEmpty(capability.CapabilityEndpoint.CapabilityEndpointID, capability.CapabilityEndpoint.CompactAddress)
-	action := PortalAction{
-		ID:            fmt.Sprintf("capability.endpoint.%s.usage_docs", safeActionID(firstNonEmpty(ref, capabilityLabel(capability)))),
-		Label:         "View Usage Docs",
-		Description:   "View backend usage documents for this capability.",
-		Domain:        "capabilities",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "capability",
-		TargetRef:     ref,
-		TargetLabel:   capabilityLabel(capability),
-		Risk:          ActionRiskInspect,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorCapabilityUsageDocs, Target: ref, Payload: capabilityPayload(capability)},
-		RawCommand:    []string{"loom", "capability", "usage-docs", ref},
-		RawDetails:    capabilityPayload(capability),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This capability row does not include a capability ref."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewCapabilityCallAction(capability capabilities.CapabilityListItem, sourceScreen string) PortalAction {
-	ref := firstNonEmpty(capability.CapabilityEndpoint.CompactAddress, capability.CapabilityEndpoint.CapabilityEndpointID)
-	action := PortalAction{
-		ID:           fmt.Sprintf("capability.endpoint.%s.call", safeActionID(firstNonEmpty(ref, capabilityLabel(capability)))),
-		Label:        "Invoke Capability",
-		Description:  "Call this capability through the router with a minimal JSON payload.",
-		Domain:       "capabilities",
-		SourceScreen: NormalizeScreen(sourceScreen),
-		TargetKind:   "capability",
-		TargetRef:    ref,
-		TargetLabel:  capabilityLabel(capability),
-		Risk:         ActionRiskSensitive,
-		State:        ActionAvailable,
-		InputFields: []PortalActionField{{
-			Name:        "input_json",
-			Label:       "Input JSON",
-			Kind:        ActionFieldTextareaJSON,
-			Required:    false,
-			Value:       "{}",
-			Placeholder: "{}",
-			Help:        "Minimal JSON input sent to the capability.",
-		}},
-		InputValues:   map[string]string{"input_json": "{}"},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorCapabilityCall, Target: ref, Payload: capabilityPayload(capability)},
-		RawCommand:    []string{"loom", "capability", "call", ref, "--input", "{}"},
-		RawDetails:    capabilityPayload(capability),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if reason := capabilityCallDisabledReason(capability); reason != "" {
-		action.State = ActionDisabled
-		action.DisabledReason = reason
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewCapabilityCallInspectAction(call routing.CapabilityCall, sourceScreen string) PortalAction {
-	ref := call.CapabilityCallID
-	action := PortalAction{
-		ID:            fmt.Sprintf("capability.call.%s.inspect", safeActionID(ref)),
-		Label:         "Inspect Capability Call",
-		Description:   "Inspect routing and result state for this capability call.",
-		Domain:        "capabilities",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "capability_call",
-		TargetRef:     ref,
-		TargetLabel:   firstNonEmpty(ref, call.Operation),
-		Risk:          ActionRiskInspect,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorCapabilityCallInspect, Target: ref, Payload: capabilityCallPayload(call)},
-		RawCommand:    []string{"loom", "capability-call", "inspect", ref},
-		RawDetails:    capabilityCallPayload(call),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This capability call row does not include a call ref."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
 func NewJobInspectAction(job jobs.Job, sourceScreen string) PortalAction {
 	ref := job.JobID
 	action := PortalAction{
@@ -572,66 +279,6 @@ func NewJobOutputsInspectAction(job jobs.Job, sourceScreen string) PortalAction 
 	if ref == "" {
 		action.State = ActionDisabled
 		action.DisabledReason = "This job row does not include a job ID."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewJobRetryAction(job jobs.Job, sourceScreen string) PortalAction {
-	ref := job.JobID
-	action := PortalAction{
-		ID:            fmt.Sprintf("job.%s.retry", safeActionID(firstNonEmpty(ref, job.JobType))),
-		Label:         "Retry Job",
-		Description:   "Requeue this failed or timed-out job when attempts remain.",
-		Domain:        "jobs",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "job",
-		TargetRef:     ref,
-		TargetLabel:   jobLabel(job),
-		Risk:          ActionRiskSensitive,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorJobRetry, Target: ref, Payload: jobPayload(job)},
-		RawCommand:    []string{"loom", "job", "retry", ref},
-		RawDetails:    jobPayload(job),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This job row does not include a job ID."
-	} else if reason := jobRetryDisabledReason(job); reason != "" {
-		action.State = ActionDisabled
-		action.DisabledReason = reason
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewJobCancelAction(job jobs.Job, sourceScreen string) PortalAction {
-	ref := job.JobID
-	action := PortalAction{
-		ID:            fmt.Sprintf("job.%s.cancel", safeActionID(firstNonEmpty(ref, job.JobType))),
-		Label:         "Cancel Job",
-		Description:   "Request cancellation for this queued or running job.",
-		Domain:        "jobs",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "job",
-		TargetRef:     ref,
-		TargetLabel:   jobLabel(job),
-		Risk:          ActionRiskSensitive,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorJobCancel, Target: ref, Payload: jobPayload(job)},
-		RawCommand:    []string{"loom", "job", "cancel", ref},
-		RawDetails:    jobPayload(job),
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This job row does not include a job ID."
-	} else if !jobCancellable(job) {
-		action.State = ActionDisabled
-		action.DisabledReason = "This job is not queued or running."
 	}
 	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
 	return action
@@ -881,14 +528,6 @@ func endpointLabel(endpoint automation.DirectEventEndpoint) string {
 	return firstNonEmpty(endpoint.DisplayName, endpoint.EndpointSlug, endpoint.EndpointID)
 }
 
-func providerLabel(provider capabilities.ProviderListItem) string {
-	return firstNonEmpty(provider.Provider.DisplayName, provider.Provider.CompactAddress, provider.Provider.ProviderKey, provider.Provider.ProviderID)
-}
-
-func capabilityLabel(capability capabilities.CapabilityListItem) string {
-	return firstNonEmpty(capability.DisplayName, capability.CapabilityEndpoint.CompactAddress, capability.ClassName, capability.CapabilityEndpoint.CapabilityEndpointID)
-}
-
 func jobLabel(job jobs.Job) string {
 	return firstNonEmpty(job.JobID, job.JobType)
 }
@@ -1024,77 +663,6 @@ func invocationPayload(invocation automation.Invocation) map[string]string {
 		"approval":          stringPtrOrDash(invocation.ApprovalID),
 		"failure_code":      stringPtrOrDash(invocation.FailureCode),
 		"failure_message":   stringPtrOrDash(invocation.FailureMessage),
-	}
-}
-
-func providerPayload(provider capabilities.ProviderListItem) map[string]string {
-	return map[string]string{
-		"provider_id":  provider.Provider.ProviderID,
-		"provider_key": provider.Provider.ProviderKey,
-		"address":      provider.Provider.CompactAddress,
-		"display_name": provider.Provider.DisplayName,
-		"type":         provider.Provider.ProviderType,
-		"node":         provider.Provider.NodeID,
-		"scope":        provider.Provider.ScopeID,
-		"status":       provider.Provider.Status,
-		"health":       provider.HealthStatus,
-		"availability": provider.AvailabilityStatus,
-		"version":      provider.Provider.Version,
-	}
-}
-
-func providerAdvertisementPayload(ad capabilities.ProviderAdvertisement) map[string]string {
-	return map[string]string{
-		"advertisement_id": ad.ProviderAdvertisementID,
-		"origin_node":      ad.OriginNodeID,
-		"provider_id":      stringPtrOrDash(ad.ProviderID),
-		"status":           ad.Status,
-		"hash":             ad.AdvertisementHash,
-		"idempotency":      stringPtrOrDash(ad.IdempotencyKey),
-		"rejection_reason": ad.RejectionReason,
-		"received_at":      timeOrDash(ad.ReceivedAt),
-		"validated_at":     timePtrOrDash(ad.ValidatedAt),
-		"reviewed_at":      timePtrOrDash(ad.ReviewedAt),
-	}
-}
-
-func capabilityPayload(capability capabilities.CapabilityListItem) map[string]string {
-	return map[string]string{
-		"capability_id":    capability.CapabilityEndpoint.CapabilityEndpointID,
-		"address":          capability.CapabilityEndpoint.CompactAddress,
-		"endpoint":         capability.CapabilityEndpoint.EndpointName,
-		"display_name":     capability.DisplayName,
-		"class":            capability.ClassName,
-		"provider_id":      capability.CapabilityEndpoint.ProviderID,
-		"provider_address": capability.ProviderAddress,
-		"provider_key":     capability.ProviderKey,
-		"provider_health":  capability.ProviderHealth,
-		"form":             capability.CapabilityEndpoint.Form,
-		"risk":             capability.CapabilityEndpoint.RiskLevel,
-		"auth_level":       fmt.Sprintf("%d", capability.CapabilityEndpoint.ExecutionAuthorizationLevel),
-		"status":           capability.CapabilityEndpoint.Status,
-		"description":      capability.Description,
-	}
-}
-
-func capabilityCallPayload(call routing.CapabilityCall) map[string]string {
-	return map[string]string{
-		"capability_call_id": call.CapabilityCallID,
-		"key":                call.CapabilityCallKey,
-		"route":              call.RouteID,
-		"correlation":        call.CorrelationID,
-		"idempotency":        stringPtrOrDash(call.IdempotencyKey),
-		"actor":              call.ActorID,
-		"origin_node":        call.OriginNodeID,
-		"target_node":        call.TargetNodeID,
-		"provider":           call.ProviderID,
-		"capability":         call.CapabilityEndpointID,
-		"operation":          call.Operation,
-		"execution_mode":     call.ExecutionMode,
-		"job":                stringPtrOrDash(call.JobID),
-		"status":             call.Status,
-		"error_code":         stringPtrOrDash(call.ErrorCode),
-		"error_message":      stringPtrOrDash(call.ErrorMessage),
 	}
 }
 
@@ -1245,27 +813,6 @@ func backupBatchPtrID(batch *mainwatchedroots.BackupBatch) string {
 	return firstNonEmpty(batch.WatchedRootBackupBatchID, "-")
 }
 
-func jobRetryDisabledReason(job jobs.Job) string {
-	switch job.Status {
-	case jobs.StatusFailed, jobs.StatusTimedOut:
-	default:
-		return "This job is not in a retryable state."
-	}
-	if job.MaxAttempts > 0 && job.AttemptCount >= job.MaxAttempts {
-		return "This job has exhausted its configured attempts; force retry is not exposed in the portal yet."
-	}
-	return ""
-}
-
-func jobCancellable(job jobs.Job) bool {
-	switch job.Status {
-	case jobs.StatusCreated, jobs.StatusQueued, jobs.StatusRunning:
-		return true
-	default:
-		return false
-	}
-}
-
 func jobAttentionAcknowledgeDisabledReason(job jobs.Job) string {
 	if !jobs.JobNeedsFailureAttention(job) {
 		return "This job does not require failed-job attention."
@@ -1324,33 +871,6 @@ func deletionRequestLifecycleDisabledReason(request loomsync.DeletionRequest, ve
 		if status == loomsync.DeletionRequestStatusDenied {
 			return "This deletion request is denied."
 		}
-	}
-	return ""
-}
-
-func capabilityCallDisabledReason(capability capabilities.CapabilityListItem) string {
-	endpoint := capability.CapabilityEndpoint
-	ref := firstNonEmpty(endpoint.CompactAddress, endpoint.CapabilityEndpointID)
-	if ref == "" {
-		return "This capability row does not include a callable target."
-	}
-	if endpoint.Status != "" && !strings.EqualFold(endpoint.Status, "active") {
-		return "This capability endpoint is not active."
-	}
-	form := strings.ToLower(strings.TrimSpace(endpoint.Form))
-	switch form {
-	case "", "query", "read", "inspect":
-	default:
-		return "This capability form is not supported by the minimal portal input renderer."
-	}
-	risk := strings.ToLower(strings.TrimSpace(endpoint.RiskLevel))
-	switch risk {
-	case "", "low", "read", "readonly", "read_only", "inspect", "safe":
-	default:
-		return "This capability risk level requires a stronger portal policy."
-	}
-	if endpoint.ExecutionAuthorizationLevel > 1 {
-		return "This capability requires a higher authorization level than the portal invokes directly in this slice."
 	}
 	return ""
 }

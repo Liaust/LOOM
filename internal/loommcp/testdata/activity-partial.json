@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "covered": {
+    "from": "2026-01-02T06:00:00Z",
+    "until": "2026-01-02T06:00:15Z"
+  },
+  "last_observed_at": "2026-01-02T06:00:15Z",
+  "work": [
+    {
+      "kind": "service",
+      "scope": {
+        "node_id": "fixture-node",
+        "box_id": "fixture_box"
+      },
+      "service_id": "fixture-service",
+      "observed": {
+        "from": "2026-01-02T06:00:00Z",
+        "until": "2026-01-02T06:00:15Z"
+      },
+      "cost": {
+        "cpu_nanoseconds": 34
+      },
+      "evidence": [
+        {
+          "source": "service",
+          "id": "fixture-sample"
+        }
+      ]
+    }
+  ],
+  "trend": [
+    {
+      "scope": {
+        "node_id": "fixture-node",
+        "box_id": "fixture_box"
+      },
+      "window": {
+        "from": "2026-01-02T06:00:00Z",
+        "until": "2026-01-02T06:00:15Z"
+      },
+      "kind": "service_sample",
+      "service_id": "fixture-service",
+      "covered": {
+        "from": "2026-01-02T06:00:00Z",
+        "until": "2026-01-02T06:00:15Z"
+      },
+      "counters": {
+        "cpu_nanoseconds": 34
+      }
+    }
+  ],
+  "evidence": [
+    {
+      "source": "service",
+      "id": "fixture-sample"
+    }
+  ],
+  "gaps": [
+    {
+      "reason": "history_unavailable",
+      "source": "history",
+      "window": {
+        "from": "2026-01-02T06:00:00Z",
+        "until": "2026-01-02T06:01:00Z"
+      }
+    },
+    {
+      "reason": "partial_coverage",
+      "window": {
+        "from": "2026-01-02T06:00:15Z",
+        "until": "2026-01-02T06:01:00Z"
+      }
+    },
+    {
+      "reason": "partial_coverage",
+      "window": {
+        "from": "2026-01-02T06:00:00Z",
+        "until": "2026-01-02T06:01:00Z"
+      }
+    }
+  ],
+  "truncated": true
+}

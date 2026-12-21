@@ -2,36 +2,24 @@ package agents
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
-	"loom.local/loom/internal/realtime"
 	"loom.local/loom/internal/requestctx"
-	"loom.local/loom/internal/routing"
 )
 
 const actorKindAgent = "agent"
 
 type Service struct {
-	DB       *sql.DB
-	Routing  routing.Service
-	Realtime realtime.Service
+	DB *sql.DB
 }
 
 func NewService(db *sql.DB) Service {
-	return NewServiceWithRuntime(db, routing.NewService(db), realtime.NewService(db))
-}
-
-func NewServiceWithRuntime(db *sql.DB, routingService routing.Service, realtimeService realtime.Service) Service {
-	return Service{DB: db, Routing: routingService, Realtime: realtimeService}
+	return Service{DB: db}
 }
 
 type actorRecord struct {
@@ -41,22 +29,6 @@ type actorRecord struct {
 	Status         string
 	HomeNodeID     *string
 	DefaultScopeID *string
-}
-
-type capabilityToolCandidate struct {
-	EndpointID                  string
-	CompactAddress              string
-	ProviderID                  string
-	ProviderAddress             string
-	TargetNodeID                string
-	ProviderHealth              string
-	ClassName                   string
-	DisplayName                 string
-	Description                 string
-	Form                        string
-	RiskLevel                   string
-	ExecutionAuthorizationLevel int
-	Metadata                    json.RawMessage
 }
 
 func (s Service) CreateAccessSession(ctx context.Context, req requestctx.Context, input CreateAccessSessionInput) (AccessSession, error) {
@@ -163,27 +135,6 @@ func (s Service) CreateAccessSession(ctx context.Context, req requestctx.Context
 		return AccessSession{}, err
 	}
 
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeAgentAccessSessionCreated,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         stringValue(session.CurrentScopeID),
-		TargetKind:      "agent_access_session",
-		TargetID:        session.AgentAccessSessionID,
-		Status:          session.Status,
-		Result:          "created",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"agent_access_session_id": session.AgentAccessSessionID,
-			"actor_id":                session.ActorID,
-			"origin_kind":             session.OriginKind,
-			"runtime_node_id":         stringValue(session.RuntimeNodeID),
-			"home_node_id":            stringValue(session.HomeNodeID),
-			"current_scope_id":        stringValue(session.CurrentScopeID),
-		},
-	}); err != nil {
-		return AccessSession{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return AccessSession{}, err
 	}
@@ -324,46 +275,12 @@ func (s Service) CreateWorkContext(ctx context.Context, req requestctx.Context, 
 		return WorkContextDetail{}, err
 	}
 
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeAgentWorkContextCreated,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         stringValue(workContext.CurrentScopeID),
-		TargetKind:      "agent_work_context",
-		TargetID:        workContext.AgentWorkContextID,
-		Status:          workContext.Status,
-		Result:          "created",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"agent_work_context_id":   workContext.AgentWorkContextID,
-			"agent_access_session_id": workContext.AgentAccessSessionID,
-			"actor_id":                workContext.ActorID,
-			"objective":               workContext.Objective,
-		},
-	}); err != nil {
-		return WorkContextDetail{}, err
-	}
-
-	toolViewDetail, err := s.buildToolViewTx(ctx, tx, req, session, workContext)
-	if err != nil {
-		return WorkContextDetail{}, err
-	}
-	workContext, err = scanWorkContext(tx.QueryRowContext(ctx, workContextSelectSQL(`
-		UPDATE agents.agent_work_contexts
-		SET active_tool_view_id = $2, updated_at = now()
-		WHERE agent_work_context_id = $1
-	`), workContext.AgentWorkContextID, toolViewDetail.ToolView.ToolViewID))
-	if err != nil {
-		return WorkContextDetail{}, err
-	}
-
 	if err := tx.Commit(); err != nil {
 		return WorkContextDetail{}, err
 	}
 	return WorkContextDetail{
 		WorkContext:   workContext,
 		AccessSession: session,
-		ToolView:      &toolViewDetail,
 	}, nil
 }
 
@@ -438,6 +355,7 @@ func (s Service) GetWorkContext(ctx context.Context, ref string) (WorkContextDet
 	return WorkContextDetail{WorkContext: workContext, AccessSession: session, ToolView: detail}, nil
 }
 
+// GetToolView reads a retained snapshot by ID.
 func (s Service) GetToolView(ctx context.Context, ref string) (ToolViewDetail, error) {
 	toolView, err := getToolView(ctx, s.DB, ref)
 	if err != nil {
@@ -448,213 +366,6 @@ func (s Service) GetToolView(ctx context.Context, ref string) (ToolViewDetail, e
 		return ToolViewDetail{}, err
 	}
 	return ToolViewDetail{ToolView: toolView, Entries: entries}, nil
-}
-
-func (s Service) buildToolViewTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, session AccessSession, workContext WorkContext) (ToolViewDetail, error) {
-	maxEntries := DefaultToolViewMaxEntries
-	toolViewID := ids.NewToolViewID()
-	sourceHash := toolViewSourceHash(session, workContext)
-	version := 1
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(MAX(version), 0) + 1
-		FROM agents.tool_views
-		WHERE agent_work_context_id = $1
-	`, workContext.AgentWorkContextID).Scan(&version); err != nil {
-		return ToolViewDetail{}, err
-	}
-
-	toolView, err := scanToolView(tx.QueryRowContext(ctx, toolViewSelectSQL(`
-		INSERT INTO agents.tool_views (
-			tool_view_id, agent_access_session_id, agent_work_context_id, actor_id,
-			runtime_node_id, home_node_id, current_scope_id, active_project_id,
-			version, status, max_entries, schema_budget, direct_capability_schema_budget,
-			source_hash, metadata
-		)
-		VALUES ($1, $2, $3, $4, nullif($5, ''), nullif($6, ''), nullif($7, ''),
-		        nullif($8, ''), $9, $10, $11, $12, $13, $14, $15)
-	`),
-		toolViewID,
-		session.AgentAccessSessionID,
-		workContext.AgentWorkContextID,
-		workContext.ActorID,
-		stringValue(workContext.RuntimeNodeID),
-		stringValue(workContext.HomeNodeID),
-		stringValue(workContext.CurrentScopeID),
-		stringValue(workContext.ActiveProjectID),
-		version,
-		ToolViewStatusActive,
-		maxEntries,
-		DefaultToolViewSchemaBudget,
-		DefaultToolViewDirectCapabilitySchemaLimit,
-		sourceHash,
-		json.RawMessage(`{"builder":"slice_16_part_1"}`),
-	))
-	if err != nil {
-		return ToolViewDetail{}, err
-	}
-
-	entries := []ToolViewEntry{}
-	for _, spec := range operatingToolSpecs() {
-		entry, err := insertToolViewEntryTx(ctx, tx, toolView.ToolViewID, toolViewEntryInsert{
-			EntryKind:        EntryKindOperatingTool,
-			ToolName:         spec.Name,
-			VisibilityState:  VisibilityVisible,
-			SourceLayer:      SourceLayerOperating,
-			ReasonCode:       "permanent_operating_tool",
-			DisplayName:      spec.DisplayName,
-			Description:      spec.Description,
-			ApprovalHint:     "none",
-			AvailabilityHint: "local",
-			CompactMetadata:  json.RawMessage(`{"operating_tool":true}`),
-			SchemaSummary:    schemaSummary(spec.InputSchema, spec.OutputSchema),
-		})
-		if err != nil {
-			return ToolViewDetail{}, err
-		}
-		entries = append(entries, entry)
-	}
-
-	remaining := maxEntries - len(entries)
-	if remaining > 0 {
-		candidates, err := listInitialCapabilityCandidates(ctx, tx, remaining*2)
-		if err != nil {
-			return ToolViewDetail{}, err
-		}
-		for _, candidate := range candidates {
-			if len(entries) >= maxEntries {
-				break
-			}
-			authLevel, err := actorAuthorizationLevel(ctx, tx, workContext.ActorID, candidate.TargetNodeID)
-			if err != nil {
-				return ToolViewDetail{}, err
-			}
-			if authLevel == nil {
-				continue
-			}
-			visibility := VisibilityRequestable
-			reason := "actor_can_request_with_approval"
-			approvalHint := "approval_required"
-			if *authLevel >= candidate.ExecutionAuthorizationLevel {
-				visibility = VisibilityVisible
-				reason = "actor_authorized_on_target_node"
-				approvalHint = "none"
-			}
-			entry, err := insertToolViewEntryTx(ctx, tx, toolView.ToolViewID, toolViewEntryInsert{
-				EntryKind:                   EntryKindCapability,
-				ToolName:                    capabilityToolName(candidate.CompactAddress),
-				VisibilityState:             visibility,
-				SourceLayer:                 SourceLayerCurrentScope,
-				ReasonCode:                  reason,
-				CapabilityEndpointID:        candidate.EndpointID,
-				CapabilityAddress:           candidate.CompactAddress,
-				ProviderID:                  candidate.ProviderID,
-				ProviderAddress:             candidate.ProviderAddress,
-				TargetNodeID:                candidate.TargetNodeID,
-				DisplayName:                 candidate.DisplayName,
-				Description:                 candidate.Description,
-				RiskLevel:                   candidate.RiskLevel,
-				ExecutionAuthorizationLevel: candidate.ExecutionAuthorizationLevel,
-				ActorAuthorizationLevel:     authLevel,
-				ApprovalHint:                approvalHint,
-				AvailabilityHint:            candidate.ProviderHealth,
-				MatchedUseSummary:           candidate.Description,
-				CompactMetadata:             capabilityCompactMetadata(candidate),
-				SchemaSummary:               json.RawMessage(`{"input_schema_available":true,"output_schema_available":true}`),
-			})
-			if err != nil {
-				return ToolViewDetail{}, err
-			}
-			entries = append(entries, entry)
-		}
-	}
-
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeAgentToolViewCreated,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         stringValue(workContext.CurrentScopeID),
-		TargetKind:      "tool_view",
-		TargetID:        toolView.ToolViewID,
-		Status:          toolView.Status,
-		Result:          "created",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"tool_view_id":          toolView.ToolViewID,
-			"agent_work_context_id": workContext.AgentWorkContextID,
-			"entry_count":           len(entries),
-			"max_entries":           toolView.MaxEntries,
-		},
-	}); err != nil {
-		return ToolViewDetail{}, err
-	}
-
-	return ToolViewDetail{ToolView: toolView, Entries: entries}, nil
-}
-
-type toolViewEntryInsert struct {
-	EntryKind                   string
-	ToolName                    string
-	VisibilityState             string
-	SourceLayer                 string
-	ReasonCode                  string
-	CapabilityEndpointID        string
-	CapabilityAddress           string
-	ProviderID                  string
-	ProviderAddress             string
-	TargetNodeID                string
-	DisplayName                 string
-	Description                 string
-	RiskLevel                   string
-	ExecutionAuthorizationLevel int
-	ActorAuthorizationLevel     *int
-	ApprovalHint                string
-	AvailabilityHint            string
-	MatchedUseSummary           string
-	CompactMetadata             json.RawMessage
-	SchemaSummary               json.RawMessage
-}
-
-func insertToolViewEntryTx(ctx context.Context, tx *sql.Tx, toolViewID string, input toolViewEntryInsert) (ToolViewEntry, error) {
-	var executionAuth any
-	if input.ExecutionAuthorizationLevel > 0 {
-		executionAuth = input.ExecutionAuthorizationLevel
-	}
-	return scanToolViewEntry(tx.QueryRowContext(ctx, toolViewEntrySelectSQL(`
-		INSERT INTO agents.tool_view_entries (
-			tool_view_entry_id, tool_view_id, entry_kind, tool_name, visibility_state,
-			source_layer, reason_code, capability_endpoint_id, capability_address,
-			provider_id, provider_address, target_node_id, display_name, description,
-			risk_level, execution_authorization_level, actor_authorization_level,
-			approval_hint, availability_hint, matched_use_summary,
-			compact_metadata, schema_summary_json
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, nullif($8, ''), $9, nullif($10, ''),
-		        $11, nullif($12, ''), $13, $14, nullif($15, ''), $16, $17, $18,
-		        $19, $20, $21, $22)
-	`),
-		ids.NewToolViewEntryID(),
-		toolViewID,
-		input.EntryKind,
-		input.ToolName,
-		input.VisibilityState,
-		input.SourceLayer,
-		input.ReasonCode,
-		input.CapabilityEndpointID,
-		input.CapabilityAddress,
-		input.ProviderID,
-		input.ProviderAddress,
-		input.TargetNodeID,
-		input.DisplayName,
-		input.Description,
-		input.RiskLevel,
-		executionAuth,
-		input.ActorAuthorizationLevel,
-		input.ApprovalHint,
-		input.AvailabilityHint,
-		input.MatchedUseSummary,
-		objectOrDefault(input.CompactMetadata),
-		objectOrDefault(input.SchemaSummary),
-	))
 }
 
 func normalizeCreateAccessSessionInput(input CreateAccessSessionInput) CreateAccessSessionInput {
@@ -679,90 +390,6 @@ func normalizeCreateWorkContextInput(input CreateWorkContextInput) CreateWorkCon
 	input.RuntimeNodeRef = strings.TrimSpace(input.RuntimeNodeRef)
 	input.HomeNodeRef = strings.TrimSpace(input.HomeNodeRef)
 	return input
-}
-
-func listInitialCapabilityCandidates(ctx context.Context, q queryer, limit int) ([]capabilityToolCandidate, error) {
-	if limit <= 0 {
-		return []capabilityToolCandidate{}, nil
-	}
-	if limit > 80 {
-		limit = 80
-	}
-	rows, err := q.QueryContext(ctx, `
-		SELECT
-			e.capability_endpoint_id,
-			e.compact_address,
-			e.provider_id,
-			p.compact_address,
-			p.node_id,
-			COALESCE(h.health_status, 'unknown'),
-			c.namespace || '.' || c.name,
-			c.display_name,
-			c.description,
-			e.form,
-			e.risk_level,
-			e.execution_authorization_level,
-			e.metadata
-		FROM capabilities.capability_endpoints e
-		JOIN capabilities.providers p ON p.provider_id = e.provider_id
-		JOIN capabilities.capability_classes c ON c.capability_class_id = e.capability_class_id
-		LEFT JOIN capabilities.provider_health h ON h.provider_id = p.provider_id
-		WHERE e.status = 'active'
-		  AND p.status = 'active'
-		ORDER BY
-			CASE WHEN p.compact_address LIKE 'main@%' THEN 0 ELSE 1 END,
-			e.execution_authorization_level,
-			e.compact_address
-		LIMIT $1
-	`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	candidates := []capabilityToolCandidate{}
-	for rows.Next() {
-		var candidate capabilityToolCandidate
-		if err := rows.Scan(
-			&candidate.EndpointID,
-			&candidate.CompactAddress,
-			&candidate.ProviderID,
-			&candidate.ProviderAddress,
-			&candidate.TargetNodeID,
-			&candidate.ProviderHealth,
-			&candidate.ClassName,
-			&candidate.DisplayName,
-			&candidate.Description,
-			&candidate.Form,
-			&candidate.RiskLevel,
-			&candidate.ExecutionAuthorizationLevel,
-			&candidate.Metadata,
-		); err != nil {
-			return nil, err
-		}
-		candidate.Metadata = jsonOrDefault(candidate.Metadata, `{}`)
-		candidates = append(candidates, candidate)
-	}
-	return candidates, rows.Err()
-}
-
-func actorAuthorizationLevel(ctx context.Context, q queryer, actorID, nodeID string) (*int, error) {
-	var level int
-	err := q.QueryRowContext(ctx, `
-		SELECT authorization_level
-		FROM identity.actor_node_authorizations
-		WHERE actor_id = $1
-		  AND node_id = $2
-		  AND status = 'active'
-		  AND (expires_at IS NULL OR expires_at > now())
-	`, actorID, nodeID).Scan(&level)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &level, nil
 }
 
 func resolveActor(ctx context.Context, q queryer, ref string) (actorRecord, error) {
@@ -1204,50 +831,4 @@ func validateObjectJSON(raw json.RawMessage, name string) error {
 		return fmt.Errorf("%s must be a JSON object", name)
 	}
 	return nil
-}
-
-func schemaSummary(input, output json.RawMessage) json.RawMessage {
-	summary := map[string]any{
-		"input_schema_available":  len(strings.TrimSpace(string(input))) > 0,
-		"output_schema_available": len(strings.TrimSpace(string(output))) > 0,
-	}
-	raw, err := json.Marshal(summary)
-	if err != nil {
-		return json.RawMessage(`{}`)
-	}
-	return raw
-}
-
-func capabilityCompactMetadata(candidate capabilityToolCandidate) json.RawMessage {
-	raw, err := json.Marshal(map[string]any{
-		"class_name":      candidate.ClassName,
-		"form":            candidate.Form,
-		"provider_health": candidate.ProviderHealth,
-	})
-	if err != nil {
-		return json.RawMessage(`{}`)
-	}
-	return raw
-}
-
-func toolViewSourceHash(session AccessSession, workContext WorkContext) string {
-	h := sha256.New()
-	_, _ = h.Write([]byte(session.AgentAccessSessionID))
-	_, _ = h.Write([]byte(workContext.AgentWorkContextID))
-	_, _ = h.Write([]byte(workContext.ActorID))
-	_, _ = h.Write([]byte(stringValue(workContext.CurrentScopeID)))
-	_, _ = h.Write([]byte(time.Now().UTC().Format(time.RFC3339Nano)))
-	return "sha256:" + hex.EncodeToString(h.Sum(nil))
-}
-
-var nonToolNameChar = regexp.MustCompile(`[^a-zA-Z0-9_]+`)
-
-func capabilityToolName(address string) string {
-	name := strings.ToLower(strings.TrimSpace(address))
-	name = nonToolNameChar.ReplaceAllString(name, "_")
-	name = strings.Trim(name, "_")
-	if name == "" {
-		return "capability"
-	}
-	return "cap_" + name
 }

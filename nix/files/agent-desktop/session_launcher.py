@@ -39,7 +39,7 @@ def selected_session():
     if value.get("User") != str(os.getuid()) or value.get("Class") != "user":
         raise RuntimeError("Main graphical session ownership changed.")
     if value.get("LockedHint") != "no":
-        raise RuntimeError("Main's agents desktop is locked; ask the operator to unlock it.")
+        raise RuntimeError("Main's agents desktop is locked; ask Operator to unlock it.")
     if value.get("Type") != "x11":
         raise RuntimeError("Select Xfce Session at the agents login. GNOME 50 Wayland is unsupported by upstream Cua.")
     return value

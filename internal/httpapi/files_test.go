@@ -112,7 +112,7 @@ func TestFilesOriginalRangeHeadAndConditional(t *testing.T) {
 }
 
 func TestFilesActualUnixSocketAndStreamingClient(t *testing.T) {
-	handler, _ := fileServerFixture(t)
+	handler, root := fileServerFixture(t)
 	directory, err := os.MkdirTemp("/tmp", "loom-files-")
 	if err != nil {
 		t.Fatal(err)
@@ -157,6 +157,28 @@ func TestFilesActualUnixSocketAndStreamingClient(t *testing.T) {
 	if err := client.ReadFile(context.Background(), "files-test", "box", "empty.md", 0, 0, &output); err != nil || output.Len() != 0 {
 		t.Fatalf("empty read: %q %v", output.String(), err)
 	}
+	// This server has only Files. The filename reader can find a current
+	// revision, follow a rename and confirm a miss with Search absent.
+	find := func(query string, want ...string) {
+		t.Helper()
+		result, err := client.FindFiles(t.Context(), "files-test", workspacefiles.SearchInput{Root: "box", Query: query})
+		if err != nil || result.Data.Coverage != "complete" || len(result.Data.Entries) != len(want) {
+			t.Fatalf("filename query %q: %+v %v", query, result.Data, err)
+		}
+		for i, entry := range result.Data.Entries {
+			if entry.RelativePath != want[i] {
+				t.Fatalf("filename query %q returned %q", query, entry.RelativePath)
+			}
+		}
+	}
+	find("bo", "book.pdf")
+	find("boko")
+	find("note", "note.md")
+	if err := os.Rename(filepath.Join(root, "note.md"), filepath.Join(root, "renamed.md")); err != nil {
+		t.Fatal(err)
+	}
+	find("renamed", "renamed.md")
+	find("note")
 }
 
 func TestFileExplainSerializedFieldsAndReadBoundary(t *testing.T) {

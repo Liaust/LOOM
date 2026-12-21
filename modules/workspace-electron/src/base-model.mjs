@@ -1,6 +1,8 @@
-import { parseDocument } from 'yaml';
+import { CST, isMap, parseDocument } from 'yaml';
 import jsep from 'jsep';
 import path from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
+import {baseFileProperties} from './base-view-controls.mjs';
 
 const denied = new Set(['__proto__', 'prototype', 'constructor']);
 const safeProperty = (object, name) => {
@@ -160,12 +162,21 @@ export function queryBase(text, records, { viewIndex = 0, offset = 0, limit = 10
   const sorting = overrideSort || view.sort || [];
   if (!Array.isArray(sorting) || sorting.length > 10 || sorting.some(s => typeof s?.property !== 'string')) throw Error('Invalid Base sort.');
   const requested = [...new Set([...columns, ...sorting.map(s => s.property),...groupProperty?[groupProperty]:[]])];
+  const propertyKeys = new Set(baseFileProperties);
+  let propertyChoicesTruncated = false;
+  const observeProperty = key => {
+    if (typeof key !== 'string' || !key || key.length > 256 || denied.has(key.replace(/^note\./, ''))) return;
+    if (propertyKeys.size < 256 || propertyKeys.has(key)) propertyKeys.add(key);
+    else propertyChoicesTruncated = true;
+  };
+  for (const key of [...requested, ...Object.keys(base.properties || {}), ...Object.keys(base.formulas || {}).map(key => `formula.${key}`)]) observeProperty(key);
   const rows = [];
   let invalid = 0;
   for (const record of records) {
     if (record.deleted || record.directory) continue;
     let row;
     try { row = noteProperties(record); } catch { invalid++; continue; }
+    for (const key of Object.keys(row.note)) observeProperty(`note.${key}`);
     const resolving = new Set();
     const formula = name => {
       if (!expressions.has(name) || resolving.has(name)) throw Error('Unknown or circular Base formula.');
@@ -190,14 +201,62 @@ export function queryBase(text, records, { viewIndex = 0, offset = 0, limit = 10
   offset = Math.max(0, Number.isInteger(offset) ? offset : 0); limit = Math.max(1, Math.min(200, Number.isInteger(limit) ? limit : 100));
   return { views: base.views.map(v => ({ name: v.name || v.type, type: v.type })), viewIndex, type: view.type,
     columns: columns.map(key => ({ key, name: base.properties?.[key]?.displayName || key.replace(/^file\.|^note\./, '') })),
+    availableProperties: [...propertyKeys].map(key => ({key, name: base.properties?.[key]?.displayName || key})), propertyChoicesTruncated,
     rows: rows.slice(offset, Math.min(count, offset + limit)), total: count, hasMore: offset + limit < count, invalid,
     groupProperty,definition:base,qualification:qualification||'Downloaded working files only; this is not a complete inventory of Box or the previous Obsidian vault.' };
 }
 
 export function editBaseDefinition(text,index,changes){
- yamlData(text);
- const doc=parseDocument(text,{uniqueKeys:true});if(doc.errors.length)throw Error(doc.errors[0].message);
- if(!Number.isInteger(index)||!doc.getIn(['views',index]))throw Error('Choose an existing Base view.');
- for(const [key,value]of Object.entries(changes)){if(!['type','order','sort','groupBy','filters'].includes(key))throw Error('Unsupported Base setting.');if(value===null)doc.deleteIn(['views',index,key]);else doc.setIn(['views',index,key],value);}
- return String(doc);
+ const base=yamlData(text),doc=parseDocument(text,{uniqueKeys:true,keepSourceTokens:true});
+ const view=Number.isInteger(index)&&index>=0?doc.getIn(['views',index]):null;
+ if(!isMap(view)||!view.srcToken)throw Error('Choose an existing Base view mapping.');
+ const token=view.srcToken,flow=token.type==='flow-collection',newline=text.includes('\r\n')?'\r\n':'\n';
+ let changed=false;
+ // Edit only the selected mapping's concrete tokens. Serializing the whole
+ // document would reformat unrelated expressions, unknown fields and comments.
+ for(const [key,value]of Object.entries(changes)){
+  if(!['type','order','sort','groupBy','filters'].includes(key))throw Error('Unsupported Base setting.');
+  if(value===null?!Object.hasOwn(base.views[index],key):JSON.stringify(base.views[index][key])===JSON.stringify(value))continue;
+  const pair=view.items.find(pair=>pair.key?.value===key),at=pair?token.items.indexOf(pair.srcToken):-1;
+  if(value===null){
+   if(at<0)continue;
+   const next=token.items[at+1];
+   if(at===0&&next)next.start=flow?next.start.filter(t=>t.type!=='comma'):token.items[0].start;
+   else if(!flow&&next){
+    const trailing=/(?:\r?\n)([ \t]+)$/.exec(CST.stringify(token.items[at]));
+    if(trailing)next.start=[{type:'space',source:trailing[1]},...next.start];
+   }
+   token.items.splice(at,1);changed=true;continue;
+  }
+  const source=JSON.stringify(value);if(source===undefined)throw Error('Invalid Base setting value.');
+  const scalar={type:'scalar',source};
+  if(at>=0){
+   const old=token.items[at].value,range=pair.value?.range;
+   if(!old){
+    const sep=token.items[at].sep,colon=sep.findIndex(t=>t.type==='map-value-ind'),tail=sep.slice(colon+1),spaces=[];
+    while(tail[0]?.type==='space')spaces.push(tail.shift());
+    token.items[at].sep=[...sep.slice(0,colon+1),...(spaces.length?spaces:[{type:'space',source:' '}])];
+    scalar.source+=(tail[0]?.type==='comment'?' ':'')+tail.map(t=>t.source).join('');
+   }else{
+    const suffix=range?text.slice(range[1],range[2]):'';
+    scalar.source+=suffix||(/\r?\n$/.exec(CST.stringify(old))?.[0]||'');
+   }
+   token.items[at].value=scalar;
+  }else{
+   const indent=' '.repeat(token.indent||0),current=CST.stringify(token);
+   // A trailing flow comma is represented by an empty item; reuse it.
+   const trailing=flow&&token.items.at(-1)&&!token.items.at(-1).key?token.items.pop():null;
+   const start=flow?(trailing?.start||(token.items.length?[{type:'comma',source:','},{type:'space',source:' '}]:[])):[{type:'space',source:(/\n$/.test(current)?'':newline)+indent}];
+   if(!flow)scalar.source+=newline;
+   token.items.push({start,key:{type:'scalar',source:key},sep:[{type:'map-value-ind',source:':'},{type:'space',source:' '}],value:scalar});
+  }
+  changed=true;
+ }
+ if(!changed)return text;
+ const replacement=token.items.some(item=>item.key)?CST.stringify(token):'{}'+(flow?'':newline);
+ const result=text.slice(0,view.range[0])+replacement+text.slice(view.range[2]);
+ const expected={...base,views:base.views.map((view,i)=>i===index?{...view}:view)};
+ for(const [key,value]of Object.entries(changes)){if(value===null)delete expected.views[index][key];else expected.views[index][key]=value;}
+ if(!isDeepStrictEqual(yamlData(result),expected))throw Error('This YAML layout requires source editing; no changes were applied.');
+ return result;
 }

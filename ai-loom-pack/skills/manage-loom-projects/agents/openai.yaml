@@ -1,4 +1,4 @@
 interface:
   display_name: "Manage LOOM Projects"
-  short_description: "Plan safe LOOM project lifecycle and export work"
-  default_prompt: "Use $manage-loom-projects to inspect and safely plan this LOOM project lifecycle or export change."
+  short_description: "File project folders or inspect optional LOOM resources"
+  default_prompt: "Use $manage-loom-projects to work with these project files, identify the native owner, or inspect a saved recovery record."

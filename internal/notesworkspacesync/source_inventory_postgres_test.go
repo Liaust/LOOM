@@ -1,60 +1,22 @@
 package notesworkspacesync
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"net/url"
-	"os"
-	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
-	"loom.local/loom/internal/ids"
-	"loom.local/loom/internal/migrations"
+	"loom.local/loom/internal/testpg"
 )
 
 func TestSourceInventoryPostgres(t *testing.T) {
-	raw := os.Getenv("LOOM_TEST_DB_URL")
-	if raw == "" {
-		t.Skip("requires local PostgreSQL administrator; creates only a disposable database")
-	}
+	db, raw, _ := testpg.NewWithURL(t)
 	u, err := url.Parse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	host, socket := u.Hostname(), u.Query().Get("host")
-	localSocket := strings.HasPrefix(socket, "/tmp/") || socket == "/run/postgresql" || socket == "/var/run/postgresql"
-	if host != "localhost" && host != "127.0.0.1" && host != "::1" && !(host == "" && localSocket) {
-		t.Fatal("requires local disposable database endpoint")
-	}
-	admin, err := sql.Open("pgx", raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.Close()
-	name := "notes_inventory_" + strings.ToLower(strings.TrimPrefix(ids.NewProjectID(), "project_"))
-	if _, err := admin.ExecContext(t.Context(), `CREATE DATABASE "`+name+`"`); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if _, err := admin.ExecContext(ctx, `DROP DATABASE "`+name+`" WITH (FORCE)`); err != nil {
-			t.Error(err)
-		}
-	}()
-	u.Path = "/" + name
-	if _, err := migrations.Up(t.Context(), u.String(), filepath.Join("..", "..", "migrations")); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("pgx", u.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
 	i, scope, now := inventoryFixture(t)
 	scope.Collection = "notes_source_root_inventory_test"
 	if _, err := db.ExecContext(t.Context(), `INSERT INTO knowledge.notes_source_roots(notes_source_root_id,root_kind,backend_root_key,source_path) VALUES($1,'box_notes','inventory-test','/test')`, scope.Collection); err != nil {
@@ -138,6 +100,14 @@ func TestSourceInventoryPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reader.Close()
+	for range 4 {
+		if inventoryState(t, i, scope).Complete {
+			break
+		}
+		if err = i.Advance(t.Context(), scope, now, 32); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var beforeRecord, afterRecord string
 	var beforeTime, afterTime time.Time
 	if err = db.QueryRow(`SELECT record::text,updated_at FROM notes_workspace.source_inventory_generations WHERE collection_id=$1 AND generation=$2`, scope.Collection, scope.Generation).Scan(&beforeRecord, &beforeTime); err != nil {
@@ -146,6 +116,29 @@ func TestSourceInventoryPostgres(t *testing.T) {
 	observed, err := ReadInventoryProgress(t.Context(), reader, scope.Collection, scope.Generation, now.Add(time.Second))
 	if err != nil || observed.Counts != progress.Counts || observed.TextReason != "publication_pending" || observed.TextRetryAt == nil || !observed.TextRetryAt.After(now) {
 		t.Fatalf("read-only generation progress: %+v %v", observed, err)
+	}
+	readChanges := func(generation, cursor string) VerifiedFileChangePage {
+		t.Helper()
+		exact := scope
+		exact.Generation = generation
+		out, err := (SQLStore{DB: reader}).readVerifiedFileChanges(t.Context(), exact, "box", cursor, "", func(VerifiedFileChange) (string, bool, error) {
+			t.Fatal("idle cursor attempted to verify an entry")
+			return "", false, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	start := readChanges(scope.Generation, "start")
+	if start.NextCursor == "" || start.Status != "ready" {
+		t.Fatal(start)
+	}
+	if idle := readChanges(scope.Generation, start.NextCursor); idle.NextCursor != start.NextCursor || len(idle.Changes) != 0 {
+		t.Fatal(idle)
+	}
+	if untracked := readChanges("missing-generation", "start"); untracked.Status != "pending" || untracked.NextCursor != "" {
+		t.Fatal(untracked)
 	}
 	if err = db.QueryRow(`SELECT record::text,updated_at FROM notes_workspace.source_inventory_generations WHERE collection_id=$1 AND generation=$2`, scope.Collection, scope.Generation).Scan(&afterRecord, &afterTime); err != nil {
 		t.Fatal(err)

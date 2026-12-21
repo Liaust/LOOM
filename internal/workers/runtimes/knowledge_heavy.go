@@ -206,12 +206,16 @@ func (r KnowledgeHeavyRuntime) runStage(ctx context.Context, run workers.RunCont
 	}
 	item := items[0]
 	pipelineRunID, stageRunID := item.Run.KnowledgePipelineRunID, item.Stage.KnowledgePipelineStageRunID
-	lease, err := run.Service.AcquireResourceLease(ctx, workers.ResourceLeaseRequest{ResourceKey: workers.ResourceKnowledgeHeavy, HolderID: runID, WorkerInstanceID: &instanceID, WorkerRunID: &runID, KnowledgePipelineRunID: &pipelineRunID, KnowledgePipelineStageRunID: &stageRunID, TTL: time.Duration(config.LeaseDurationSeconds) * time.Second, Now: now})
-	if err != nil {
-		_ = r.Knowledge.ReleasePipelineClaim(ctx, item)
-		return knowledge.HeavyExecutorRunResult{}, err
+	// The native Notes entry holds its own session lock. The pipeline claim
+	// still fences writes using the stage's persisted generation.
+	if instanceID != "" {
+		lease, err := run.Service.AcquireResourceLease(ctx, workers.ResourceLeaseRequest{ResourceKey: workers.ResourceKnowledgeHeavy, HolderID: runID, WorkerInstanceID: &instanceID, WorkerRunID: &runID, KnowledgePipelineRunID: &pipelineRunID, KnowledgePipelineStageRunID: &stageRunID, TTL: time.Duration(config.LeaseDurationSeconds) * time.Second, Now: now})
+		if err != nil {
+			_ = r.Knowledge.ReleasePipelineClaim(ctx, item)
+			return knowledge.HeavyExecutorRunResult{}, err
+		}
+		defer run.Service.ReleaseResourceLease(context.Background(), lease)
 	}
-	defer run.Service.ReleaseResourceLease(context.Background(), lease)
 	handlers := map[string]knowledge.HeavyStageHandler{}
 	if r.Vision != nil {
 		handlers[knowledge.FilePipelineStageImageDescription] = knowledge.ImageDescriptionStageHandler{Service: r.Knowledge, Runtime: r.Vision}

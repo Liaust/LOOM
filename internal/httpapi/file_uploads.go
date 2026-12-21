@@ -109,7 +109,8 @@ func (s Server) handleFileUploads(w http.ResponseWriter, r *http.Request) {
 				result, err = owner.Complete(ctx, id, source)
 			}
 		}
-		if err == nil && result.State == "accepted" {
+		_, mobile := workspacePrincipal(ctx)
+		if err == nil && result.State == "accepted" && !mobile {
 			s.observeWorkspaceLinks(ctx, result.Intent.Root, result.Path)
 		}
 	case r.Method == http.MethodPost && action == "cancel":
@@ -122,7 +123,22 @@ func (s Server) handleFileUploads(w http.ResponseWriter, r *http.Request) {
 		s.writeFileUploadError(w, cid, err)
 		return
 	}
+	if _, mobile := workspacePrincipal(ctx); mobile {
+		response.WriteJSON(w, 200, response.Success(cid, workspaceUploadResult(result)))
+		return
+	}
 	response.WriteJSON(w, 200, response.Success(cid, result))
+}
+
+// Native clients need acknowledged progress, not source-recovery internals.
+func workspaceUploadResult(upload notesworkspace.Upload) any {
+	return struct {
+		Intent notesworkspace.UploadIntent `json:"intent"`
+		Path   string                      `json:"path"`
+		Offset int64                       `json:"offset"`
+		State  string                      `json:"state"`
+		Reason string                      `json:"reason,omitempty"`
+	}{upload.Intent, upload.Path, upload.Offset, upload.State, upload.Reason}
 }
 
 func (s Server) writeFileUploadError(w http.ResponseWriter, cid string, err error) {

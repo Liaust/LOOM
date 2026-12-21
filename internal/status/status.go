@@ -18,6 +18,7 @@ type JobSummary struct {
 	Error           string `json:"error,omitempty"`
 }
 
+// EventSummary decodes the historical global count from older status responses.
 type EventSummary struct {
 	Recent int    `json:"recent"`
 	Error  string `json:"error,omitempty"`
@@ -67,21 +68,18 @@ func (s Service) Check(ctx context.Context) Report {
 		NextInspection: []string{
 			"loom jobs list --status failed",
 			"loom index status --failed",
-			"loom events list --limit 20",
 			"loom storage doctor --include-fidelity",
 		},
 	}
 
 	if s.DB == nil {
 		report.Jobs.Error = "database unavailable"
-		report.Events.Error = "database unavailable"
 		report.Search.Error = "database unavailable"
 		report.Runner.Error = "database unavailable"
 		return report
 	}
 
 	report.Jobs = s.jobSummary(ctx)
-	report.Events = s.eventSummary(ctx)
 	report.Search = s.searchSummary(ctx)
 	report.Runner = s.runnerSummary(ctx)
 	return report
@@ -112,18 +110,6 @@ func (s Service) jobSummary(ctx context.Context) JobSummary {
 		WHERE status = 'completed'
 		  AND updated_at >= now() - $1::interval
 	`, recentInterval).Scan(&summary.CompletedRecent); err != nil {
-		summary.Error = err.Error()
-	}
-	return summary
-}
-
-func (s Service) eventSummary(ctx context.Context) EventSummary {
-	var summary EventSummary
-	if err := s.DB.QueryRowContext(ctx, `
-		SELECT count(*)
-		FROM events.events
-		WHERE created_at >= now() - $1::interval
-	`, recentInterval).Scan(&summary.Recent); err != nil {
 		summary.Error = err.Error()
 	}
 	return summary

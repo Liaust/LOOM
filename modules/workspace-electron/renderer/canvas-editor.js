@@ -7,10 +7,10 @@ import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
 import {markdown} from '@codemirror/lang-markdown';
 import {syntaxTree} from '@codemirror/language';
 import {autocompletion} from '@codemirror/autocomplete';
-import {CanvasModel,canvasPlacement,canvasBounds,canvasColor,canvasEdgeGeometry,canvasMoveIds} from '../src/canvas-model.mjs';
+import {CanvasModel,canvasPlacement,canvasBounds,canvasColor,canvasEdgeGeometry,canvasSelectionMoveIds,canvasFindNodes} from '../src/canvas-model.mjs';
 import {canvasPoint,canvasZoomAt,canvasFit,canvasWheelZoom} from '../src/canvas-controls.mjs';
 import {markdownPresentation} from './markdown-presentation.js';
-import {noteCompletionSource} from './note-completions.js';
+import {noteCompletionSource,completionAppearance} from './note-completions.js';
 import {navigationIntent,bindNavigation} from './navigation-intent.js';
 
 const svgNS = 'http://www.w3.org/2000/svg';
@@ -60,7 +60,7 @@ function textLinks() {
   return ViewPlugin.fromClass(class {
     constructor(view) { this.decorations = this.build(view); }
     update(update) {
-      if (update.docChanged || update.selectionSet || update.viewportChanged || update.focusChanged)
+      if (update.docChanged || update.selectionSet || update.viewportChanged || update.focusChanged || syntaxTree(update.startState) !== syntaxTree(update.state))
         this.decorations = this.build(update.view);
     }
     build(view) {
@@ -76,18 +76,29 @@ function textLinks() {
 }
 
 export class CanvasEditor {
-  constructor({text,editable,onChange,icon,follow,form,notice=()=>{},suggest=async()=>({items:[]}),openTag=()=>{}}) {
-    Object.assign(this,{editable,onChange,icon,follow,form,notice,suggest,openTag});
+  constructor({text,editable,onChange,icon,follow,form,notice=()=>{},suggest=async()=>({items:[]}),openTag=()=>{},pickFile=null}) {
+    Object.assign(this,{editable,onChange,icon,follow,form,notice,suggest,openTag,pickFile});
     this.model = new CanvasModel(text); this.text = text; this.camera = {x:400,y:300,zoom:1};
     this.selected = null; this.selectedEdge = null; this.interactions = []; this.cardEditors = [];
     this.markerID = `canvas-${globalThis.crypto.randomUUID()}`;
     this.dom = el('div','canvas-editor'); this.tools = el('div','view-controls');
+    this.selectionTools = el('div','view-controls canvas-selection-toolbar');
+    this.selectionTools.setAttribute('role','toolbar'); this.selectionTools.setAttribute('aria-label','Canvas selection');
+    this.findPanel = el('div','canvas-find-panel'); this.findPanel.hidden = true;
+    this.findInput = el('input','canvas-find-input'); this.findInput.type = 'search';
+    this.findInput.placeholder = 'Find card'; this.findInput.setAttribute('aria-label','Find card');
+    this.findResults = el('div','canvas-find-results');
+    this.findInput.oninput = () => this.renderFindResults();
+    this.findInput.onkeydown = event => {
+      if (event.key === 'Enter') {event.preventDefault(); this.findResults.querySelector('button')?.click();}
+    };
+    this.findPanel.append(this.findInput,this.button('Close card search','x',() => this.toggleFind(false)),this.findResults);
     this.viewport = el('div','canvas-edit-viewport'); this.viewport.tabIndex = 0;
     this.viewport.setAttribute('aria-label','Canvas');
     Object.assign(this.viewport.style,{position:'relative',overflow:'hidden',touchAction:'none'});
     this.board = el('div','canvas-edit-board');
     Object.assign(this.board.style,{position:'absolute',left:'0',top:'0',width:'1px',height:'1px',transformOrigin:'0 0'});
-    this.viewport.append(this.board); this.dom.append(this.tools,this.viewport);
+    this.viewport.append(this.board); this.dom.append(this.tools,this.findPanel,this.selectionTools,this.viewport);
     this.dom.onkeydown = event => this.keydown(event);
     this.dom.onkeyup = event => {if (event.code === 'Space') this.spaceDown = false;};
     this.dom.onfocusout = event => {if (!this.dom.contains(event.relatedTarget)) this.spaceDown = false;};
@@ -108,6 +119,8 @@ export class CanvasEditor {
     },{passive:false});
     this.render();
   }
+  get selected() { return this.selectedIds?.size === 1 ? this.selectedIds.values().next().value : null; }
+  set selected(id) { this.selectedIds = new Set(id ? [id] : []); }
   get zoom() { return this.camera.zoom; }
   localPoint(event) {const rect = this.viewport.getBoundingClientRect(); return {x:event.clientX-rect.left,y:event.clientY-rect.top};}
   point(event) {const p = this.localPoint(event); return canvasPoint(this.camera,p.x,p.y);}
@@ -124,39 +137,82 @@ export class CanvasEditor {
   }
   changed() {this.text = this.model.text(); this.onChange(this.text); this.controls();}
   controls() {
+    const count = this.selectedIds.size, node = this.model.nodes.find(n => n.id === this.selected);
     for (const [name,disabled] of [['Undo',!this.model.undoStack.length],['Redo',!this.model.redoStack.length],
-      ['Delete selected card or connection',!this.selected && !this.selectedEdge],['Connect selected card',!this.selected],
-      ['Edit connection label',!this.selectedEdge]]) {
-      const button = this.tools.querySelector(`[aria-label="${name}"]`);
+      ['Delete selected card or connection',!count && !this.selectedEdge],['Connect selected card',!this.selected],
+      ['Edit selected text card',node?.type !== 'text'],['Edit connection label',!this.selectedEdge],
+      ...['left','center','right','top','middle','bottom'].map(mode => [`Align ${mode}`,count < 2])]) {
+      const button = this.dom.querySelector(`[aria-label="${name}"]`);
       if (button) button.disabled = !this.editable || disabled;
     }
-    const connect = this.tools.querySelector('[aria-label="Connect selected card"]');
+    const connect = this.selectionTools.querySelector('[aria-label="Connect selected card"]');
     if (connect) {connect.setAttribute('aria-pressed',String(Boolean(this.from))); connect.dataset.tooltip = this.from ? 'Choose another side · Escape to cancel' : 'Connect selected card';}
+    this.selectionTools.hidden = !count && !this.selectedEdge;
+    const status = this.selectionTools.querySelector('.canvas-selection-count');
+    if (status) status.textContent = count ? `${count} ${count === 1 ? 'card' : 'cards'}` : 'Connection';
+    const fit = this.selectionTools.querySelector('[aria-label="Zoom to selection"]');
+    if (fit) fit.disabled = !count;
+    for (const [name,show] of [['Edit selected text card',node?.type === 'text'],['Connect selected card',count === 1],
+      ['Edit connection label',Boolean(this.selectedEdge)],...['left','center','right','top','middle','bottom'].map(mode => [`Align ${mode}`,count > 1])]) {
+      const button = this.selectionTools.querySelector(`[aria-label="${name}"]`);
+      if (button) button.hidden = !show;
+    }
   }
   keydown(event) {
     if (event.key === 'Escape') {
+      if (this.findPanel && !this.findPanel.hidden && this.findPanel.contains(event.target)) {
+        event.preventDefault(); this.toggleFind(false); return;
+      }
       if (this.connection || this.pan || this.gesture) {event.preventDefault(); this.cancelPointer(); this.cancelGesture(); return;}
       if (this.from || this.editing) {event.preventDefault(); this.from = null; this.editing = null; this.render(); this.viewport.focus(); return;}
       this.selected = null; this.selectedEdge = null; this.selection(); return;
     }
-    if (isInput(event.target)) return;
+    if (isInput(event.target) || this.findPanel && !this.findPanel.hidden && this.findPanel.contains(event.target)) return;
     if (event.code === 'Space' && !event.target.closest('button')) {event.preventDefault(); this.spaceDown = true; return;}
-    if (event.shiftKey && event.key === '1') {event.preventDefault(); this.fit(); return;}
+    if (event.shiftKey && (event.code === 'Digit1' || event.key === '1')) {event.preventDefault(); this.fit(); return;}
+    if (event.shiftKey && (event.code === 'Digit2' || event.key === '2')) {event.preventDefault(); this.fitSelection(); return;}
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {event.preventDefault(); this.toggleFind(true); return;}
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a') {
+      event.preventDefault(); this.selectNodes(this.model.nodes.map(n => n.id)); return;
+    }
     if (!this.editable) return;
     if ((event.metaKey || event.ctrlKey) && ['z','y'].includes(event.key.toLowerCase())) {
       event.preventDefault(); this.flush();
       if (event.shiftKey || event.key.toLowerCase() === 'y' ? this.model.redo() : this.model.undo()) {
         this.changed(); this.render(); this.viewport.focus();
       }
-    } else if ((event.key === 'Delete' || event.key === 'Backspace') && (this.selected || this.selectedEdge)) {
+    } else if ((event.key === 'Delete' || event.key === 'Backspace') && (this.selectedIds.size || this.selectedEdge)) {
       event.preventDefault(); this.removeSelected();
     }
   }
+  selectNodes(ids) {
+    this.selectedIds = new Set(ids); this.selectedEdge = null;
+    if (this.selected !== this.editing) this.endTextEditing();
+    if (this.from?.id !== this.selected) this.from = null;
+    this.selection();
+  }
+  selectCard(id,{toggle=false,preserve=false}={}) {
+    const ids = new Set(this.selectedIds);
+    if (toggle) {if (ids.has(id)) ids.delete(id); else ids.add(id);}
+    else if (!preserve || !ids.has(id)) {ids.clear(); ids.add(id);}
+    this.selectNodes(ids);
+  }
+  cardPointerDown(id,event) {
+    if (event.button !== 0 || event.target.closest('.canvas-port')) return;
+    if (this.from && this.from.id !== id && this.editable) {
+      event.preventDefault(); this.connect(this.from.id,id,this.from.side,'left'); return;
+    }
+    const toggle = event.shiftKey && !isInput(event.target);
+    this.selectCard(id,{toggle,preserve:!toggle});
+    if (toggle) {event.preventDefault(); this.suppressCardClick = true;}
+    if (!isInput(event.target) && !event.target.closest('button,a')) this.viewport.focus({preventScroll:true});
+  }
   selection() {
     for (const card of this.board.querySelectorAll('.canvas-edit-card')) {
-      card.classList.toggle('selected',card.dataset.node === this.selected);
-      card.style.borderColor = card.dataset.node === this.selected ? 'var(--accent)' : card.style.getPropertyValue('--canvas-card-color');
-      for (const port of card.querySelectorAll('.canvas-port')) port.tabIndex = card.dataset.node === this.selected ? 0 : -1;
+      const selected = this.selectedIds.has(card.dataset.node);
+      card.classList.toggle('selected',selected);
+      card.style.borderColor = selected ? 'var(--accent)' : card.style.getPropertyValue('--canvas-card-color');
+      for (const port of card.querySelectorAll('.canvas-port')) port.tabIndex = selected ? 0 : -1;
     }
     for (const record of this.edgeRecords || []) {
       record.line.classList.toggle('selected',record.edge.id === this.selectedEdge);
@@ -173,9 +229,41 @@ export class CanvasEditor {
     if (this.gesture || this.connection) return;
     this.camera = canvasZoomAt(this.camera,zoom,this.viewport.clientWidth/2,this.viewport.clientHeight/2); this.applyCamera();
   }
-  fit() {
+  fit(nodes = this.model.nodes) {
     if (!this.viewport.clientWidth || !this.viewport.clientHeight) return;
-    this.flush(); this.camera = canvasFit(canvasBounds(this.model.nodes),this.viewport.clientWidth,this.viewport.clientHeight); this.applyCamera();
+    this.flush();
+    const ids = new Set(nodes.map(n => n.id)), current = this.model.nodes.filter(n => ids.has(n.id));
+    this.camera = canvasFit(canvasBounds(current),this.viewport.clientWidth,this.viewport.clientHeight); this.applyCamera();
+  }
+  fitSelection() {
+    if (!this.selectedIds.size) return;
+    this.fit(this.model.nodes.filter(n => this.selectedIds.has(n.id)));
+  }
+  arrange(alignment) {
+    if (!this.editable) return;
+    this.flush(); this.endTextEditing();
+    if (this.model.align(this.selectedIds,alignment)) {this.changed(); this.render();}
+  }
+  toggleFind(open = this.findPanel.hidden) {
+    this.findPanel.hidden = !open;
+    const button = this.tools.querySelector('[aria-label="Find card"]');
+    button?.setAttribute('aria-expanded',String(open));
+    if (open) {this.renderFindResults(); this.findInput.focus(); this.findInput.select();}
+    else this.viewport.focus({preventScroll:true});
+  }
+  findCard(id) {
+    if (!this.model.nodes.some(n => n.id === id)) return;
+    this.flush(); this.selectNodes([id]); this.fitSelection(); this.toggleFind(false);
+  }
+  renderFindResults() {
+    if (!this.findPanel || this.findPanel.hidden) return;
+    const nodes = canvasFindNodes(this.model.nodes,this.findInput.value), buttons = nodes.slice(0,50).map(n => {
+      const label = (n.text || n.file || n.url || n.label || n.id).replace(/\s+/g,' ').slice(0,120);
+      const button = el('button','canvas-find-result'); button.type = 'button';
+      button.append(this.icon(n.type === 'file' ? 'file-text' : n.type === 'link' ? 'link' : n.type === 'group' ? 'group' : 'square-pen'),el('span','',label));
+      button.title = label; button.onclick = () => this.findCard(n.id); return button;
+    });
+    this.findResults.replaceChildren(el('output','canvas-find-count',nodes.length > 50 ? `50 of ${nodes.length} cards` : `${nodes.length} ${nodes.length === 1 ? 'card' : 'cards'}`),...buttons);
   }
   mount() {
     if (this.suspended) {this.suspended = false; this.render();}
@@ -196,7 +284,7 @@ export class CanvasEditor {
   removeSelected() {
     if (!this.editable) return;
     this.flush();
-    const changed = this.selected ? this.model.remove(this.selected) : this.selectedEdge ? this.model.removeEdge(this.selectedEdge) : false;
+    const changed = this.selectedIds.size ? this.model.removeMany(this.selectedIds) : this.selectedEdge ? this.model.removeEdge(this.selectedEdge) : false;
     this.selected = null; this.selectedEdge = null; this.from = null; this.editing = null;
     if (changed) this.changed(); this.render(); this.viewport.focus();
   }
@@ -211,13 +299,19 @@ export class CanvasEditor {
   }
   async add(type) {
     if (!this.editable) return;
+    const model = this.model;
     let value = '';
-    if (type !== 'text') {
+    if (type === 'file' && this.pickFile) {
+      value = await this.pickFile();
+      if (value === null || value === undefined) return;
+      if (typeof value !== 'string' || !value.trim()) throw Error('Choose a source-relative file path.');
+    } else if (type !== 'text') {
       const field = type === 'file' ? 'File path' : type === 'link' ? 'URL' : 'Group name';
       const result = await this.form(`New ${type} card`,[{name:'value',label:field}],{submit:'Add'});
       if (!result) return; value = result.value;
       if (type === 'link' && !/^https?:\/\//i.test(value)) throw Error('Use an HTTP or HTTPS link.');
     }
+    if (this.model !== model || !this.editable) {this.notice('The Canvas changed while the card was open. Please add it again.'); return;}
     const point = canvasPoint(this.camera,this.viewport.clientWidth/2,this.viewport.clientHeight/2);
     const placed = canvasPlacement(this.model.nodes,point.x-150,point.y-90,type==='group'?500:300,type==='group'?350:180);
     this.addAt(type,placed.x,placed.y,type==='text',value);
@@ -324,7 +418,7 @@ export class CanvasEditor {
       }
       if (edge.fromEnd === 'arrow') line.setAttribute('marker-start',`url(#${marker})`);
       if ((edge.toEnd || 'arrow') === 'arrow') line.setAttribute('marker-end',`url(#${marker})`);
-      const select = event => {event.stopPropagation(); this.endTextEditing(); this.selected = null; this.selectedEdge = edge.id; this.selection(); this.viewport.focus({preventScroll:true});};
+      const select = event => {event.stopPropagation(); this.endTextEditing(); this.selected = null; this.from = null; this.selectedEdge = edge.id; this.selection(); this.viewport.focus({preventScroll:true});};
       line.onclick = select;
       line.ondblclick = event => {event.stopPropagation(); this.editEdge(edge.id).catch(error => this.notice(error.message));};
       const record = {edge,line}; this.edges.append(line);
@@ -337,11 +431,12 @@ export class CanvasEditor {
     }
   }
   startGesture(node,kind) {
-    this.flush(); this.endTextEditing(); this.selected = node.id; this.selectedEdge = null; this.selection();
+    this.flush(); this.endTextEditing(); this.selectCard(node.id,{preserve:kind === 'move'});
     this.suppressCardClick = true;
     const current = this.model.nodes.find(n => n.id === node.id);
-    const moved = kind === 'move' ? canvasMoveIds(this.model.nodes,node.id) : new Set([node.id]);
+    const moved = kind === 'move' ? canvasSelectionMoveIds(this.model.nodes,this.selectedIds) : new Set([node.id]);
     this.gesture = {id:node.id,kind,x:current.x,y:current.y,width:current.width,height:current.height,
+      ids:new Set(this.selectedIds),
       before:new Map(this.model.nodes.filter(n => moved.has(n.id)).map(n => [n.id,{...n}]))};
     this.viewport.focus({preventScroll:true});
   }
@@ -364,7 +459,8 @@ export class CanvasEditor {
   flush() {
     const g = this.gesture; this.gesture = null; if (!g || !this.editable) return;
     try {
-      const changed = g.kind === 'move' ? this.model.move(g.id,g.x,g.y) : this.model.update(g.id,{width:Math.round(g.width),height:Math.round(g.height)});
+      const initial = g.before.get(g.id);
+      const changed = g.kind === 'move' ? this.model.moveMany(g.ids,Math.round(g.x)-initial.x,Math.round(g.y)-initial.y) : this.model.update(g.id,{width:Math.round(g.width),height:Math.round(g.height)});
       if (changed) this.changed(); this.render();
     } catch (error) {this.render(); this.notice(error.message);}
   }
@@ -373,7 +469,7 @@ export class CanvasEditor {
     if (this.editing === node.id && this.editable) {
       const mergeKey = Symbol('Canvas text edit'), owner = this;
       const extensions = [EditorState.lineSeparator.of(node.text.includes('\r\n')?'\r\n':'\n'),markdown(),EditorView.lineWrapping,history(),keymap.of([...historyKeymap,...defaultKeymap]),
-        autocompletion({override:[noteCompletionSource(this)],icons:false,activateOnTypingDelay:150}),textLinks(),
+        autocompletion({...completionAppearance,override:[noteCompletionSource(this)],icons:false,activateOnTypingDelay:150}),textLinks(),
         EditorView.contentAttributes.of({'aria-label':'Canvas card text'}),
         EditorView.editorAttributes.of({class:'canvas-card-editor'}),
         EditorView.theme({'&':{height:'100%',backgroundColor:'transparent'},'.cm-scroller':{overflow:'auto'},'.cm-content':{padding:'8px 14px'},'&.cm-focused':{outline:'none'}}),
@@ -395,7 +491,7 @@ export class CanvasEditor {
     } else {
       const body = textPreview(node.text); body.setAttribute('aria-label','Canvas card text');
       body.ondblclick = event => {
-        if (!this.editable || event.target.closest('a')) return;
+        if (!this.editable || event.shiftKey || event.target.closest('a')) return;
         event.stopPropagation(); this.editing = node.id; this.selected = node.id; this.render();
       };
       body.onclick = event => {
@@ -413,19 +509,29 @@ export class CanvasEditor {
   render() {
     for (const instance of this.interactions) instance.unset(); this.interactions = [];
     for (const editor of this.cardEditors) editor.destroy(); this.cardEditors = [];
-    if (!this.model.nodes.some(n => n.id === this.selected)) this.selected = null;
+    const ids = new Set(this.model.nodes.map(n => n.id));
+    this.selectedIds = new Set([...this.selectedIds].filter(id => ids.has(id)));
+    if (!ids.has(this.editing)) this.editing = null;
     if (!this.model.nodes.some(n => n.id === this.from?.id)) this.from = null;
     if (!this.model.data.edges?.some(e => e.id === this.selectedEdge)) this.selectedEdge = null;
     this.cards = new Map(); this.board.replaceChildren();
     this.tools.replaceChildren(...[['text','square-pen'],['file','file-plus'],['link','link'],['group','group']].map(([type,symbol]) =>
       this.button(`Add ${type} card`,symbol,() => this.add(type),!this.editable)),
-      this.button('Connect selected card','waypoints',() => {this.flush(); this.from = this.from ? null : {id:this.selected,side:'right'}; this.controls();},!this.editable),
-      this.button('Edit connection label','pencil',() => this.editEdge(this.selectedEdge),!this.editable),
-      this.button('Delete selected card or connection','trash-2',() => this.removeSelected(),!this.editable),
       this.button('Undo','undo-2',() => {this.flush(); if (this.model.undo()) {this.editing = null; this.changed(); this.render();}},!this.editable),
       this.button('Redo','redo-2',() => {this.flush(); if (this.model.redo()) {this.editing = null; this.changed(); this.render();}},!this.editable),
       this.button('Zoom out','minus',() => this.setZoom(this.zoom/1.25)),el('output','canvas-zoom'),
-      this.button('Zoom in','plus',() => this.setZoom(this.zoom*1.25)),this.button('Fit Canvas','scan',() => this.fit()));
+      this.button('Zoom in','plus',() => this.setZoom(this.zoom*1.25)),this.button('Fit Canvas','scan',() => this.fit()),
+      this.button('Find card','search',() => this.toggleFind()));
+    this.tools.querySelector('[aria-label="Find card"]').setAttribute('aria-expanded',String(!this.findPanel.hidden));
+    this.selectionTools.replaceChildren(el('output','canvas-selection-count'),
+      this.button('Zoom to selection','focus',() => this.fitSelection()),
+      this.button('Edit selected text card','square-pen',() => {if (this.selected) {this.editing = this.selected; this.render();}},!this.editable),
+      this.button('Connect selected card','waypoints',() => {this.flush(); this.from = this.from ? null : {id:this.selected,side:'right'}; this.controls();},!this.editable),
+      this.button('Edit connection label','pencil',() => this.editEdge(this.selectedEdge),!this.editable),
+      ...[['left','align-start-vertical'],['center','align-center-vertical'],['right','align-end-vertical'],
+        ['top','align-start-horizontal'],['middle','align-center-horizontal'],['bottom','align-end-horizontal']].map(([mode,symbol]) =>
+        this.button(`Align ${mode}`,symbol,() => this.arrange(mode),!this.editable)),
+      this.button('Delete selected card or connection','trash-2',() => this.removeSelected(),!this.editable));
     this.renderEdges();
     for (const n of this.model.nodes) {
       const card = el('div',`canvas-edit-card canvas-edit-${n.type}`); card.dataset.node = n.id;
@@ -436,15 +542,8 @@ export class CanvasEditor {
       handle.append(this.icon(n.type==='text'?'grip-horizontal':n.type==='file'?'file-text':n.type==='group'?'group':'link'));
       handle.append(el('span','',n.type==='group'?n.label || 'Group':n.type==='file'?(n.file || 'File').split('/').pop():n.type==='link'?'Link':'Note'));
       card.append(handle);
-      card.onpointerdown = event => {
-        if (event.button !== 0 || event.target.closest('.canvas-port')) return;
-        if (this.from && this.from.id !== n.id && this.editable) {
-          event.preventDefault(); this.connect(this.from.id,n.id,this.from.side,'left'); return;
-        }
-        if (this.editing && this.editing !== n.id) this.endTextEditing();
-        this.selected = n.id; this.selectedEdge = null; this.selection();
-        if (!isInput(event.target) && !event.target.closest('button,a')) this.viewport.focus({preventScroll:true});
-      };
+      card.onpointerdown = event => this.cardPointerDown(n.id,event);
+      card.onclick = event => {if (!event.shiftKey && !isInput(event.target)) this.selectCard(n.id);};
       if (n.type === 'text') this.textCard(n,card);
       else if (n.type !== 'group') {
         const link = el('button','canvas-card-file',n.type==='file'?n.file:n.url); link.type = 'button';
@@ -460,7 +559,7 @@ export class CanvasEditor {
       }});
       this.interactions.push(instance);
     }
-    this.selection(); this.applyCamera();
+    this.selection(); this.applyCamera(); this.renderFindResults();
     // Creation already attached the new editor. Focus before the next input
     // event, rather than losing a fast first keystroke to the viewport.
     const editing=this.cardEditors.find(view=>view.canvasNodeID===this.editing);

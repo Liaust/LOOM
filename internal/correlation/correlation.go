@@ -4,10 +4,20 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"regexp"
 	"strings"
 )
 
 const Header = "X-Loom-Correlation-ID"
+
+var validHeader = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$`)
+
+func FromHeader(value string) string {
+	if !validHeader.MatchString(value) {
+		return New()
+	}
+	return value
+}
 
 type contextKey struct{}
 

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/nodes"
 	"loom.local/loom/internal/requestctx"
@@ -150,35 +149,6 @@ func (s Service) AdvertiseProvider(ctx context.Context, req requestctx.Context, 
 
 	advertisement, err := insertProviderAdvertisementTx(ctx, tx, node.NodeID, provider.ProviderID, messageID, input, rawPayload, advertisementHash, validationSummary, upsertSummary)
 	if err != nil {
-		return ProviderAdvertisementInspection{}, err
-	}
-
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeProviderAdvertisementRecv,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         provider.ScopeID,
-		TargetKind:      "provider_advertisement",
-		TargetID:        advertisement.ProviderAdvertisementID,
-		Status:          advertisement.Status,
-		Result:          "ok",
-		Payload:         advertisementEventPayload(advertisement, provider),
-		VisibilityClass: "security",
-	}); err != nil {
-		return ProviderAdvertisementInspection{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeProviderAdvertisementValid,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         provider.ScopeID,
-		TargetKind:      "provider_advertisement",
-		TargetID:        advertisement.ProviderAdvertisementID,
-		Status:          advertisement.Status,
-		Result:          "pending_review",
-		Payload:         advertisementEventPayload(advertisement, provider),
-		VisibilityClass: "security",
-	}); err != nil {
 		return ProviderAdvertisementInspection{}, err
 	}
 
@@ -341,26 +311,13 @@ func (s Service) ApproveProviderAdvertisement(ctx context.Context, req requestct
 		UPDATE capabilities.provider_advertisements
 		SET status = 'approved',
 		    reviewed_at = now(),
+		    review_history = review_history || jsonb_build_array(jsonb_build_object(
+		        'status', 'approved', 'actor_id', $2::text, 'origin_node_id', $4::text,
+		        'correlation_id', $5::text, 'recorded_at', now())),
 		    reviewed_by_actor_id = $2,
 		    metadata = metadata || $3::jsonb
 		WHERE provider_advertisement_id = $1
-	`, ad.ProviderAdvertisementID, req.ActorID, metadata); err != nil {
-		return ProviderAdvertisementInspection{}, err
-	}
-
-	ad.Status = ProviderAdvertisementStatusApproved
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeProviderAdvertisementAppr,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         provider.ScopeID,
-		TargetKind:      "provider_advertisement",
-		TargetID:        ad.ProviderAdvertisementID,
-		Status:          ProviderAdvertisementStatusApproved,
-		Result:          "ok",
-		Payload:         advertisementEventPayload(ad, provider),
-		VisibilityClass: "security",
-	}); err != nil {
+	`, ad.ProviderAdvertisementID, req.ActorID, metadata, req.OriginNodeID, req.CorrelationID); err != nil {
 		return ProviderAdvertisementInspection{}, err
 	}
 
@@ -394,33 +351,15 @@ func (s Service) RejectProviderAdvertisement(ctx context.Context, req requestctx
 		UPDATE capabilities.provider_advertisements
 		SET status = 'rejected',
 		    reviewed_at = now(),
+		    review_history = review_history || jsonb_build_array(jsonb_build_object(
+		        'status', 'rejected', 'actor_id', $2::text, 'origin_node_id', $5::text,
+		        'correlation_id', $6::text, 'recorded_at', now(), 'reason', $3::text)),
 		    reviewed_by_actor_id = $2,
 		    rejection_reason = $3,
 		    metadata = metadata || $4::jsonb
 		WHERE provider_advertisement_id = $1
-	`, ad.ProviderAdvertisementID, req.ActorID, reason, metadata); err != nil {
+	`, ad.ProviderAdvertisementID, req.ActorID, reason, metadata, req.OriginNodeID, req.CorrelationID); err != nil {
 		return ProviderAdvertisementInspection{}, err
-	}
-
-	if ad.ProviderID != nil {
-		provider, err := getProvider(ctx, tx, *ad.ProviderID)
-		if err != nil {
-			return ProviderAdvertisementInspection{}, err
-		}
-		if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:       events.TypeProviderAdvertisementRej,
-			EventLevel:      "audit",
-			Request:         req,
-			ScopeID:         provider.ScopeID,
-			TargetKind:      "provider_advertisement",
-			TargetID:        ad.ProviderAdvertisementID,
-			Status:          ProviderAdvertisementStatusRejected,
-			Result:          "rejected",
-			Payload:         advertisementEventPayload(ad, provider),
-			VisibilityClass: "security",
-		}); err != nil {
-			return ProviderAdvertisementInspection{}, err
-		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -504,7 +443,7 @@ func upsertAdvertisedProviderTx(ctx context.Context, tx *sql.Tx, req requestctx.
 			provider_type, node_id, scope_id, version, status, runtime_profile_json,
 			documentation_refs_json, package_ref, created_by_actor_id, last_advertised_at, metadata
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'registered', $10, $11, nullif($12, ''), $13, now(), $14)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'registered', $10, $11, nullif($12, ''), $13, now(), $14::jsonb - 'workspace_archive_registration')
 		ON CONFLICT (node_id, provider_key) DO UPDATE
 		SET compact_address = EXCLUDED.compact_address,
 		    display_name = EXCLUDED.display_name,
@@ -520,7 +459,12 @@ func upsertAdvertisedProviderTx(ctx context.Context, tx *sql.Tx, req requestctx.
 		    documentation_refs_json = EXCLUDED.documentation_refs_json,
 		    package_ref = EXCLUDED.package_ref,
 		    last_advertised_at = now(),
-		    metadata = EXCLUDED.metadata,
+		    metadata = CASE
+		        WHEN capabilities.providers.compact_address = 'main@workspace-archive'
+		            OR capabilities.providers.metadata->'workspace_archive_registration' = 'true'::jsonb
+		        THEN EXCLUDED.metadata || '{"workspace_archive_registration":true}'::jsonb
+		        ELSE EXCLUDED.metadata
+		    END,
 		    updated_at = now()
 		RETURNING `+providerColumns(),
 		ids.NewProviderID(),
@@ -1024,16 +968,4 @@ func normalizeScannedProviderAdvertisement(ad ProviderAdvertisement) ProviderAdv
 	ad.UpsertSummaryJSON = jsonOrDefault(ad.UpsertSummaryJSON, `{}`)
 	ad.Metadata = jsonOrDefault(ad.Metadata, `{}`)
 	return ad
-}
-
-func advertisementEventPayload(ad ProviderAdvertisement, provider Provider) map[string]any {
-	return map[string]any{
-		"provider_advertisement_id": ad.ProviderAdvertisementID,
-		"origin_node_id":            ad.OriginNodeID,
-		"provider_id":               provider.ProviderID,
-		"provider_key":              provider.ProviderKey,
-		"compact_address":           provider.CompactAddress,
-		"advertisement_hash":        ad.AdvertisementHash,
-		"status":                    ad.Status,
-	}
 }

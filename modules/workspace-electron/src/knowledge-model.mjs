@@ -1,4 +1,5 @@
 import {referenceParts} from './reference-parts.mjs';
+import {isMarkdown} from './file-formats.mjs';
 
 export const isHistory=path=>path.split('/').some(p=>/^_?history$|^archive$|^_archived$/i.test(p));
 const stem=path=>path.replace(/\.(?:md|markdown)$/i,''),key=d=>JSON.stringify([d.root,d.path]);
@@ -21,8 +22,15 @@ export function categories(items){
  for(const d of items){for(const v of knowledgeTypes(d))add('type',v);for(const tag of new Set(d.tags||[]))if(tag.startsWith('subject/'))add('subject',tag.slice(8));for(const v of propertyValues(d,'people'))add('people',v);}
  return Object.fromEntries(Object.entries(groups).map(([k,v])=>[k,[...v].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([value,count])=>({value,count}))]));
 }
-export function filterKnowledge(items,{query='',tag='',type='',history=true,people='',category='',property='',propertyValue,propertyMissing=false}={}){
- const q=query.toLocaleLowerCase();return items.filter(d=>{const types=knowledgeTypes(d),t=types.join(' ').toLocaleLowerCase(),classified=!category||category==='subjects'&&(d.tags||[]).some(t=>t.startsWith('subject/'))||category==='people'&&(types.some(t=>t.toLocaleLowerCase()==='person')||propertyValues(d,'people').length)||category==='reading'&&(/book|reading|literature|reference/.test(t)||(d.tags||[]).some(t=>/reading|literature/.test(t)))||category==='concepts'&&/concept|idea|argument|theory/.test(t)||category==='history'&&isHistory(d.path)||category==='bases'&&/\.base$/i.test(d.path);return classified&&(history||!isHistory(d.path))&&(!q||[d.path,...d.aliases||[],JSON.stringify(d.values)].join(' ').toLocaleLowerCase().includes(q))&&(!tag||(d.tags||[]).some(t=>t===tag||t.startsWith(tag+'/')))&&(!type||types.includes(type))&&(!people||propertyValues(d,'people').includes(people))&&(!property||(propertyMissing?!propertyValues(d,property).length:propertyValues(d,property).includes(propertyValue)));});
+export const isKnowledgeNote=item=>(isMarkdown(item.path)&&! /^(agents|readme)\.md$/i.test(item.path.split('/').pop()))||/\.(base|canvas)$/i.test(item.path);
+export function recentKnowledge(items,recents=[],limit=6){
+ const known=new Map(items.map(item=>[key(item),item])),seen=new Set(),out=[];
+ for(const ref of recents){const item=known.get(key(ref));if(item&&isKnowledgeNote(item)&&!seen.has(key(item))){seen.add(key(item));out.push(item);}}
+ const observed=items.filter(item=>isKnowledgeNote(item)&&!seen.has(key(item))&&Number.isFinite(Date.parse(item.observed_at))).sort((a,b)=>Date.parse(b.observed_at)-Date.parse(a.observed_at));
+ return [...out,...observed].slice(0,limit);
+}
+export function filterKnowledge(items,{query='',tag='',type='',history=true,people='',category='',property='',propertyValue,propertyMissing=false,content='all'}={}){
+ const q=query.toLocaleLowerCase();return items.filter(d=>{const types=knowledgeTypes(d),t=types.join(' ').toLocaleLowerCase(),classified=!category||category==='subjects'&&(d.tags||[]).some(t=>t.startsWith('subject/'))||category==='people'&&(types.some(t=>t.toLocaleLowerCase()==='person')||propertyValues(d,'people').length)||category==='reading'&&(/book|reading|literature|reference/.test(t)||(d.tags||[]).some(t=>/reading|literature/.test(t)))||category==='concepts'&&/concept|idea|argument|theory/.test(t)||category==='history'&&isHistory(d.path)||category==='bases'&&/\.base$/i.test(d.path);return (content!=='notes'||isKnowledgeNote(d))&&classified&&(history||!isHistory(d.path))&&(!q||[d.path,...d.aliases||[],JSON.stringify(d.values)].join(' ').toLocaleLowerCase().includes(q))&&(!tag||(d.tags||[]).some(t=>t===tag||t.startsWith(tag+'/')))&&(!type||types.includes(type))&&(!people||propertyValues(d,'people').includes(people))&&(!property||(propertyMissing?!propertyValues(d,property).length:propertyValues(d,property).includes(propertyValue)));});
 }
 export const KNOWLEDGE_CLASSES=Object.freeze({
  person:{label:'People',color:'#ad5984'},reading:{label:'Reading',color:'#bd862d'},concept:{label:'Concepts',color:'#368976'},project:{label:'Projects',color:'#4b87ba'},other:{label:'Other declared types',color:'#8870a8'},unclassified:{label:'Unclassified / unknown',color:'#96918c'},history:{label:'History',color:'#777776'},folder:{label:'Folders',color:'#528e97'}
@@ -34,7 +42,7 @@ export function knowledgeClass(item){
 export function knowledgeOpenOptions(event){const e=event?.original||event||{},modifier=Boolean(e.metaKey||e.ctrlKey),middle=e.button===1;return{newTab:middle||modifier,background:middle||modifier&&Boolean(e.shiftKey)};}
 export function graphCamera(state){return state&&['x','y','angle','ratio'].every(k=>Number.isFinite(state[k]))&&state.ratio>0?{x:state.x,y:state.y,angle:state.angle,ratio:state.ratio}:null;}
 // Scope and filter intent identify the same graph across metadata/theme paints.
-export function graphViewKey(scope,mode,center,filters={}){return JSON.stringify([scope.root,scope.path||'',mode,['local','two'].includes(mode)&&center?[center.root,center.path]:null,...['query','tag','type','people','category'].map(k=>filters[k]||''),filters.history!==false,filters.property||'',filters.property?filters.propertyValue??null:null,Boolean(filters.property&&filters.propertyMissing)]);}
+export function graphViewKey(scope,mode,center,filters={}){return JSON.stringify([scope.root,scope.path||'',mode,['local','two'].includes(mode)&&center?[center.root,center.path]:null,...['query','tag','type','people','category'].map(k=>filters[k]||''),filters.history!==false,filters.property||'',filters.property?filters.propertyValue??null:null,Boolean(filters.property&&filters.propertyMissing),filters.content||'all']);}
 export function knowledgeGraph(items,{center,hops=1,limit=400,grouped=false}={}){
  const byPath=new Map(items.map(d=>[key(d),d])),names=new Map(),edges=[],ambiguous=[],unresolved=[];
  for(const d of items)for(const name of new Set([stem(d.path),stem(d.path).split('/').pop(),...d.aliases||[]])){const k=JSON.stringify([d.root,name.toLocaleLowerCase()]);if(!names.has(k))names.set(k,[]);names.get(k).push(key(d));}

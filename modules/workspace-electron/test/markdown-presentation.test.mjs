@@ -2,10 +2,30 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EditorState } from '@codemirror/state';
 import { markdown } from '@codemirror/lang-markdown';
-import { syntaxTree } from '@codemirror/language';
+import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
 import { GFM } from '@lezer/markdown';
 import { markdownPresentation } from '../renderer/markdown-presentation.js';
 import {richSpans} from '../renderer/rich-markdown.js';
+import {attachmentSpans} from '../renderer/attachment-spans.js';
+
+test('a partial parse never turns code examples into previews or links', () => {
+  const lead = 'Opening paragraph.\n\n'.repeat(1000);
+  const doc = lead + '```\n![[sample.jpg]]\n$example$ [[literal]] #ignored\n```\n\n![[real.jpg]]\n\n$actual$ [[note]] #topic\n';
+  const state = EditorState.create({doc, extensions: [markdown()]});
+  const links = s => markdownPresentation(s, syntaxTree(s), lead.length, doc.length, false)
+    .map(span => span.reference || span.tag).filter(Boolean);
+  assert.ok(syntaxTree(state).length < lead.length);
+  assert.deepEqual(attachmentSpans(state), []);
+  assert.deepEqual(richSpans(state, syntaxTree(state)), []);
+  assert.deepEqual(links(state), []);
+
+  assert.ok(ensureSyntaxTree(state, doc.length, 1000));
+  const parsed = state.update({}).state;
+  assert.deepEqual(attachmentSpans(parsed).map(span => span.reference), ['real.jpg']);
+  assert.deepEqual(richSpans(parsed, syntaxTree(parsed)).map(span => span.source), ['actual']);
+  assert.deepEqual(links(parsed), ['real.jpg', 'note', 'topic']);
+  assert.equal(parsed.doc.toString(), doc);
+});
 
 function spans(text, cursor = 0, focused = false) {
   const state = EditorState.create({ doc: text, selection: { anchor: cursor }, extensions: [markdown({ extensions: [GFM] })] });

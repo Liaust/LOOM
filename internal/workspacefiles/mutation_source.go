@@ -10,7 +10,9 @@ import (
 
 	"golang.org/x/sys/unix"
 	"loom.local/loom/internal/boxregistry"
+	"loom.local/loom/internal/filesystemmeta"
 	"loom.local/loom/internal/notesworkspace"
+	"loom.local/loom/internal/workspaceactions"
 )
 
 // MutationSource is filesystem authority only. It creates no knowledge root,
@@ -20,6 +22,23 @@ func (s *Service) MutationSource(ctx context.Context, sourcePath, collection str
 	if err != nil {
 		return notesworkspace.Source{}, fs.ErrPermission
 	}
+	return s.mutationSourceForRoot(root, sourcePath, collection)
+}
+
+// ReceiptSource verifies a saved root identity without asking for current write
+// authority. It is exact-root only and cannot open a path from another Box.
+func (s *Service) ReceiptSource(ctx context.Context, ref, sourcePath, collection string) (notesworkspace.Source, error) {
+	root, err := s.root(ref)
+	if err != nil || ref != "storage" || !root.IsStorageRoot() || root.SourcePath != sourcePath {
+		return notesworkspace.Source{}, fs.ErrPermission
+	}
+	if selection, scoped := boxregistry.FromContext(ctx); scoped && !selection.Contains(root.BoxID) {
+		return notesworkspace.Source{}, fs.ErrPermission
+	}
+	return s.mutationSourceForRoot(root, sourcePath, collection)
+}
+
+func (s *Service) mutationSourceForRoot(root Root, sourcePath, collection string) (notesworkspace.Source, error) {
 	if sourcePath == "" {
 		sourcePath = root.SourcePath
 	}
@@ -57,31 +76,61 @@ func (s *Service) MutationSource(ctx context.Context, sourcePath, collection str
 	return notesworkspace.Source{CollectionID: collection, Path: sourcePath, Generation: generation}, nil
 }
 
-func (s *Service) writableBoxRoot(ctx context.Context, ref string) (Root, error) {
+func (s *Service) WritableRoot(ctx context.Context, ref string) (Root, error) {
 	root, err := s.root(ref)
 	if err != nil {
 		return Root{}, err
 	}
-	if !root.IsWritableBox() {
-		return Root{}, fs.ErrPermission
-	}
-	if selection, scoped := boxregistry.FromContext(ctx); scoped && !selection.Contains(root.BoxID) {
-		return Root{}, fs.ErrPermission
+	if err := s.checkWrite(ctx, root, "."); err != nil {
+		return Root{}, err
 	}
 	return root, nil
 }
 
-// An absolute source is bound to exactly one configured writable Box. Never
+func (s *Service) checkWrite(ctx context.Context, root Root, relative string) error {
+	if selection, scoped := boxregistry.FromContext(ctx); scoped && !selection.Contains(root.BoxID) {
+		return fs.ErrPermission
+	}
+	if root.IsWritableBox() {
+		return nil
+	}
+	if !root.isStorageCandidate() {
+		return fs.ErrPermission
+	}
+	if relative != "." {
+		if archive, err := s.root("archive"); err == nil && filepath.IsAbs(archive.SourcePath) {
+			target := filesystemmeta.CasefoldKey(filepath.Join(root.SourcePath, filepath.FromSlash(relative)))
+			owned := filesystemmeta.CasefoldKey(archive.SourcePath)
+			if workspaceactions.Within(target, owned) || workspaceactions.Within(owned, target) {
+				return fs.ErrPermission
+			}
+		}
+	}
+	if s.StorageWrite != nil {
+		return s.StorageWrite(ctx, root, relative)
+	}
+	return nil
+}
+
+func (r Root) isStorageCandidate() bool {
+	return r.IsStorageRoot() && r.Writable && !r.ReadOnly
+}
+
+func (r Root) IsStorageRoot() bool {
+	return r.Ref == "storage" && r.SourceKind == "storage" && r.BoxID != ""
+}
+
+// An absolute source is bound to exactly one configured writable root. Never
 // retry a failed selected source against the legacy Personal root.
 func (s *Service) mutationRoot(ctx context.Context, sourcePath string) (Root, error) {
-	selection, scoped := boxregistry.FromContext(ctx)
+	_, scoped := boxregistry.FromContext(ctx)
 	var found Root
 	for _, root := range s.Roots {
-		if !root.IsWritableBox() || root.SourcePath == "" || scoped && !selection.Contains(root.BoxID) {
+		if root.SourcePath == "" || !root.IsWritableBox() && !root.isStorageCandidate() {
 			continue
 		}
 		if sourcePath == "" {
-			if !scoped && root.Ref != "box" {
+			if !root.IsWritableBox() || !scoped && root.Ref != "box" {
 				continue
 			}
 		} else {
@@ -92,6 +141,9 @@ func (s *Service) mutationRoot(ctx context.Context, sourcePath string) (Root, er
 			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 				continue
 			}
+		}
+		if s.checkWrite(ctx, root, ".") != nil {
+			continue
 		}
 		if found.Ref != "" {
 			return Root{}, fs.ErrPermission
@@ -135,12 +187,21 @@ func (r MutationResolver) WithPaths(ctx context.Context, id string, relatives []
 			continue
 		}
 		absolute := filepath.Join(current.Path, filepath.FromSlash(relative))
-		boxRelative, e := filepath.Rel(root.SourcePath, absolute)
+		rootRelative, e := filepath.Rel(root.SourcePath, absolute)
 		if e != nil {
 			return e
 		}
-		if _, e = r.Files.RetainedTarget(root.Ref, filepath.ToSlash(boxRelative)); e != nil {
+		rootRelative = filepath.ToSlash(rootRelative)
+		if _, e = r.Files.RetainedTarget(root.Ref, rootRelative); e != nil {
 			return e
+		}
+		if e = r.Files.checkWrite(ctx, root, rootRelative); e != nil {
+			return e
+		}
+		if root.IsStorageRoot() {
+			if e = r.Files.checkStorageMount(root, rootRelative); e != nil {
+				return e
+			}
 		}
 	}
 	if err := fn(current); err != nil {

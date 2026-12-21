@@ -22,7 +22,7 @@ import (
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/requestctx"
 	"loom.local/loom/internal/scripts"
-	"loom.local/loom/internal/workflows"
+	"loom.local/loom/internal/testpg"
 )
 
 type retainedFixture struct {
@@ -101,7 +101,7 @@ func newRetainedFixture(t *testing.T) retainedFixture {
 }
 func newRetainedVersionedFixture(t *testing.T, pair projects.ProjectRepositorySourceVersions, memberPath string) retainedFixture {
 	t.Helper()
-	db, req := sourceVersionDatabase(t)
+	db, req := testpg.New(t)
 	base := t.TempDir()
 	box := filepath.Join(base, "box")
 	if e := os.Mkdir(box, 0700); e != nil {
@@ -114,7 +114,7 @@ func newRetainedVersionedFixture(t *testing.T, pair projects.ProjectRepositorySo
 		navigation = memberPath
 	}
 	obj := objects.NewService(db, objectstore.New(filepath.Join(base, "objects")))
-	service := jobs.NewService(db, filepath.Join(base, "runtime"), scripts.NewService(db), obj, artifacts.Service{DB: db, Objects: obj})
+	service := jobs.NewService(db, scripts.NewService(db), obj, artifacts.Service{DB: db, Objects: obj})
 	f := retainedFixture{db: db, req: req, base: base, box: box, projectRoot: projectRoot, sourceRoot: filepath.Join(projectRoot, navigation), projectID: model.Project.ProjectID, scopeID: model.Project.ProjectScopeID, repositoryID: model.Members[0].RepositoryID, objects: obj, service: service, source: retainedSelector(model), local: projects.RetainedSourceLocal{BoxRoot: box, NodeID: req.OriginNodeID}, producers: map[string]jobs.RetainedProducerSelector{}, roots: map[string]string{}}
 	retainedWrite(t, f.sourceRoot, "go.mod", "module example.org/fixture\n\ngo 1.25\n\nrequire example.org/message v1.0.0\n", 0600)
 	retainedWrite(t, f.sourceRoot, "cmd/app/main.go", "package main\nimport (\"fmt\"; \"example.org/message\")\nfunc main(){fmt.Println(message.Text)}\n", 0600)
@@ -139,22 +139,65 @@ func newRetainedVersionedFixture(t *testing.T, pair projects.ProjectRepositorySo
 		for _, name := range []string{"node_modules/ignored", ".git/config", ".direnv/ignored", ".cache/ignored", "tmp/ignored", "result/ignored", ".DS_Store"} {
 			retainedWrite(t, root, name, "not retained", 0600)
 		}
+		manifestPath := filepath.Join(root, "arbitrary-builder.contract.yaml")
 		if kind == "script" {
-			v, e := service.Scripts.RegisterScript(t.Context(), req, scripts.RegisterInput{ManifestPath: filepath.Join(root, "arbitrary-builder.contract.yaml"), ProjectRef: f.projectID, Activate: true})
-			if e != nil {
-				t.Fatal(e)
-			}
-			f.producers[kind] = jobs.RetainedProducerSelector{Kind: kind, ProducerID: v.Script.ScriptID, VersionID: v.Version.ScriptVersionID}
+			f.producers[kind] = f.seedHistoricalScript(t, "retained_script", manifestPath)
 		} else {
-			v, e := service.Workflows.RegisterWorkflow(t.Context(), req, workflows.RegisterInput{ManifestPath: filepath.Join(root, "arbitrary-builder.contract.yaml"), ProjectRef: f.projectID, Activate: true})
-			if e != nil {
-				t.Fatal(e)
-			}
-			f.producers[kind] = jobs.RetainedProducerSelector{Kind: kind, ProducerID: v.Workflow.WorkflowID, VersionID: v.Version.WorkflowVersionID}
+			f.producers[kind] = seedHistoricalWorkflow(t, db, req, f.scopeID, manifestPath)
 		}
 	}
 	return f
 }
+
+func (f retainedFixture) seedHistoricalScript(t *testing.T, slug, manifestPath string) jobs.RetainedProducerSelector {
+	t.Helper()
+	scriptID := ids.NewScriptID()
+	if _, err := f.db.ExecContext(t.Context(), `
+		INSERT INTO packages.scripts (script_id, slug, name, owner_scope_id, created_by_actor_id, status)
+		VALUES ($1, $2, 'Retained builder', $3, $4, 'active')
+	`, scriptID, slug, f.scopeID, f.req.ActorID); err != nil {
+		t.Fatal(err)
+	}
+	return f.seedHistoricalScriptVersion(t, scriptID, manifestPath)
+}
+
+func (f retainedFixture) seedHistoricalScriptVersion(t *testing.T, scriptID, manifestPath string) jobs.RetainedProducerSelector {
+	t.Helper()
+	manifest, err := scripts.LoadManifest(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := scripts.NormalizeManifestJSON(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestHash, err := scripts.HashManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Dir(manifestPath)
+	contentHash, err := scripts.HashPackage(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	versionID := ids.NewScriptVersionID()
+	if _, err := f.db.ExecContext(t.Context(), `
+		INSERT INTO packages.script_versions (
+			script_version_id, script_id, version_label, manifest_json, manifest_hash,
+			content_hash, package_root, entrypoint_json, status, created_by_actor_id, activated_at
+		)
+		VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $4::jsonb->'entrypoint', 'active', $8, now())
+	`, versionID, scriptID, manifest.Version, string(raw), manifestHash, contentHash, root, f.req.ActorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(t.Context(), `
+		UPDATE packages.scripts SET active_version_id = $2 WHERE script_id = $1
+	`, scriptID, versionID); err != nil {
+		t.Fatal(err)
+	}
+	return jobs.RetainedProducerSelector{Kind: "script", ProducerID: scriptID, VersionID: versionID}
+}
+
 func (f retainedFixture) input(kind string) jobs.RetainedInputsRequest {
 	return jobs.RetainedInputsRequest{Source: f.source, Producer: f.producers[kind]}
 }
@@ -359,12 +402,9 @@ func TestRetainedInputsCapturePostgres(t *testing.T) {
 func TestRetainedInputsAuthorityPostgres(t *testing.T) {
 	f := newRetainedFixture(t)
 	t.Run("existing_wrong_version_parent", func(t *testing.T) {
-		other, e := f.service.Scripts.RegisterScript(t.Context(), f.req, scripts.RegisterInput{ManifestPath: filepath.Join(f.roots["script"], "arbitrary-builder.contract.yaml"), ProjectRef: f.projectID, SlugOverride: "other-retained-producer", Activate: true})
-		if e != nil {
-			t.Fatal(e)
-		}
+		other := f.seedHistoricalScript(t, "other-retained-producer", filepath.Join(f.roots["script"], "arbitrary-builder.contract.yaml"))
 		in := f.input("script")
-		in.Producer.VersionID = other.Version.ScriptVersionID
+		in.Producer.VersionID = other.VersionID
 		before := f.counts(t)
 		if _, e := f.service.CaptureRetainedInputs(t.Context(), f.req, f.local, in); e == nil || !strings.Contains(e.Error(), "parent mismatch") {
 			t.Fatalf("wrong existing version parent: %v", e)
@@ -500,16 +540,15 @@ func TestRetainedInputsAuthorityPostgres(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		os.WriteFile(p, []byte(strings.Replace(string(raw), "1.0.0", "2.0.0", 1)), 0600)
-		v, e := f.service.Scripts.RegisterScript(t.Context(), f.req, scripts.RegisterInput{ManifestPath: p, ProjectRef: f.projectID, Activate: true})
-		if e != nil {
+		if e := os.WriteFile(p, []byte(strings.Replace(string(raw), "1.0.0", "2.0.0", 1)), 0600); e != nil {
 			t.Fatal(e)
 		}
-		if _, e := f.service.CaptureRetainedInputs(t.Context(), f.req, f.local, f.input("script")); e == nil {
-			t.Fatal("old version silently replaced")
+		next := f.seedHistoricalScriptVersion(t, f.producers["script"].ProducerID, p)
+		if _, e := f.service.CaptureRetainedInputs(t.Context(), f.req, f.local, f.input("script")); e == nil || !strings.Contains(e.Error(), "active project-owned producer required") {
+			t.Fatalf("expected active-version rejection for the old version, got %v", e)
 		}
 		in := f.input("script")
-		in.Producer.VersionID = v.Version.ScriptVersionID
+		in.Producer = next
 		if _, e := f.service.CaptureRetainedInputs(t.Context(), f.req, f.local, in); e != nil {
 			t.Fatal(e)
 		}

@@ -653,7 +653,7 @@ func renderLaneStatus(cmd *cobra.Command, boxStatus box.Status, status lane.Stat
 	renderLaneDiagnostics(cmd, "Diagnostics", status.Diagnostics)
 	renderLaneDiagnostics(cmd, "Preflight diagnostics", status.Preflight.Diagnostics)
 	if status.State == lane.StateMissing {
-		fmt.Fprintf(cmd.OutOrStdout(), "Next: loom box repair --path %s --profile %s\n", shellQuoteIfNeeded(boxStatus.RootPath), boxStatus.Profile)
+		fmt.Fprintln(cmd.OutOrStdout(), "Inspect the Box configuration and follow its owning host’s recovery runbook.")
 	}
 }
 

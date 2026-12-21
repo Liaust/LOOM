@@ -1,63 +1,30 @@
 ---
 title: "User Guide"
-description: "Task-oriented guides for using LOOM as a working system."
-audience:
-  - user
-tags:
-  - loom
-  - user-guide
+description: "Use a configured workspace to capture sources, continue shared work, and find the result."
+audience: [user, agent]
+tags: [loom, user-guide]
 status: draft
-verified_at: "2026-07-07"
-source_scope:
-related:
-  - "[[LOOM Documentation]]"
-  - "[[Portal Guide]]"
-  - "[[CLI Reference]]"
-aliases:
-  - "LOOM User Guide"
+verified_at: null
+source_scope: ["README.md", "internal/loomcli/inbox.go", "internal/loomcli/work.go"]
+related: ["[[Getting Started]]", "[[Files and Inbox]]", "[[Boards and Handoffs]]", "[[Find Sources]]"]
+aliases: ["LOOM User Guide"]
 ---
-# User Guide
 
-The user guide explains how to use LOOM for normal work. It starts from user
-goals rather than implementation details: checking system health, creating and
-managing projects, searching notes, moving files, inspecting backups, running
-automation, and collecting support evidence.
+# User guide
 
-## Start Here
+With LOOM, a file does not have to belong to a registered project. A task
+points to the original material and the result, so someone can pick up the
+work without reopening the original agent session.
 
-- [[Getting Started]] introduces the first safe checks and the basic shape of a
-  Mac/main LOOM system.
-- [[Daily Use]] explains the normal status, health, portal, notes, projects,
-  files, and automation loop.
-- [[Portal First Tour]] gives a guided path through the terminal portal.
-- [[Diagnostics And Support]] explains how to collect evidence when something
-  looks wrong.
+1. [Getting started](getting-started.md): check the connection and choose
+   the Box for the workshop example.
+2. [Files and Inbox](workspace.md): open originals, attach the two quotes,
+   and capture one shared task.
+3. [Boards and handoffs](boards-and-handoffs.md): return a comparison and
+   let a different session find it by task ID.
+4. [Find sources](notes-and-search.md): use the exact path when known,
+   filename lookup when it isn't, and content search when covered.
 
-## Main Workflows
-
-- [[Projects]] covers project creation, facets, contract registration, archive
-  behavior, and project-specific actions.
-- [[Notes And Search]] covers notes roots, object reconciliation, indexing,
-  search, embeddings status, and projection.
-- [[Files Storage And Lane]] covers LOOM Box, Lane transfers, storage views,
-  retention, safe-delete checks, and file-transfer status.
-- [[Backups Cloud And Restore]] covers backup coverage, backup dry-runs,
-  restore-drill dry-runs, cloud doctor, and snapshot list.
-- [[Automation]] covers schedules, direct events, scripts, jobs, workers,
-  invocations, and archived-project suppression.
-- [[External Agents And AI LOOM Pack]] covers the release-matched instruction
-  pack, harness-native skill deployment, and non-destructive Morathustra
-  workspace scaffolding.
-
-## Safety Model
-
-User docs should prefer read-only checks and dry-runs. When a workflow changes
-state, the page should say whether it is fixture-safe, project-scoped,
-main-owned, Mac-local, cross-node, or operator-only.
-
-## Related Docs
-
-- [[Concepts]]
-- [[Portal Guide]]
-- [[CLI Reference]]
-- [[Operations]]
+Not connected yet? See [Build and first run](../operations/installation.md).
+For unexpected behavior, see
+[Health and recovery](../operations/backup-restore-and-drills.md).

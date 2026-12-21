@@ -69,29 +69,45 @@ func TestArchivedRepositoryContextUsesPlanMembershipAndRetainedCustody(t *testin
 	env.service.WorkspaceMove = env.workspace.planner
 	inspector := ProjectDevelopmentInspector{Archive: env.service}
 	service := projectstate.Service{Reader: reader, LocalNode: "main", ProjectDevelopment: inspector}
-	got, err := service.ObserveProjectForProvenance(t.Context(), id)
-	if err != nil || len(got.Repositories) != 2 {
+	got, err := service.ObserveProject(t.Context(), id)
+	if err != nil || len(got.Members) != 2 {
 		t.Fatalf("archive resolution: %+v %v", got, err)
 	}
-	present, missing := got.Repositories[0], got.Repositories[1]
+	present, missing := got.Members[0], got.Members[1]
 	wantRoot, err := filepath.EvalSymlinks(filepath.Join(plan.Workspace.Destination.Path.AbsolutePath, "repos/repo-a"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !present.Available || present.RepositoryRoot != wantRoot || present.Projection.Archive == nil || present.Projection.Archive.OperationID != plan.Workspace.OperationID || present.Projection.DevelopmentState.Posture != projectstate.DevelopmentStateEnabled || present.Projection.Git != nil || present.SourceVersion != 1 || present.MembershipSourcePath != "repos/loom.repos.yaml" {
-		t.Fatalf("retained source identity/posture: %+v", present)
+	model, err := reader.ReadProjectRepositoryState(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if missing.Available || missing.ReasonCode != "member_path_missing" {
+	location, err := inspector.ResolveRepositoryReadSource(t.Context(), projectstate.ProjectDevelopmentInput{
+		ProjectRoot: model.Source.ProjectRoot, ProjectID: id, OwnerNode: "main", LocalNode: "main",
+		Lifecycle: model.Project.Status, SourceRevision: model.Source.SourceRevision,
+	}, model)
+	if err != nil || location.Revalidate == nil || location.Revalidate(t.Context()) != nil {
+		t.Fatalf("retained location: %v", err)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(filepath.Join(location.Source.ProjectRoot, "repos", present.RelativeSource))
+	if err != nil || resolvedRoot != wantRoot ||
+		location.Source.ReposContractPath != filepath.Join(location.Source.ProjectRoot, "repos/loom.repos.yaml") ||
+		present.ReasonCode != "verified_archive_context" || present.Archive == nil ||
+		present.Archive.OperationID != plan.Workspace.OperationID || present.DevelopmentState.Posture != projectstate.DevelopmentStateEnabled ||
+		present.Git != nil || model.Members[0].ObservationRevision != 1 {
+		t.Fatalf("retained source identity/posture: %q, want %q (%v), %+v", resolvedRoot, wantRoot, err, present)
+	}
+	if missing.Git != nil || missing.ReasonCode != "member_path_missing" {
 		t.Fatalf("missing retained member: %+v", missing)
 	}
 	// Only verified project development publishes the additive read-only root;
 	// repository projections still omit execution locations.
-	if got.Projection.Development.Archive == nil || got.Projection.Development.Archive.ReadOnlyRoot != plan.Workspace.Destination.Path.AbsolutePath || present.Projection.Archive.ReadOnlyRoot != "" {
+	if got.Development.Archive == nil || got.Development.Archive.ReadOnlyRoot != plan.Workspace.Destination.Path.AbsolutePath || present.Archive.ReadOnlyRoot != "" {
 		t.Fatal("archive navigation escaped its development context")
 	}
-	copy := *got.Projection.Development.Archive
+	copy := *got.Development.Archive
 	copy.ReadOnlyRoot = ""
-	got.Projection.Development.Archive = &copy
+	got.Development.Archive = &copy
 	raw, err := json.Marshal(got)
 	if err != nil || strings.Contains(string(raw), env.roots.BoxRoot) || strings.Contains(string(raw), env.roots.StorageRoot) {
 		t.Fatalf("private location leaked: %s %v", raw, err)
@@ -101,11 +117,11 @@ func TestArchivedRepositoryContextUsesPlanMembershipAndRetainedCustody(t *testin
 	}
 	// The location validator remains tied to the original membership snapshot.
 	env.repositories.state.Members[0].Path = "replacement"
-	if present.ValidateRead(t.Context()) == nil {
+	if location.Revalidate(t.Context()) == nil {
 		t.Fatal("changed membership remained authorized")
 	}
-	got, err = service.ObserveProjectForProvenance(t.Context(), id)
-	if err != nil || got.Repositories[0].Available || got.Repositories[0].ReasonCode != "archive_source_unverified" {
+	got, err = service.ObserveProject(t.Context(), id)
+	if err != nil || len(got.Members) != 2 || got.Members[0].Git != nil || got.Members[0].ReasonCode != "archive_source_unverified" {
 		t.Fatalf("changed membership read: %+v %v", got, err)
 	}
 }

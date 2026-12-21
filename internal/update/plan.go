@@ -15,32 +15,65 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/migrations"
 	"loom.local/loom/internal/version"
 )
 
 type PlannerInput struct {
-	Spec UpdateSpec
-	Now  func() time.Time
+	Spec                UpdateSpec
+	Runtime             RuntimeIdentity
+	Now                 func() time.Time
+	ReadMigrationLedger MigrationLedgerReader
 }
 
 func Plan(ctx context.Context, input PlannerInput) (UpdatePlan, error) {
+	if !isProductionMain(input.Runtime) {
+		input.ReadMigrationLedger = nil
+	}
+	plan, _, err := planUpdate(ctx, input)
+	return plan, err
+}
+
+func planUpdate(ctx context.Context, input PlannerInput) (UpdatePlan, activeReleaseSnapshot, error) {
 	now := currentTime(input.Now)
 	spec, diagnostics, err := normalizeSpec(input.Spec)
 	if err != nil {
-		return UpdatePlan{}, err
+		return UpdatePlan{}, activeReleaseSnapshot{}, err
 	}
 
-	active := discoverActiveRelease(spec)
+	binding, err := discoverActiveRelease(spec)
+	if err != nil {
+		return UpdatePlan{}, activeReleaseSnapshot{}, err
+	}
+	active := binding.state
+	if binding.manifestDigest != "" {
+		diagnostics = append(diagnostics, UpdateDiagnostic{
+			Severity: DiagnosticInfo,
+			Code:     "update.active_release_manifest_digest",
+			Message: fmt.Sprintf("Active release version %q, commit %q (manifest %s).",
+				firstNonEmpty(active.Version, "unknown"), firstNonEmpty(active.Commit, "unknown"), binding.manifestDigest),
+			Path: active.ManifestPath,
+		})
+	}
+	if binding.revision != "" && (binding.manifestDigest == "" || binding.revision != active.Commit) {
+		diagnostics = append(diagnostics, UpdateDiagnostic{
+			Severity: DiagnosticInfo,
+			Code:     "update.active_checkout_revision",
+			Message:  fmt.Sprintf("Active checkout commit is %q.", binding.revision),
+			Path:     active.Path,
+		})
+	}
 	target, targetDiagnostics, err := discoverTargetRelease(spec)
 	diagnostics = append(diagnostics, targetDiagnostics...)
 	if err != nil {
-		return UpdatePlan{}, err
+		return UpdatePlan{}, activeReleaseSnapshot{}, err
 	}
 	backupScope, backupScopeDiagnostic := planBackupScope(target.BackupScope)
 	diagnostics = append(diagnostics, backupScopeDiagnostic)
 
-	migrationPlan, migrationDiagnostics := planMigrations(ctx, spec, active, target)
+	migrationPlan, migrationDiagnostics := planMigrations(ctx, spec, active, target, input.ReadMigrationLedger)
+	if err := verifyActiveRelease(spec, binding); err != nil {
+		return UpdatePlan{}, activeReleaseSnapshot{}, err
+	}
 	diagnostics = append(diagnostics, migrationDiagnostics...)
 	rollback := rollbackPlanForMigrations(migrationPlan)
 	steps := updateStepsForPlan(migrationPlan, rollback)
@@ -61,13 +94,14 @@ func Plan(ctx context.Context, input PlannerInput) (UpdatePlan, error) {
 		},
 		Backup: BackupRequirement{
 			Required:       true,
-			Reason:         "Production updates must be protected by a verified main-node backup.",
-			MinimumCommand: "loom backup create --production",
+			Reason:         "Reuse a verified recovery point covering this release. A new capture is not a deployment step.",
+			MinimumCommand: "loom backup list --status succeeded --limit 10",
 		},
 		BackupScope: backupScope,
 		ServiceImpact: ServiceImpact{
-			LoomdRestartExpected:           true,
-			PostgresRemainUpExpected:       true,
+			LoomdRestartExpected: true,
+			// Only Nix dry activation can establish whether PostgreSQL will restart.
+			PostgresRemainUpExpected:       false,
 			SchedulerPauseRecommended:      true,
 			DirectEventPauseRecommended:    true,
 			OptionalWorkerPauseRecommended: true,
@@ -78,7 +112,7 @@ func Plan(ctx context.Context, input PlannerInput) (UpdatePlan, error) {
 	}
 	plan.PlanHash = HashPlan(plan)
 	plan.PlanID = planIDFromHash(plan.PlanHash)
-	return plan, nil
+	return plan, binding, nil
 }
 
 func normalizeSpec(spec UpdateSpec) (UpdateSpec, []UpdateDiagnostic, error) {
@@ -110,8 +144,13 @@ func normalizeSpec(spec UpdateSpec) (UpdateSpec, []UpdateDiagnostic, error) {
 	} else {
 		spec.ActivePath = "/srv/loom/current"
 	}
-	if strings.TrimSpace(spec.ActiveMigrationsDir) == "" && strings.TrimSpace(spec.ActivePath) != "" {
-		spec.ActiveMigrationsDir = filepath.Join(spec.ActivePath, "migrations")
+	// Config and install manifests often supply "migrations". Like target
+	// paths, those belong to the owning release, not to the CLI's cwd.
+	if strings.TrimSpace(spec.ActiveMigrationsDir) == "" {
+		spec.ActiveMigrationsDir = "migrations"
+	}
+	if !filepath.IsAbs(spec.ActiveMigrationsDir) {
+		spec.ActiveMigrationsDir = filepath.Join(spec.ActivePath, spec.ActiveMigrationsDir)
 	}
 	if strings.TrimSpace(spec.TargetMigrationsDir) != "" && !filepath.IsAbs(spec.TargetMigrationsDir) {
 		spec.TargetMigrationsDir = filepath.Join(spec.ReleasePath, spec.TargetMigrationsDir)
@@ -120,32 +159,11 @@ func normalizeSpec(spec UpdateSpec) (UpdateSpec, []UpdateDiagnostic, error) {
 		diagnostics = append(diagnostics, UpdateDiagnostic{
 			Severity: DiagnosticWarning,
 			Code:     "update.active_path_unreadable",
-			Message:  "Active source path is not readable; update planning will use install metadata and defaults.",
+			Message:  "Active source path is not readable; active release metadata is unavailable.",
 			Path:     spec.ActivePath,
 		})
 	}
 	return spec, diagnostics, nil
-}
-
-func discoverActiveRelease(spec UpdateSpec) ReleaseState {
-	state := ReleaseState{
-		Path:          spec.ActivePath,
-		MigrationsDir: spec.ActiveMigrationsDir,
-		Source:        "active_path",
-	}
-	if strings.TrimSpace(spec.ManifestPath) != "" {
-		if manifest, err := os.ReadFile(spec.ManifestPath); err == nil && len(manifest) > 0 {
-			state.ManifestPath = spec.ManifestPath
-			state.Source = "install_manifest"
-		}
-	}
-	state.Commit = gitCommit(spec.ActivePath)
-	if state.Commit == "" {
-		state.Commit = version.Current().Commit
-	}
-	state.Version = version.Current().Version
-	state.ReleaseID = releaseID(state.Path, state.Version, state.Commit)
-	return state
 }
 
 func discoverTargetRelease(spec UpdateSpec) (ReleaseState, []UpdateDiagnostic, error) {
@@ -281,84 +299,6 @@ func cloneReleaseBackupScope(scope *ReleaseBackupScope) *ReleaseBackupScope {
 	return &cloned
 }
 
-func planMigrations(ctx context.Context, spec UpdateSpec, active ReleaseState, target ReleaseState) (MigrationPlan, []UpdateDiagnostic) {
-	diagnostics := []UpdateDiagnostic{}
-	current := int64(0)
-	activeLatest := int64(0)
-	targetLatest := int64(0)
-	status := "ok"
-
-	if spec.CurrentMigrationVersion != nil {
-		current = *spec.CurrentMigrationVersion
-	} else if strings.TrimSpace(spec.DBURL) != "" {
-		result := migrations.Status(ctx, spec.DBURL, firstNonEmpty(active.MigrationsDir, target.MigrationsDir))
-		current = result.CurrentVersion
-		activeLatest = result.LatestVersion
-		if result.Status == "unhealthy" || result.Error != "" {
-			status = "degraded"
-			diagnostics = append(diagnostics, UpdateDiagnostic{
-				Severity: DiagnosticWarning,
-				Code:     "update.current_migration_unreadable",
-				Message:  firstNonEmpty(result.Error, "Current migration status could not be read."),
-				Path:     result.Directory,
-			})
-		}
-	} else {
-		status = "degraded"
-		diagnostics = append(diagnostics, UpdateDiagnostic{
-			Severity: DiagnosticWarning,
-			Code:     "update.db_url_missing",
-			Message:  "LOOM_DB_URL is not configured; current database migration version is unknown.",
-		})
-	}
-
-	if activeLatest == 0 && strings.TrimSpace(active.MigrationsDir) != "" {
-		if latest, err := migrations.LatestVersion(active.MigrationsDir); err == nil {
-			activeLatest = latest
-		} else {
-			status = "degraded"
-			diagnostics = append(diagnostics, UpdateDiagnostic{
-				Severity: DiagnosticWarning,
-				Code:     "update.active_migrations_unreadable",
-				Message:  "Active migration directory could not be read.",
-				Path:     active.MigrationsDir,
-			})
-		}
-	}
-	if strings.TrimSpace(target.MigrationsDir) != "" {
-		if latest, err := migrations.LatestVersion(target.MigrationsDir); err == nil {
-			targetLatest = latest
-		} else {
-			status = "blocked"
-			diagnostics = append(diagnostics, UpdateDiagnostic{
-				Severity: DiagnosticBlocking,
-				Code:     "update.target_migrations_unreadable",
-				Message:  "Target migration directory could not be read.",
-				Path:     target.MigrationsDir,
-			})
-		}
-	}
-
-	pending := targetLatest - current
-	if pending < 0 {
-		status = "blocked"
-		diagnostics = append(diagnostics, UpdateDiagnostic{
-			Severity: DiagnosticBlocking,
-			Code:     "update.database_ahead_of_target",
-			Message:  "Database migration version is ahead of the target release.",
-		})
-		pending = 0
-	}
-	return MigrationPlan{
-		Status:              status,
-		CurrentVersion:      current,
-		ActiveLatestVersion: activeLatest,
-		TargetLatestVersion: targetLatest,
-		Pending:             pending,
-		WillApply:           pending > 0,
-	}, diagnostics
-}
-
 func rollbackPlanForMigrations(migrations MigrationPlan) RollbackPlan {
 	if migrations.Status == "blocked" {
 		return RollbackPlan{
@@ -384,13 +324,17 @@ func rollbackPlanForMigrations(migrations MigrationPlan) RollbackPlan {
 }
 
 func updateStepsForPlan(migrations MigrationPlan, rollback RollbackPlan) []UpdateStep {
+	migrationTitle := fmt.Sprintf("Apply %d pending migration(s)", migrations.Pending)
+	if migrations.Evidence != nil && !migrations.Evidence.PendingCountKnown {
+		migrationTitle = "Establish pending migration count"
+	}
 	return []UpdateStep{
 		{ID: "preflight", Title: "Run production preflight checks", Status: StepStatusReady, Mutating: false},
-		{ID: "backup", Title: "Create and verify production backup", Status: StepStatusPending, Mutating: true},
+		{ID: "backup", Title: "Verify the registered production backup", Status: StepStatusPending, Mutating: true},
 		{ID: "maintenance_window", Title: "Pause schedules, direct events, and optional workers", Status: StepStatusPending, Mutating: true},
 		{ID: "switch_release", Title: "Switch active LOOM release", Status: StepStatusPending, Mutating: true},
 		{ID: "nixos_rebuild", Title: "Run NixOS rebuild for target release", Status: StepStatusPending, Mutating: true},
-		{ID: "migrations", Title: fmt.Sprintf("Apply %d pending migration(s)", migrations.Pending), Status: stepStatusForMigration(migrations), Mutating: migrations.WillApply},
+		{ID: "migrations", Title: migrationTitle, Status: stepStatusForMigration(migrations), Mutating: migrations.WillApply},
 		{ID: "health_check", Title: "Verify loomd health after update", Status: StepStatusPending, Mutating: false},
 		{ID: "rollback_model", Title: "Record rollback model: " + rollback.Class, Status: StepStatusReady, Mutating: false},
 	}

@@ -143,15 +143,15 @@ func newMaintenanceCommand(opts *options) *cobra.Command {
 	}
 	retentionDryRunCmd.Flags().IntVar(&retentionInput.RecentSuccessDays, "recent-success-days", 14, "preserve detailed routine successes for this many recent days")
 	retentionDryRunCmd.Flags().StringVar(&retentionDryRunOutPath, "out", "", "write the reviewed compaction plan JSON to this path")
-	retentionDryRunCmd.Flags().Int64Var(&retentionInput.MaxRowsPerBatch, "max-rows-per-batch", 0, "maximum rows to delete per table batch")
-	retentionDryRunCmd.Flags().Int64Var(&retentionInput.MaxTotalRows, "max-total-rows", 0, "maximum rows to delete across all tables")
+	retentionDryRunCmd.Flags().Int64Var(&retentionInput.MaxRowsPerBatch, "max-rows-per-batch", 0, "per-table batch limit bound to this read-only plan")
+	retentionDryRunCmd.Flags().Int64Var(&retentionInput.MaxTotalRows, "max-total-rows", 0, "total row limit bound to this read-only plan")
 	retentionCmd.AddCommand(retentionDryRunCmd)
 	retentionApplyInput := maintenance.DatabaseCompactInput{RecentSuccessDays: 14}
 	retentionApplyYes := false
 	var retentionApplyPlanPath string
 	retentionApplyCmd := &cobra.Command{
 		Use:   "apply --yes",
-		Short: "Apply reviewed database retention guardrails",
+		Short: "Verify the saved database retention plan",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !retentionApplyYes {
 				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), fmt.Errorf("maintenance retention apply requires --yes after reviewing `loom maintenance retention dry-run --json`"))
@@ -162,6 +162,9 @@ func newMaintenanceCommand(opts *options) *cobra.Command {
 					return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
 				}
 				retentionApplyInput.Plan = raw
+				if !cmd.Flags().Changed("recent-success-days") {
+					retentionApplyInput.RecentSuccessDays = 0
+				}
 			}
 			commandCtx, err := resolveCommandContext(opts)
 			if err != nil {
@@ -173,7 +176,7 @@ func newMaintenanceCommand(opts *options) *cobra.Command {
 			retentionApplyInput.Confirm = true
 			envelope, err := commandCtx.Client.CompactMaintenanceDatabase(ctx, commandCtx.CorrelationID, retentionApplyInput)
 			if err != nil {
-				return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("transport.unavailable", "runtime", commandCtx.Config.SocketPath, "Could not apply maintenance retention guardrails.", err))
+				return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("transport.unavailable", "runtime", commandCtx.Config.SocketPath, "Could not verify the saved database retention plan.", err))
 			}
 			if opts.jsonOutput {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
@@ -187,13 +190,13 @@ func newMaintenanceCommand(opts *options) *cobra.Command {
 			return nil
 		},
 	}
-	retentionApplyCmd.Flags().BoolVar(&retentionApplyYes, "yes", false, "confirm reviewed database retention apply")
+	retentionApplyCmd.Flags().BoolVar(&retentionApplyYes, "yes", false, "verify the saved retention plan without modifying history")
 	retentionApplyCmd.Flags().IntVar(&retentionApplyInput.RecentSuccessDays, "recent-success-days", 14, "preserve detailed routine successes for this many recent days")
-	retentionApplyCmd.Flags().StringVar(&retentionApplyPlanPath, "plan", "", "read a reviewed compaction plan JSON to apply")
+	retentionApplyCmd.Flags().StringVar(&retentionApplyPlanPath, "plan", "", "read a saved retention plan JSON to verify")
 	retentionApplyCmd.Flags().StringVar(&retentionApplyInput.PlanHash, "plan-hash", "", "expected reviewed plan hash")
-	retentionApplyCmd.Flags().Int64Var(&retentionApplyInput.MaxRowsPerBatch, "max-rows-per-batch", 0, "maximum rows to delete per table batch")
-	retentionApplyCmd.Flags().Int64Var(&retentionApplyInput.MaxTotalRows, "max-total-rows", 0, "maximum rows to delete across all tables")
-	retentionApplyCmd.Flags().StringVar(&retentionApplyInput.Reason, "reason", "", "operator reason recorded with the compaction evidence")
+	retentionApplyCmd.Flags().Int64Var(&retentionApplyInput.MaxRowsPerBatch, "max-rows-per-batch", 0, "per-table batch limit bound to this read-only plan")
+	retentionApplyCmd.Flags().Int64Var(&retentionApplyInput.MaxTotalRows, "max-total-rows", 0, "total row limit bound to this read-only plan")
+	retentionApplyCmd.Flags().StringVar(&retentionApplyInput.Reason, "reason", "", "optional reason for this read-only verification")
 	retentionCmd.AddCommand(retentionApplyCmd)
 	cmd.AddCommand(retentionCmd)
 
@@ -305,6 +308,7 @@ func newMaintenanceCommand(opts *options) *cobra.Command {
 		},
 	}
 	listBackupsCmd.Flags().IntVar(&backupFilter.Limit, "limit", 50, "maximum number of backups to return")
+	listBackupsCmd.Flags().StringVar(&backupFilter.Kind, "kind", "", "filter by protection operation kind")
 	listBackupsCmd.Flags().StringVar(&backupFilter.Status, "status", "", "filter by operation status")
 	backupCmd.AddCommand(listBackupsCmd)
 
@@ -519,6 +523,10 @@ func renderMaintenanceFindings(cmd *cobra.Command, findings []maintenance.Findin
 }
 
 func renderMaintenanceRetentionDryRun(cmd *cobra.Command, result maintenance.DatabaseCompactResult) {
+	if result.PlanVersion != "" {
+		renderDatabaseCompact(cmd, result)
+		return
+	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Maintenance retention dry-run: %s cutoff=%s\n", result.Status, result.CutoffAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(cmd.OutOrStdout(), "Mutates database: %t\n", result.MutatesDatabase)
 	if result.PlanHash != "" {
@@ -560,6 +568,10 @@ func renderMaintenanceRetentionDryRun(cmd *cobra.Command, result maintenance.Dat
 }
 
 func renderMaintenanceRetentionApply(cmd *cobra.Command, result maintenance.DatabaseCompactResult) {
+	if result.PlanVersion != "" {
+		renderDatabaseCompact(cmd, result)
+		return
+	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Maintenance retention apply: %s cutoff=%s\n", result.Status, result.CutoffAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(cmd.OutOrStdout(), "Mutates database: %t\n", result.MutatesDatabase)
 	if result.PlanHash != "" {
@@ -622,7 +634,22 @@ func renderMaintenanceDBStatus(cmd *cobra.Command, status maintenance.DBStatus) 
 }
 
 func renderMaintenanceBackupStatus(cmd *cobra.Command, status maintenance.BackupStatus) {
-	fmt.Fprintf(cmd.OutOrStdout(), "Backup: %s\n", status.Status)
+	fmt.Fprintf(cmd.OutOrStdout(), "Aggregate backup status: %s\n", status.Status)
+	if run := status.LatestRun; run != nil {
+		fmt.Fprintf(cmd.OutOrStdout(), "Latest completed run: %s status=%s started=%s\n", run.OperationID, run.Status, run.StartedAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(cmd.OutOrStdout(), "Latest run verification: %s\n", firstNonEmptyString(run.VerificationStatus, "unavailable"))
+	} else {
+		fmt.Fprintln(cmd.OutOrStdout(), "Latest run verification: unavailable")
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "Outstanding backup findings: open=%d critical=%d error=%d warning=%d\n",
+		status.OpenFindings.Open, status.OpenFindings.Critical, status.OpenFindings.Error, status.OpenFindings.Warning)
+	if status.CurrentFindings != nil && status.HistoricalFindings != nil && status.RetiredFindings != nil {
+		fmt.Fprintf(cmd.OutOrStdout(), "Current package freshness=%s. Open findings by outcome, current=%d earlier=%d retired=%d\n",
+			status.Freshness, status.CurrentFindings.Open, status.HistoricalFindings.Open, status.RetiredFindings.Open)
+	} else if status.LatestRun != nil && status.LatestRun.Status == maintenance.OperationSucceeded && status.OpenFindings.Open > 0 {
+		fmt.Fprintln(cmd.OutOrStdout(), "The latest run succeeded. Outstanding findings may refer to earlier recovery artifacts.")
+		fmt.Fprintln(cmd.OutOrStdout(), "Owner-reported package and archive checks: loom health list --host --service protection")
+	}
 	if inventory := status.RecoveryInventory; inventory != nil {
 		fmt.Fprintf(cmd.OutOrStdout(), "Saved recovery inventory: %s observed=%s (dated metadata, not fresh protection or deletion authority)\n", status.RecoveryInventoryState, inventory.ObservedAt.UTC().Format(time.RFC3339))
 		fmt.Fprintf(cmd.OutOrStdout(), "Operational inventory: available=%t verified=%d findings=%d\nNotes inventory: available=%t entries=%d saved-cloud-evidence=%d held=%d known-allocated-bytes=%d accounting-complete=%t\n",
@@ -630,10 +657,6 @@ func renderMaintenanceBackupStatus(cmd *cobra.Command, status maintenance.Backup
 			inventory.NotesAvailable, inventory.NotesCaptures, inventory.NotesProtected, inventory.NotesHeld, inventory.NotesKnownAllocatedBytes, inventory.NotesAccountingComplete)
 	} else {
 		fmt.Fprintln(cmd.OutOrStdout(), "Saved recovery inventory: unavailable (no private archive scan was started)")
-	}
-	if status.LatestRun != nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "Latest completed run: %s status=%s verification=%s (not cloud protection)\n",
-			status.LatestRun.OperationID, status.LatestRun.Status, status.LatestRun.VerificationStatus)
 	}
 	if status.Worker != nil {
 		fmt.Fprintf(cmd.OutOrStdout(), "Worker: %s health=%s last_success=%s\n",
@@ -643,15 +666,16 @@ func renderMaintenanceBackupStatus(cmd *cobra.Command, status maintenance.Backup
 		)
 	}
 	if status.LatestSuccessful != nil {
-		phase, packageID := maintenanceBackupPhase(status.LatestSuccessful.Operation.ResultJSON)
+		info := backupDisplay(status.LatestSuccessful.Operation)
 		fmt.Fprintf(cmd.OutOrStdout(), "Latest success: %s started=%s artifacts=%d\n",
 			status.LatestSuccessful.Operation.MaintenanceOperationID,
 			status.LatestSuccessful.Operation.StartedAt.UTC().Format(time.RFC3339),
 			len(status.LatestSuccessful.Artifacts),
 		)
-		if phase != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "Latest phase: %s package=%s\n", phase, firstNonEmptyString(packageID, "-"))
+		if info.phase != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "Latest phase: %s package=%s\n", info.phase, firstNonEmptyString(info.packageID, "-"))
 		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Latest capture: elapsed=%s schema=%s full local file copy=%s (not cloud protection)\n", info.elapsed, info.schema, info.fullCopy)
 	}
 	if status.LatestFailed != nil {
 		label := "Latest failure"
@@ -663,40 +687,66 @@ func renderMaintenanceBackupStatus(cmd *cobra.Command, status maintenance.Backup
 			status.LatestFailed.Operation.StartedAt.UTC().Format(time.RFC3339),
 		)
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Findings: open=%d critical=%d error=%d warning=%d\n",
-		status.OpenFindings.Open,
-		status.OpenFindings.Critical,
-		status.OpenFindings.Error,
-		status.OpenFindings.Warning,
-	)
-	if status.LatestRun != nil && status.LatestRun.Status == maintenance.OperationSucceeded && status.OpenFindings.Open > 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "The latest run succeeded; unresolved findings remain separate and may concern older recovery artifacts. Inspect them before resolving anything.")
-	}
 }
 
 func renderMaintenanceBackupList(cmd *cobra.Command, backups []maintenance.BackupOperation) {
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "BACKUP\tSTATUS\tPHASE\tSTARTED\tARTIFACTS")
+	fmt.Fprintln(writer, "BACKUP\tSTATUS\tPHASE\tSTARTED\tARTIFACTS\tELAPSED\tSCHEMA\tFULL LOCAL COPY")
 	for _, backup := range backups {
-		phase, _ := maintenanceBackupPhase(backup.Operation.ResultJSON)
-		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%d\n",
+		info := backupDisplay(backup.Operation)
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
 			backup.Operation.MaintenanceOperationID,
 			backup.Operation.Status,
-			firstNonEmptyString(phase, "historical_v0.9"),
+			firstNonEmptyString(info.phase, "-"),
 			backup.Operation.StartedAt.UTC().Format(time.RFC3339),
 			len(backup.Artifacts),
+			info.elapsed, info.schema, info.fullCopy,
 		)
 	}
 	_ = writer.Flush()
 }
 
-func maintenanceBackupPhase(raw json.RawMessage) (string, string) {
-	var result struct {
-		Phase     string `json:"phase"`
-		PackageID string `json:"package_id"`
+type backupDisplayInfo struct {
+	phase, packageID, elapsed, schema, fullCopy string
+}
+
+// Use only the recorded operation. Missing fields on old receipts are not
+// evidence that a capture did or did not make a full copy.
+func backupDisplay(op maintenance.Operation) backupDisplayInfo {
+	info := backupDisplayInfo{elapsed: "-", schema: "-", fullCopy: "unknown"}
+	if !op.StartedAt.IsZero() && op.FinishedAt != nil && !op.FinishedAt.Before(op.StartedAt) {
+		info.elapsed = op.FinishedAt.Sub(op.StartedAt).Round(time.Second).String()
 	}
-	_ = json.Unmarshal(raw, &result)
-	return result.Phase, result.PackageID
+	var result struct {
+		Version      string `json:"schema_version"`
+		Phase        string `json:"phase"`
+		PackageID    string `json:"package_id"`
+		OperationID  string `json:"backup_operation_id"`
+		Status       string `json:"status"`
+		Committed    bool   `json:"committed"`
+		Verification string `json:"verification_status"`
+		SchemaHead   int64  `json:"schema_head"`
+		FullCopy     *bool  `json:"complete_local_user_data_generation_created"`
+	}
+	if json.Unmarshal(op.ResultJSON, &result) != nil {
+		return info
+	}
+	info.phase, info.packageID = result.Phase, result.PackageID
+	if op.Status != maintenance.OperationSucceeded || result.Version != "main_backup.result.v1" ||
+		result.OperationID == "" || result.OperationID != op.MaintenanceOperationID || !result.Committed ||
+		result.Status != maintenance.OperationSucceeded || result.Verification != maintenance.OperationSucceeded {
+		return info
+	}
+	if result.SchemaHead > 0 {
+		info.schema = fmt.Sprint(result.SchemaHead)
+	}
+	if result.FullCopy != nil {
+		info.fullCopy = "no"
+		if *result.FullCopy {
+			info.fullCopy = "yes"
+		}
+	}
+	return info
 }
 
 func renderMaintenanceBackupRun(cmd *cobra.Command, runID string, raw json.RawMessage) {

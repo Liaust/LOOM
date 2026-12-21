@@ -18,14 +18,61 @@ class BotBrowserDesktopTests(unittest.TestCase):
         constants = types.ModuleType("hermes_constants")
         constants.SOCKET_TMPDIR_MAX_LEN = 50
         constants.socket_safe_tmpdir = MagicMock(return_value="/tmp")
+        self.config = {}
+        config_module = types.ModuleType("hermes_cli.config")
+        config_module.load_config_readonly = lambda: self.config
         modules = {"tools": types.ModuleType("tools"), "tools.bot_desktop": package,
-                   "hermes_constants": constants}
+                   "hermes_constants": constants, "hermes_cli.config": config_module}
         self.addCleanup(patch.stopall)
         patch.dict(sys.modules, modules).start()
         spec = importlib.util.spec_from_file_location("browser_under_test", os.environ["HERMES_BROWSER_SOURCE"])
         self.browser = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.browser)
         self.constants = constants
+
+    def test_normal_browser_is_the_default_without_profile_configuration(self):
+        self.assertEqual(self.browser.control_mode(), "computer_use")
+        self.config["bot_desktop"] = {"auto_start": True}
+        self.assertEqual(self.browser.control_mode(), "computer_use")
+
+    def test_computer_use_browser_has_no_automation_or_debugging_flags(self):
+        native = types.ModuleType("tools.browser_tool_session")
+        native.CHROMIUM_SANDBOX_BYPASS_ARGS = ["--no-sandbox"]
+        native._needs_chromium_sandbox_bypass = lambda: False
+        with patch.dict(sys.modules, {"tools.browser_tool_session": native}):
+            argv = self.browser.dock_argv("/system/chromium", "/persistent/profile")
+        self.assertEqual(argv[1], "--user-data-dir=/persistent/profile")
+        for flag in ("remote-debugging", "test-type", "enable-automation", "no-sandbox", "disable-blink"):
+            self.assertFalse(any(flag in arg for arg in argv))
+
+    def test_shared_debugging_mode_requires_explicit_selection(self):
+        self.config["bot_desktop"] = {"browser_control": "shared"}
+        native = types.ModuleType("tools.browser_tool_session")
+        native.CHROMIUM_SANDBOX_BYPASS_ARGS = ["--no-sandbox"]
+        native._needs_chromium_sandbox_bypass = lambda: False
+        with patch.dict(sys.modules, {"tools.browser_tool_session": native}):
+            argv = self.browser.dock_argv("/system/chromium", "/persistent/profile")
+        self.assertIn("--remote-debugging-port=0", argv)
+        self.assertIn("--test-type", argv)
+
+    def test_invalid_mode_does_not_silently_enable_debugging(self):
+        self.config["bot_desktop"] = {"browser_control": "invalid"}
+        with self.assertRaises(ValueError):
+            self.browser.control_mode()
+
+    def test_computer_use_browser_uses_system_binary_not_testing_override(self):
+        self.config["bot_desktop"] = {"browser_control": "computer_use"}
+        with patch.dict(os.environ, {"AGENT_BROWSER_EXECUTABLE_PATH": "/testing/chrome"}), \
+                patch.object(self.browser, "_system_executable", return_value="/system/chromium"):
+            self.assertEqual(self.browser.executable(), "/system/chromium")
+
+    def test_computer_use_browser_never_disables_sandbox(self):
+        self.config["bot_desktop"] = {"browser_control": "computer_use"}
+        native = types.ModuleType("tools.browser_tool_session")
+        native.CHROMIUM_SANDBOX_BYPASS_ARGS = ["--no-sandbox"]
+        native._needs_chromium_sandbox_bypass = lambda: True
+        with patch.dict(sys.modules, {"tools.browser_tool_session": native}), self.assertRaises(RuntimeError):
+            self.browser.dock_argv("/system/chromium", "/persistent/profile")
 
     def test_deep_profile_shrinks_only_browser_temp(self):
         home = "/srv/loom/agents/mina/.hermes/profiles/" + "p" * 40

@@ -2,6 +2,7 @@ package backupstrategy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+var ErrOperationalCapacity = errors.New("operational recovery capacity deferred")
 
 // CheckOperationalPackageAdmission counts allocation, not payload contents.
 // Existing/held files count; refusing a new dump never evicts a recovery point.
@@ -51,7 +54,7 @@ func checkOperationalPackageAdmission(ctx context.Context, root string, budget, 
 		seen[key] = true
 		bytes := st.Blocks * 512
 		if bytes < 0 || allocated > budget || bytes > budget-allocated {
-			return fmt.Errorf("operational working set exceeds budget (%d bytes)", budget)
+			return fmt.Errorf("%w: operational working set exceeds budget (%d bytes)", ErrOperationalCapacity, budget)
 		}
 		allocated += bytes
 		relative, _ := filepath.Rel(root, path)
@@ -72,10 +75,10 @@ func checkOperationalPackageAdmission(ctx context.Context, root string, budget, 
 	}
 	forecast := largest + largest/4
 	if forecast > budget-allocated {
-		return fmt.Errorf("new operational package would exceed local budget: retained=%d forecast=%d budget=%d", allocated, forecast, budget)
+		return fmt.Errorf("%w: new operational package would exceed local budget: retained=%d forecast=%d budget=%d", ErrOperationalCapacity, allocated, forecast, budget)
 	}
 	if available < uint64(freeFloor)+2*uint64(forecast) {
-		return fmt.Errorf("operational free-space floor would be crossed: available=%d floor=%d staging_peak=%d", available, freeFloor, 2*forecast)
+		return fmt.Errorf("%w: operational free-space floor would be crossed: available=%d floor=%d staging_peak=%d", ErrOperationalCapacity, available, freeFloor, 2*forecast)
 	}
 	return nil
 }

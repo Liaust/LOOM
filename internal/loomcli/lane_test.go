@@ -16,7 +16,7 @@ import (
 )
 
 func TestLaneCommandsExposeTransferProfileFlags(t *testing.T) {
-	root := NewRootCommand()
+	root := ownerTestRoot(newLaneCommand)
 	for _, commandPath := range [][]string{{"lane", "status"}, {"lane", "send"}} {
 		command, _, err := root.Find(commandPath)
 		if err != nil {
@@ -144,14 +144,14 @@ func TestLaneBundleDryRunJSONExposesForcedChoiceWithoutArtifactWrite(t *testing.
 	t.Setenv("LOOM_BOX_PATH", "")
 	t.Setenv("LOOM_BOX_PROFILE", "")
 	root := filepath.Join(t.TempDir(), "LOOM Box")
-	if _, stderr, err := executeRootCommand("box", "repair", "--path", root, "--profile", "workspace"); err != nil {
+	if _, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "box", "repair", "--path", root, "--profile", "workspace"); err != nil {
 		t.Fatalf("box repair: %v stderr=%s", err, stderr)
 	}
 	if err := os.WriteFile(filepath.Join(root, box.DefaultLaneDirName, "small.txt"), []byte("small"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	stdout, stderr, err := executeRootCommand("--json", "lane", "send", "--dry-run", "--bundle", "--path", root, "--profile", "workspace")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newLaneCommand), "--json", "lane", "send", "--dry-run", "--bundle", "--path", root, "--profile", "workspace")
 	if err != nil {
 		t.Fatalf("bundle dry-run: %v stderr=%s", err, stderr)
 	}
@@ -169,13 +169,13 @@ func TestLaneBundleDryRunJSONExposesForcedChoiceWithoutArtifactWrite(t *testing.
 		t.Fatalf("dry-run created bundle state: %v", err)
 	}
 
-	if _, _, err := executeRootCommand("lane", "send", "--bundle", "--no-bundle"); err == nil || !strings.Contains(err.Error(), "choose either --bundle or --no-bundle") {
+	if _, _, err := executeOwnerCommand(ownerTestRoot(newLaneCommand), "lane", "send", "--bundle", "--no-bundle"); err == nil || !strings.Contains(err.Error(), "choose either --bundle or --no-bundle") {
 		t.Fatalf("conflicting bundle flags error = %v", err)
 	}
 }
 
 func TestLaneAcceptBundleIsNarrowHiddenMainCommand(t *testing.T) {
-	root := NewRootCommand()
+	root := ownerTestRoot(newLaneCommand)
 	command, _, err := root.Find([]string{"lane", "accept-bundle"})
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +204,7 @@ func TestBundleLaneAcceptInputPreservesTrustedRuntimeRoots(t *testing.T) {
 }
 
 func TestLaneStagingIsIdentityOnlyHiddenMainCommand(t *testing.T) {
-	root := NewRootCommand()
+	root := ownerTestRoot(newLaneCommand)
 	command, _, err := root.Find([]string{"lane", "staging"})
 	if err != nil {
 		t.Fatal(err)
@@ -229,7 +229,7 @@ func TestLaneStagingIsIdentityOnlyHiddenMainCommand(t *testing.T) {
 }
 
 func TestLanePromotionFlagsAndBundleWorkflowPreserveExplicitPolicy(t *testing.T) {
-	root := NewRootCommand()
+	root := ownerTestRoot(newLaneCommand)
 	for _, commandPath := range [][]string{{"lane", "send"}, {"lane", "accept-received"}, {"lane", "accept-bundle"}} {
 		command, _, err := root.Find(commandPath)
 		if err != nil {

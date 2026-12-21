@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -19,8 +18,7 @@ import (
 var ErrOverviewCursor = errors.New("schedule overview cursor is invalid or belongs to different filters or Box selection")
 
 const (
-	maxOverviewOccurrences = 500
-	maxOverviewBytes       = 127 * 1024 // Leave room for the API envelope's 128 KiB bound.
+	maxOverviewBytes = 127 * 1024 // Leave room for the API envelope's 128 KiB bound.
 )
 
 type OverviewFilter struct {
@@ -87,9 +85,8 @@ type OverviewWindow struct {
 	End   time.Time `json:"end"`
 }
 
-// Preview covers this selected page only, over [start, end). Complete also
-// requires that the page is the entire inventory, with no unavailable timing.
-// Occurrences are nominal timing, not promises of invocation or catch-up.
+// Coverage describes retained inventory. The legacy overview carries an empty
+// occurrence list so older clients can read history without forecasting work.
 type OverviewCoverage struct {
 	SelectedSchedules      int      `json:"selected_schedules"`
 	TotalSchedules         int64    `json:"total_schedules"`
@@ -108,7 +105,6 @@ type overviewCursor struct {
 
 type overviewRow struct {
 	Item      OverviewSchedule
-	Timing    Schedule
 	CreatedAt time.Time
 }
 
@@ -136,7 +132,8 @@ func (s Service) Overview(ctx context.Context, filter OverviewFilter) (Overview,
 		return Overview{}, err
 	}
 	defer tx.Rollback()
-	result := Overview{ObservedAt: time.Now().UTC(), Items: []OverviewSchedule{}}
+	result := Overview{ObservedAt: time.Now().UTC(), Items: []OverviewSchedule{}, Occurrences: []OverviewOccurrence{}}
+	result.Coverage.UnavailableScheduleIDs = []string{}
 	result.Window = OverviewWindow{Start: result.ObservedAt, End: result.ObservedAt.Add(time.Duration(filter.Days) * 24 * time.Hour)}
 	err = tx.QueryRowContext(ctx, `SELECT
 		count(*) FILTER (WHERE schedules.status = 'active'),
@@ -194,13 +191,9 @@ func (s Service) Overview(ctx context.Context, filter OverviewFilter) (Overview,
 			}
 			result.NextCursor = base64.RawURLEncoding.EncodeToString(encoded)
 		}
-		result.Occurrences, result.Truncated, result.Coverage.UnavailableScheduleIDs, err = overviewOccurrences(ctx, selected, result.Window)
-		if err != nil {
-			return Overview{}, err
-		}
 		result.Coverage.SelectedSchedules = len(selected)
 		result.Coverage.TotalSchedules = result.Counts.Total
-		result.Coverage.Complete = cursor == nil && result.Complete && !result.Truncated && len(result.Coverage.UnavailableScheduleIDs) == 0
+		result.Coverage.Complete = cursor == nil && result.Complete
 		result.PreviewLimited = !result.Coverage.Complete
 		encoded, err := json.Marshal(result)
 		if err != nil {
@@ -316,8 +309,6 @@ func scanOverviewRow(scanner rowScanner) (overviewRow, error) {
 		return row, err
 	}
 	item.NextFireAt, item.LastFireAt, item.LastScheduleFireID = timePtr(next), timePtr(last), stringPtr(fireID)
-	row.Timing = Schedule{ScheduleID: item.ScheduleID, Status: item.Status, ScheduleKind: item.ScheduleKind,
-		ScheduleExpr: item.ScheduleExpr, Timezone: item.Timezone, StartAt: timePtr(start), NextFireAt: item.NextFireAt}
 	if jobID.Valid {
 		if jobStatus.Valid {
 			item.LastResult = &OverviewResult{Source: "job", Status: overviewEvidenceStatus(jobStatus.String), At: jobAt.Time.UTC()}
@@ -364,108 +355,5 @@ func overviewEvidenceStatus(status string) string {
 		return status
 	default:
 		return "unknown"
-	}
-}
-
-func overviewOccurrences(ctx context.Context, selected []overviewRow, window OverviewWindow) ([]OverviewOccurrence, bool, []string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, false, nil, err
-	}
-	next := make([]*time.Time, len(selected))
-	unavailable := []string{}
-	for index, row := range selected {
-		if err := ctx.Err(); err != nil {
-			return nil, false, nil, err
-		}
-		candidate, err := firstOverviewOccurrence(row.Timing, window.Start)
-		if err != nil {
-			unavailable = append(unavailable, row.Item.ScheduleID)
-			continue
-		}
-		next[index] = candidate
-	}
-	occurrences := []OverviewOccurrence{}
-	// Round robin over the selected schedules, then sort for display. Each
-	// eligible schedule gets one occurrence before any gets a second.
-	for len(occurrences) < maxOverviewOccurrences {
-		added := false
-		for index, row := range selected {
-			if err := ctx.Err(); err != nil {
-				return nil, false, nil, err
-			}
-			at := next[index]
-			if at == nil || !at.Before(window.End) {
-				continue
-			}
-			occurrences = append(occurrences, OverviewOccurrence{ScheduleID: row.Item.ScheduleID, At: at.UTC()})
-			added = true
-			following, err := ComputeNextFire(row.Timing, *at)
-			if err != nil || (following != nil && !following.After(*at)) {
-				unavailable = append(unavailable, row.Item.ScheduleID)
-				next[index] = nil
-			} else {
-				next[index] = following
-			}
-			if len(occurrences) == maxOverviewOccurrences {
-				break
-			}
-		}
-		if !added {
-			break
-		}
-	}
-	truncated := false
-	for _, at := range next {
-		truncated = truncated || (at != nil && at.Before(window.End))
-	}
-	sort.Slice(occurrences, func(i, j int) bool {
-		if occurrences[i].At.Equal(occurrences[j].At) {
-			return occurrences[i].ScheduleID < occurrences[j].ScheduleID
-		}
-		return occurrences[i].At.Before(occurrences[j].At)
-	})
-	return occurrences, truncated, unavailable, nil
-}
-
-func firstOverviewOccurrence(schedule Schedule, start time.Time) (*time.Time, error) {
-	if schedule.Status != ScheduleStatusActive {
-		return nil, nil
-	}
-	if schedule.NextFireAt == nil {
-		return nil, fmt.Errorf("active schedule has no next fire")
-	}
-	validationAfter := *schedule.NextFireAt
-	if schedule.ScheduleKind == ScheduleKindCron {
-		validationAfter = validationAfter.Add(-time.Nanosecond)
-	}
-	following, err := ComputeNextFire(schedule, validationAfter)
-	if err != nil {
-		return nil, err
-	}
-	lower := start.UTC()
-	if schedule.StartAt != nil && schedule.StartAt.After(lower) {
-		lower = schedule.StartAt.UTC()
-	}
-	if !schedule.NextFireAt.Before(lower) {
-		at := schedule.NextFireAt.UTC()
-		return &at, nil
-	}
-	switch schedule.ScheduleKind {
-	case ScheduleKindOneShot:
-		return nil, nil
-	case ScheduleKindCron:
-		return ComputeNextFire(schedule, lower.Add(-time.Nanosecond))
-	case ScheduleKindInterval:
-		// Reuse interval validation/duration, jumping over old nominal ticks in
-		// O(1) without replaying downtime or shifting the stored phase.
-		duration := following.Sub(*schedule.NextFireAt)
-		elapsed := lower.Sub(*schedule.NextFireAt)
-		at := lower.Add(-elapsed % duration)
-		if at.Before(lower) {
-			at = at.Add(duration)
-		}
-		return &at, nil
-	default:
-		return nil, fmt.Errorf("unsupported schedule kind")
 	}
 }

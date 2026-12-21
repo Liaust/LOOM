@@ -33,7 +33,7 @@ func TestCloudSnapshotApplicationDataRoot(t *testing.T) {
 			}
 			r := NewCloudSnapshotUploadRuntime(maintenance.Service{}, root, "main", coverage)
 			r.agentsRoot = runtimeDirectArchiveAgentsRoot(root)
-			roots, exclusions, err := r.directArchiveRoots()
+			roots, exclusions, err := r.directArchiveRoots(true)
 			if kind != "disabled" && kind != "empty" {
 				if err == nil {
 					t.Fatal("unsafe root accepted")

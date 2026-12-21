@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"loom.local/loom/internal/capabilityruntime"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/requestctx"
 )
@@ -173,9 +172,6 @@ func (s Service) RegisterProvider(ctx context.Context, req requestctx.Context, i
 	if err != nil {
 		return Provider{}, err
 	}
-	if _, err := appendProviderRegisteredEvent(ctx, tx, req, provider); err != nil {
-		return Provider{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return Provider{}, err
 	}
@@ -213,7 +209,12 @@ func (s Service) EnsureProvider(ctx context.Context, req requestctx.Context, inp
 		    runtime_profile_json = $9,
 		    documentation_refs_json = $10,
 		    package_ref = nullif($11, ''),
-		    metadata = $12,
+		    metadata = CASE
+		        WHEN compact_address = 'main@workspace-archive' OR $2 = 'main@workspace-archive'
+		            OR metadata->'workspace_archive_registration' = 'true'::jsonb
+		        THEN ($12::jsonb || '{"workspace_archive_registration":true}'::jsonb)
+		        ELSE $12::jsonb - 'workspace_archive_registration'
+		    END,
 		    updated_at = now()
 		WHERE provider_id = $1
 		RETURNING `+providerColumns(),
@@ -236,6 +237,21 @@ func (s Service) EnsureProvider(ctx context.Context, req requestctx.Context, inp
 	return normalizeScannedProvider(provider), false, nil
 }
 
+// DisableServiceProvider changes the exact inspected historical identity. It
+// cannot recreate a missing provider or disable a concurrent replacement.
+func (s Service) DisableServiceProvider(ctx context.Context, expected Provider) error {
+	var providerID string
+	return s.DB.QueryRowContext(ctx, `
+		UPDATE capabilities.providers
+		SET status = 'disabled', updated_at = now()
+		WHERE provider_id = $1 AND node_id = $2 AND scope_id = $3
+		  AND provider_key = $4 AND compact_address = $5 AND provider_type = 'service'
+		  AND status = $6 AND runtime_profile_json = $7 AND updated_at = $8
+		RETURNING provider_id
+	`, expected.ProviderID, expected.NodeID, expected.ScopeID, expected.ProviderKey, expected.CompactAddress,
+		expected.Status, expected.RuntimeProfileJSON, expected.UpdatedAt).Scan(&providerID)
+}
+
 func (s Service) UpsertProviderHealth(ctx context.Context, req requestctx.Context, providerRef string, input ProviderHealthInput) (ProviderHealth, error) {
 	providerID, err := s.ResolveProviderRef(ctx, providerRef)
 	if err != nil {
@@ -252,35 +268,9 @@ func (s Service) UpsertProviderHealth(ctx context.Context, req requestctx.Contex
 	}
 	defer tx.Rollback()
 
-	old, found, err := getProviderHealthTx(ctx, tx, providerID)
-	if err != nil {
-		return ProviderHealth{}, err
-	}
-
 	health, _, err := upsertProviderHealthTx(ctx, tx, providerID, normalized)
 	if err != nil {
 		return ProviderHealth{}, err
-	}
-	if !found || changedProviderHealth(old, health) {
-		if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  events.TypeProviderHealthUpdated,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    req.ScopeID,
-			TargetKind: "provider",
-			TargetID:   providerID,
-			Status:     health.HealthStatus,
-			Result:     "ok",
-			Payload: map[string]any{
-				"provider_id":         providerID,
-				"health_status":       health.HealthStatus,
-				"availability_status": health.AvailabilityStatus,
-				"created":             !found,
-			},
-			VisibilityClass: "internal",
-		}); err != nil {
-			return ProviderHealth{}, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return ProviderHealth{}, err
@@ -1616,7 +1606,7 @@ func normalizeRuntimeBindingInput(ctx context.Context, q queryer, input Register
 	if err := validateJSONObject("runtime_config_json", input.RuntimeConfigJSON); err != nil {
 		return input, err
 	}
-	validation := capabilityruntime.NormalizeAndValidate(input.RuntimeKind, input.RuntimeConfigJSON, capabilityruntime.ValidationModeRegister)
+	validation := capabilityruntime.ValidateRegistration(input.RuntimeKind, input.RuntimeConfigJSON)
 	if !validation.Valid {
 		return input, fmt.Errorf("runtime_config_json: %s", runtimeValidationMessage(validation.Errors))
 	}
@@ -1678,7 +1668,7 @@ func insertProviderTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, i
 			provider_type, node_id, scope_id, version, status, runtime_profile_json,
 			documentation_refs_json, package_ref, created_by_actor_id, metadata
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, nullif($13, ''), $14, $15)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, nullif($13, ''), $14, $15::jsonb - 'workspace_archive_registration')
 		RETURNING `+providerColumns(),
 		ids.NewProviderID(),
 		input.ProviderKey,
@@ -1700,26 +1690,6 @@ func insertProviderTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, i
 		return Provider{}, err
 	}
 	return normalizeScannedProvider(provider), nil
-}
-
-func appendProviderRegisteredEvent(ctx context.Context, tx *sql.Tx, req requestctx.Context, provider Provider) (events.Event, error) {
-	return events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeProviderRegistered,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    provider.ScopeID,
-		TargetKind: "provider",
-		TargetID:   provider.ProviderID,
-		Status:     provider.Status,
-		Result:     "ok",
-		Payload: map[string]any{
-			"provider_id":     provider.ProviderID,
-			"provider_key":    provider.ProviderKey,
-			"compact_address": provider.CompactAddress,
-			"provider_type":   provider.ProviderType,
-		},
-		VisibilityClass: "internal",
-	})
 }
 
 func upsertProviderHealthTx(ctx context.Context, tx *sql.Tx, providerID string, input ProviderHealthInput) (ProviderHealth, bool, error) {
@@ -1759,13 +1729,6 @@ func upsertProviderHealthTx(ctx context.Context, tx *sql.Tx, providerID string, 
 		return ProviderHealth{}, false, err
 	}
 	return normalizeScannedProviderHealth(health), false, nil
-}
-
-func changedProviderHealth(old ProviderHealth, current ProviderHealth) bool {
-	return old.HealthStatus != current.HealthStatus ||
-		old.AvailabilityStatus != current.AvailabilityStatus ||
-		old.Message != current.Message ||
-		string(old.DetailsJSON) != string(current.DetailsJSON)
 }
 
 func resolveProviderRef(ctx context.Context, q queryer, ref string) (string, error) {

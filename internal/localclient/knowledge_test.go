@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -32,11 +33,16 @@ func TestNotesSearchFollowupClientPassThrough(t *testing.T) {
 					body, _ := json.Marshal(knowledge.NotesSearchResultSet{ResultCount: 1, Results: []knowledge.NotesSearchResult{r}})
 					return okEnvelope(string(body)), nil
 				}
-				q := req.URL.Query()
-				if calls != 2 || req.Method != http.MethodGet || req.URL.Path != "/v1/knowledge/notes/passages/"+input.KnowledgeChunkID || len(q) != 4 || q.Get("object_id") != input.KnowledgeObjectID || q.Get("version_id") != input.KnowledgeObjectVersionID || q.Get("source_hash") != input.SourceHash || q.Get("source_lifecycle") != string(lifecycle) {
+				wantQuery := url.Values{"object_id": {input.KnowledgeObjectID}, "version_id": {input.KnowledgeObjectVersionID},
+					"source_hash": {input.SourceHash}, "source_lifecycle": {string(lifecycle)}}
+				if calls == 3 {
+					wantQuery.Set("require_current", "true")
+				}
+				if (calls != 2 && calls != 3) || req.Method != http.MethodGet ||
+					req.URL.Path != "/v1/knowledge/notes/passages/"+input.KnowledgeChunkID || req.URL.RawQuery != wantQuery.Encode() {
 					t.Fatalf("exact follow-up changed: %s", req.URL)
 				}
-				body, _ := json.Marshal(knowledge.NotesPassage{NotesPassageInput: input, Historical: true, Text: "retained"})
+				body, _ := json.Marshal(knowledge.NotesPassage{NotesPassageInput: input, Historical: calls == 2, Text: "retained"})
 				return okEnvelope(string(body)), nil
 			})}}
 			got, err := client.SearchKnowledgeNotes(t.Context(), "followup", knowledge.NotesSearchInput{Query: "cobalt", SourceLifecycle: lifecycle})
@@ -56,6 +62,12 @@ func TestNotesSearchFollowupClientPassThrough(t *testing.T) {
 			passage, err := client.GetKnowledgeNotesPassage(t.Context(), "followup", *p)
 			if err != nil || passage.Data.NotesPassageInput != input || !passage.Data.Historical || calls != 2 {
 				t.Fatalf("passage: %+v %v", passage, err)
+			}
+			strict := *p
+			strict.RequireCurrent = true
+			passage, err = client.GetKnowledgeNotesPassage(t.Context(), "followup", strict)
+			if err != nil || passage.Data.NotesPassageInput != input || passage.Data.Historical || calls != 3 {
+				t.Fatalf("current-only passage: %+v %v", passage, err)
 			}
 		}
 	}

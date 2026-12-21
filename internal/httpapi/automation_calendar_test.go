@@ -2,29 +2,43 @@ package httpapi
 
 import (
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
-func TestCalendarScheduleHTTPRejectsUnknownOrMalformedInput(t *testing.T) {
-	for _, body := range []string{`{"schedule_kind":"cron","dry_run":true,"cron_tz":"UTC"}`, `{"schedule_kind":"cron","dry_run":"true"}`, `{"schedule_kind":`} {
-		req := httptest.NewRequest("POST", "/v1/schedules", strings.NewReader(body))
-		out := httptest.NewRecorder()
-		NewServer(Services{}, slog.Default()).handleScheduleCreate(out, req)
-		if out.Code != 400 || !strings.Contains(out.Body.String(), "request.invalid_json") {
-			t.Fatalf("invalid contract got %d %s", out.Code, out.Body.String())
-		}
+func TestRetiredClock(t *testing.T) {
+	s := NewServer(Services{}, slog.Default())
+	for _, suffix := range []string{"", "/old/timing", "/old/pause", "/old/resume", "/old/disable", "/old/fire"} {
+		t.Run(suffix, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/v1/schedules"+suffix, nil)
+			result := httptest.NewRecorder()
+			s.Handler().ServeHTTP(result, request)
+			if result.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("old write status = %d, want 405", result.Code)
+			}
+		})
 	}
 }
 
-func TestScheduleTimingHTTPRejectsUnknownAndTrailingInput(t *testing.T) {
-	for _, body := range []string{`{"cron":"0 5 * * 1","run_as_actor":"another"}`, `{"cron":42}`, `{} {}`, `{"cron":`} {
-		req := httptest.NewRequest("POST", "/v1/schedules/existing/timing", strings.NewReader(body))
-		out := httptest.NewRecorder()
-		NewServer(Services{}, slog.Default()).handleSchedule(out, req)
-		if out.Code != 400 || !strings.Contains(out.Body.String(), "request.invalid_json") {
-			t.Fatalf("invalid contract got %d %s", out.Code, out.Body.String())
-		}
+func TestRetiredDirectEventAdmission(t *testing.T) {
+	handler := NewServer(Services{}, slog.Default()).Handler()
+	for _, path := range []string{
+		"/v1/direct-events/ingest/old",
+		"/v1/direct-event-endpoints",
+		"/v1/direct-event-endpoints/old/resume",
+		"/v1/integrations",
+		"/v1/integrations/old/auth-profiles",
+	} {
+		t.Run(path, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, path, nil)
+			for range 2 {
+				result := httptest.NewRecorder()
+				handler.ServeHTTP(result, request)
+				if result.Code != http.StatusMethodNotAllowed {
+					t.Fatalf("legacy admission status = %d, want 405", result.Code)
+				}
+			}
+		})
 	}
 }

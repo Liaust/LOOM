@@ -52,12 +52,11 @@ class CompanyToolsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             company_tools.prepare(self.context, "basecamp", ["projects", "--profile=mina"], run)
 
-    def test_mismatch_or_explicitly_forbidden_account_binding_refuses(self):
+    def test_mismatch_or_exampleowner_binding_refuses(self):
         self.context["basecamp"] = dict(profile="company-human", identity_id=123, account_id=789)
         with self.assertRaisesRegex(ValueError, "mismatch"):
             company_tools.prepare(self.context, "basecamp", ["projects"], lambda *a, **kw: SimpleNamespace(stdout=json.dumps(dict(identity=dict(id=123), accounts=[dict(id=100, current=True)]))))
-        self.context["basecamp"]["account_id"] = 300001
-        self.context["forbidden_basecamp_account_ids"] = [300001]
+        self.context["basecamp"]["account_id"] = 9000005
         with self.assertRaisesRegex(ValueError, "unavailable"):
             company_tools.prepare(self.context, "basecamp", ["projects"])
 

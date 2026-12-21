@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/objects"
 	"loom.local/loom/internal/requestctx"
@@ -161,33 +160,6 @@ func (s Service) CreateArtifactFromJobFile(ctx context.Context, req requestctx.C
 	if err != nil {
 		return ArtifactDetail{}, err
 	}
-	event, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeArtifactCreated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    strings.TrimSpace(input.ScopeID),
-		TargetKind: "artifact",
-		TargetID:   artifactID,
-		JobID:      jobID,
-		Status:     artifact.Status,
-		Result:     "ok",
-		Payload: map[string]any{
-			"artifact_id":       artifact.ArtifactID,
-			"artifact_type":     artifact.ArtifactType,
-			"object_id":         artifact.ObjectID,
-			"object_version_id": stringValue(artifact.ObjectVersionID),
-			"blob_id":           stringValue(artifact.BlobID),
-			"job_id":            artifact.JobID,
-			"script_id":         stringValue(artifact.ScriptID),
-			"script_version_id": stringValue(artifact.ScriptVersionID),
-			"source_object_id":  stringValue(artifact.SourceObjectID),
-			"status":            artifact.Status,
-		},
-		VisibilityClass: "internal",
-	})
-	if err != nil {
-		return ArtifactDetail{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return ArtifactDetail{}, err
 	}
@@ -196,7 +168,6 @@ func (s Service) CreateArtifactFromJobFile(ctx context.Context, req requestctx.C
 	if indexResult != nil {
 		eventIDs = append(eventIDs, indexResult.EventIDs...)
 	}
-	eventIDs = append(eventIDs, event.EventID)
 
 	if indexErr != nil {
 		return ArtifactDetail{

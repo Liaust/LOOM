@@ -10,7 +10,7 @@ func TestOverviewPostgresInventoryAndArchiveScope(t *testing.T) {
 	db, _, req := calendarDatabase(t)
 	project := seedCalendarTarget(t, db, req)
 	svc := automation.Service{DB: db}
-	seed, err := svc.CreateSchedule(t.Context(), req, automation.CreateScheduleInput{
+	seed, err := svc.SeedLegacySchedule(t.Context(), req, automation.CreateScheduleInput{
 		ScheduleKey: "overview_seed", ScheduleKind: "interval", ScheduleExpr: "1h",
 		TargetCapability: "main@calendar.read", ProjectRef: project.ProjectID, RunAsActorRef: "owner",
 	})

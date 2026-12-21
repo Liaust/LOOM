@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	osuser "os/user"
@@ -20,8 +21,8 @@ import (
 	loomerrors "loom.local/loom/internal/errors"
 	"loom.local/loom/internal/localclient"
 	"loom.local/loom/internal/maintenance"
+	"loom.local/loom/internal/migrations"
 	"loom.local/loom/internal/requestctx"
-	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/setup"
 	"loom.local/loom/internal/update"
 )
@@ -89,8 +90,9 @@ func newUpdateCommand(opts *options) *cobra.Command {
 	cmd.AddCommand(newUpdateManifestCommand(opts))
 	cmd.AddCommand(newUpdateHistoryCommand(opts))
 	cmd.AddCommand(newUpdateReconcileCommand(opts))
-	cmd.AddCommand(newUpdateWorkspaceCommand(opts))
+	addCLICompatibility(cmd, newUpdateWorkspaceCommand(opts))
 	cmd.AddCommand(newUpdateReleaseCommand(opts))
+	cmd.AddCommand(newUpdateWriterAuthorityCommand(opts))
 	return cmd
 }
 
@@ -500,7 +502,11 @@ func newUpdatePlanCommand(opts *options) *cobra.Command {
 			spec := updateSpecFromFlags(flags, cfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			plan, err := update.Plan(ctx, update.PlannerInput{Spec: spec})
+			plan, err := update.Plan(ctx, update.PlannerInput{
+				Spec:                spec,
+				Runtime:             updateRuntimeIdentity(cfg),
+				ReadMigrationLedger: updateMigrationLedgerReader(spec.DBURL),
+			})
 			if err != nil {
 				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
 			}
@@ -522,7 +528,7 @@ func newUpdatePlanCommand(opts *options) *cobra.Command {
 func newUpdateApplyCommand(opts *options) *cobra.Command {
 	flags := updateFlags{currentMigration: -1}
 	cmd := &cobra.Command{
-		Use:   "apply --release-path <path> --backup-path <path> --yes",
+		Use:   "apply --release-path <path> --backup-path <path> --backup-ref <operation-id> --yes",
 		Short: "Apply a planned LOOM production update",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := resolveOutputMode(opts); err != nil {
@@ -551,19 +557,20 @@ func newUpdateApplyCommand(opts *options) *cobra.Command {
 				coordinator = resolvedCoordinator
 			}
 			result, err := update.Apply(ctx, update.ApplyInput{
-				Spec:               spec,
-				Runtime:            updateRuntimeIdentity(cfg),
-				Yes:                flags.yes,
-				DryRun:             flags.dryRun,
-				AllowNonProduction: flags.allowNonProduction,
-				SkipBackup:         flags.skipBackup,
-				SkipRebuild:        flags.skipRebuild,
-				SkipHealthCheck:    flags.skipHealthCheck,
-				BackupPath:         flags.backupPath,
-				BackupRef:          flags.backupRef,
-				BackupVerifier:     updateBackupVerifier(client, correlationID),
-				MaintenancePolicy:  policy,
-				Maintenance:        coordinator,
+				Spec:                spec,
+				Runtime:             updateRuntimeIdentity(cfg),
+				Yes:                 flags.yes,
+				DryRun:              flags.dryRun,
+				AllowNonProduction:  flags.allowNonProduction,
+				SkipBackup:          flags.skipBackup,
+				SkipRebuild:         flags.skipRebuild,
+				SkipHealthCheck:     flags.skipHealthCheck,
+				BackupPath:          flags.backupPath,
+				BackupRef:           flags.backupRef,
+				BackupVerifier:      updateBackupVerifier(client, correlationID),
+				ReadMigrationLedger: updateMigrationLedgerReader(spec.DBURL),
+				MaintenancePolicy:   policy,
+				Maintenance:         coordinator,
 			})
 			if err != nil {
 				if !opts.jsonOutput && !opts.plainOutput && result.Status != "" {
@@ -598,6 +605,17 @@ func updateBackupVerifier(client localclient.Client, correlationID string) updat
 			return maintenance.BackupVerification{}, err
 		}
 		return envelope.Data, nil
+	}
+}
+
+func updateMigrationLedgerReader(dbURL string) update.MigrationLedgerReader {
+	return func(ctx context.Context, files []migrations.SQLFileIdentity) (int64, error) {
+		connection, err := openUpdateMaintenanceSQL(ctx, dbURL)
+		if err != nil {
+			return 0, errors.New("could not open the configured update database")
+		}
+		defer connection.Close()
+		return migrations.CurrentRecordedVersion(ctx, connection, files)
 	}
 }
 
@@ -745,6 +763,9 @@ func newUpdateMaintenanceResumeCommand(opts *options) *cobra.Command {
 				Maintenance:        coordinator,
 			})
 			if err != nil {
+				if !opts.jsonOutput && !opts.plainOutput && result.Window != nil {
+					update.RenderResumeMaintenanceResult(cmd.ErrOrStderr(), result)
+				}
 				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
 			}
 			if opts.jsonOutput {
@@ -926,7 +947,7 @@ func addUpdateReleaseRetentionPlanFlags(cmd *cobra.Command, flags *updateFlags) 
 
 func addUpdateApplyFlags(cmd *cobra.Command, flags *updateFlags) {
 	cmd.Flags().StringVar(&flags.backupPath, "backup-path", "", "verified backup directory to bind to this update")
-	cmd.Flags().StringVar(&flags.backupRef, "backup-ref", "", "operator-readable backup reference")
+	cmd.Flags().StringVar(&flags.backupRef, "backup-ref", "", "registered maintenance operation ID for the same backup directory")
 	cmd.Flags().BoolVar(&flags.yes, "yes", false, "confirm the mutating update operation")
 	cmd.Flags().BoolVar(&flags.dryRun, "dry-run", false, "plan the apply without changing local state")
 	cmd.Flags().BoolVar(&flags.allowNonProduction, "allow-non-production", false, "allow dev/staging update drills outside production main")
@@ -1130,20 +1151,22 @@ func updateMaintenanceCoordinator(ctx context.Context, cfg config.Config, flags 
 	}
 	sqlDB, err := openUpdateMaintenanceSQL(ctx, cfg.DBURL)
 	if err != nil {
+		const reason = "Could not open the configured update database for maintenance pause/resume."
 		if flags.allowNonProduction {
-			return noop("Could not open LOOM_DB_URL for non-production maintenance pause/resume: " + err.Error())
+			return noop(reason)
 		}
-		return nil, func() {}, err
+		return nil, func() {}, errors.New(reason)
 	}
 	req, err := requestctx.ResolveBootstrap(ctx, sqlDB, correlationID)
 	if err != nil {
 		_ = sqlDB.Close()
+		const reason = "Could not resolve the update maintenance request context."
 		if flags.allowNonProduction {
-			return noop("Could not resolve bootstrap request context for non-production maintenance pause/resume: " + err.Error())
+			return noop(reason)
 		}
-		return nil, func() {}, err
+		return nil, func() {}, errors.New(reason)
 	}
-	service := automation.NewService(sqlDB, routing.NewService(sqlDB))
+	service := automation.NewService(sqlDB)
 	return update.AutomationMaintenanceCoordinator{Service: service, Request: req}, func() { _ = sqlDB.Close() }, nil
 }
 

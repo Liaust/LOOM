@@ -142,7 +142,7 @@ func (f presenceFixture) assertState(t *testing.T, nodeState, realtimeState stri
 	}
 	for _, query := range []string{
 		`SELECT count(*) FROM nodes.node_status_history WHERE node_id=$1 AND reason_code='heartbeat_expired'`,
-		`SELECT count(*) FROM events.events WHERE target_id=$1 AND event_type='node.presence.changed' AND payload->>'reason_code'='heartbeat_expired'`,
+		`SELECT count(*) FROM nodes.node_status_history WHERE node_id=$1 AND reason_code='heartbeat_expired' AND metadata ? 'actor_id'`,
 	} {
 		var count int
 		if err := f.db.QueryRowContext(t.Context(), query, f.node).Scan(&count); err != nil || count != transitions {
@@ -249,9 +249,9 @@ func TestNodePresenceExpiryPostgres(t *testing.T) {
 
 	t.Run("audit failure rolls back both views and history", func(t *testing.T) {
 		f := newPresenceFixture(t, db, req)
-		presenceExec(t, db, `ALTER TABLE events.events ADD CONSTRAINT test_presence_audit_failure CHECK (status IS DISTINCT FROM 'stale') NOT VALID`)
+		presenceExec(t, db, `ALTER TABLE nodes.node_status_history ADD CONSTRAINT test_presence_audit_failure CHECK (reason_code <> 'heartbeat_expired') NOT VALID`)
 		t.Cleanup(func() {
-			if _, err := db.ExecContext(context.Background(), `ALTER TABLE events.events DROP CONSTRAINT IF EXISTS test_presence_audit_failure`); err != nil {
+			if _, err := db.ExecContext(context.Background(), `ALTER TABLE nodes.node_status_history DROP CONSTRAINT IF EXISTS test_presence_audit_failure`); err != nil {
 				t.Error(err)
 			}
 		})
@@ -259,7 +259,7 @@ func TestNodePresenceExpiryPostgres(t *testing.T) {
 			t.Fatal("injected audit failure did not refuse expiry")
 		}
 		f.assertState(t, "online", "online", 0)
-		presenceExec(t, db, `ALTER TABLE events.events DROP CONSTRAINT test_presence_audit_failure`)
+		presenceExec(t, db, `ALTER TABLE nodes.node_status_history DROP CONSTRAINT test_presence_audit_failure`)
 		if _, err := realtime.NewService(db).MarkStalePresence(t.Context(), req, f.presence.ExpiresAt); err != nil {
 			t.Fatal(err)
 		}

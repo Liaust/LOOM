@@ -1,14 +1,12 @@
 package portal
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"loom.local/loom/internal/box"
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/localclient"
 	"loom.local/loom/internal/projectcontracts"
 	"loom.local/loom/internal/projectdoctor"
@@ -70,7 +68,7 @@ func NewProjectScaffoldOnBackendAction(sourceScreen string, status box.Status) P
 		State:        ActionAvailable,
 		InputFields: []PortalActionField{
 			{Name: "project_name", Label: "Project Name", Kind: ActionFieldText, Required: true, Placeholder: "New Project"},
-			{Name: "target_node", Label: "Target Node", Kind: ActionFieldSelect, Required: true, Value: "main", Options: targetOptions, Help: "The project folder is created in this node's LOOM Box. Provider URLs use the same prefix, for example main@project-slug."},
+			{Name: "target_node", Label: "Target Node", Kind: ActionFieldSelect, Required: true, Value: "main", Options: targetOptions, Help: "The project folder is created in this node's LOOM Box."},
 			{Name: "preset", Label: "Preset", Kind: ActionFieldText, Value: projectcontracts.PresetMinimal, Help: "Use minimal, automation, software, notes, or another supported project preset."},
 			{Name: "facets", Label: "Facets", Kind: ActionFieldText, Help: "Optional comma-separated facet override. Leave blank to use the selected preset."},
 			{Name: "dry_run", Label: "Dry Run", Kind: ActionFieldBoolean, Value: "false", Help: "Set true to preview without writing files."},
@@ -111,7 +109,7 @@ func NewProjectAddFacetAction(detail projects.ProjectRegistrationDetail, sourceS
 		Risk:         ActionRiskSafeRun,
 		State:        ActionAvailable,
 		InputFields: []PortalActionField{
-			{Name: "facets", Label: "Facets", Kind: ActionFieldText, Required: true, Placeholder: "notes, scripts", Help: "Comma-separated facet keys to add."},
+			{Name: "facets", Label: "Facets", Kind: ActionFieldText, Required: true, Placeholder: "notes", Help: "Comma-separated facet keys to add."},
 			{Name: "dry_run", Label: "Dry Run", Kind: ActionFieldBoolean, Value: "true", Help: "Preview generated files before writing to the project folder."},
 			{Name: "force", Label: "Force", Kind: ActionFieldBoolean, Value: "false", Help: "Overwrite existing generated facet files when writing."},
 			{Name: "register_after_apply", Label: "Register After Apply", Kind: ActionFieldBoolean, Value: "true", Help: "When Dry Run is false, register the updated backend project contract after writing facet files."},
@@ -230,42 +228,6 @@ func NewProjectRegenerateMissingContractsAction(detail projects.ProjectRegistrat
 	)
 }
 
-func NewProjectRegisterRuntimeAction(detail projects.ProjectRegistrationDetail, sourceScreen string) PortalAction {
-	return newProjectDisabledPlaceholderAction(
-		detail,
-		sourceScreen,
-		"runtime.register",
-		"Register Runtime",
-		"Register project runtime bindings for scripts, workflows, connectors, and modules.",
-		ActionRiskSensitive,
-		"Runtime registration is currently handled through project activation and capability registration. A dedicated runtime registration flow is not implemented yet.",
-	)
-}
-
-func NewProjectDisableRuntimeAction(detail projects.ProjectRegistrationDetail, sourceScreen string) PortalAction {
-	return newProjectDisabledPlaceholderAction(
-		detail,
-		sourceScreen,
-		"runtime.disable",
-		"Disable Runtime",
-		"Disable project-owned runtime bindings without deleting project files.",
-		ActionRiskSensitive,
-		"Dedicated runtime disable is not implemented yet. Use project facet deactivation for supported facets.",
-	)
-}
-
-func NewProjectValidateRuntimeAction(detail projects.ProjectRegistrationDetail, sourceScreen string) PortalAction {
-	return newProjectDisabledPlaceholderAction(
-		detail,
-		sourceScreen,
-		"runtime.validate",
-		"Validate Runtime",
-		"Validate project-owned runtime bindings, credentials, and callable capabilities.",
-		ActionRiskInspect,
-		"Dedicated runtime validation is not implemented yet. Use project automation health and project doctor for now.",
-	)
-}
-
 func NewProjectInspectArchiveAction(detail projects.ProjectRegistrationDetail, sourceScreen string) PortalAction {
 	project := detail.Project.Project
 	ref := projectRef(project)
@@ -290,50 +252,6 @@ func NewProjectInspectArchiveAction(detail projects.ProjectRegistrationDetail, s
 	if ref == "" {
 		action.State = ActionDisabled
 		action.DisabledReason = "This project row does not include a project ref."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewProjectRestoreReactivateAction(detail projects.ProjectRegistrationDetail, sourceScreen string) PortalAction {
-	if state, physical := projects.ParseProjectPhysicalArchiveState(detail.Project.Project.ArchiveState); physical {
-		action := newProjectPhysicalMoveAction(detail, sourceScreen, true)
-		if projects.ValidateProjectPhysicalArchiveState(state) != nil || state.Phase != projects.ProjectArchivePhaseComplete || state.Restore != nil {
-			action.State = ActionDisabled
-			action.DisabledReason = "Inspect and recover the existing operation; restored runtime remains inactive."
-		}
-		return action
-	}
-	project := detail.Project.Project
-	ref := projectRef(project)
-	payload := map[string]string{"project_ref": ref}
-	action := PortalAction{
-		ID:           fmt.Sprintf("project.%s.archive.restore", safeActionID(ref)),
-		Label:        "Plan Restore",
-		Description:  "Plan a dry-run restore from project archive state without applying file or runtime changes.",
-		Domain:       "projects",
-		SourceScreen: NormalizeScreen(sourceScreen),
-		TargetKind:   "project",
-		TargetRef:    ref,
-		TargetLabel:  projectLabel(project),
-		Risk:         ActionRiskInspect,
-		State:        ActionAvailable,
-		InputFields: []PortalActionField{
-			{Name: "to_node", Label: "To Node", Kind: ActionFieldText, Help: "Node that would receive restored project files."},
-			{Name: "dry_run", Label: "Dry Run", Kind: ActionFieldBoolean, Value: "true", Help: "Restore planning is dry-run only in this slice."},
-		},
-		InputValues:   map[string]string{"dry_run": "true"},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorProjectArchiveRestore, Target: ref, Payload: payload},
-		RawCommand:    []string{"loom", "project", "archive", "restore", ref, "--dry-run"},
-		RawDetails:    payload,
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This project row does not include a project ref."
-	} else if _, physical := projects.ParseProjectPhysicalArchiveState(project.ArchiveState); physical {
-		action.State = ActionDisabled
-		action.DisabledReason = "Physical restore requires the preserved reviewed plan; this legacy dry-run action does not apply it or activate runtime."
 	}
 	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
 	return action
@@ -704,7 +622,7 @@ func NewProjectRegistrationPlanAction(detail projects.ProjectRegistrationDetail,
 	action := PortalAction{
 		ID:            fmt.Sprintf("project.%s.registration_plan", safeActionID(ref)),
 		Label:         "View Registration Plan",
-		Description:   "Inspect the registered project plan, facets, diagnostics, and workflow runtime surfaces.",
+		Description:   "Inspect the registered project plan, facets, diagnostics, and workflow history.",
 		Domain:        "projects",
 		SourceScreen:  NormalizeScreen(sourceScreen),
 		TargetKind:    "project",
@@ -721,55 +639,6 @@ func NewProjectRegistrationPlanAction(detail projects.ProjectRegistrationDetail,
 	if detail.Registration == nil {
 		action.State = ActionDisabled
 		action.DisabledReason = "This project has no registered project contract."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewProjectArchiveAction(detail projects.ProjectRegistrationDetail, sourceScreen string) PortalAction {
-	return newProjectPhysicalMoveAction(detail, sourceScreen, false)
-}
-
-func newLegacyProjectArchiveAction(detail projects.ProjectRegistrationDetail, sourceScreen string) PortalAction {
-	project := detail.Project.Project
-	ref := projectRef(project)
-	payload := map[string]string{"project_ref": ref}
-	action := PortalAction{
-		ID:           fmt.Sprintf("project.%s.archive", safeActionID(ref)),
-		Label:        "Archive Project",
-		Description:  "Archive project storage and disable project-owned runtime surfaces from the backend.",
-		Domain:       "projects",
-		SourceScreen: NormalizeScreen(sourceScreen),
-		TargetKind:   "project",
-		TargetRef:    ref,
-		TargetLabel:  projectLabel(project),
-		Risk:         ActionRiskSensitive,
-		State:        ActionAvailable,
-		InputFields: []PortalActionField{
-			{Name: "dry_run", Label: "Dry Run", Kind: ActionFieldBoolean, Value: "true", Help: "Preview archive effects without changing backend state."},
-			{Name: "skip_storage_archive", Label: "Skip Storage Archive", Kind: ActionFieldBoolean, Value: "false", Help: "Only write runtime archive state and deactivate runtime surfaces."},
-			{Name: "source_ref", Label: "Source Ref", Kind: ActionFieldText},
-			{Name: "target_path", Label: "Target Path", Kind: ActionFieldText, Placeholder: "main/Archive/Projects/<project>"},
-			{Name: "reason", Label: "Reason", Kind: ActionFieldText},
-		},
-		InputValues: map[string]string{
-			"dry_run":              "true",
-			"skip_storage_archive": "false",
-		},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorProjectArchive, Target: ref, Payload: payload},
-		RawCommand:    []string{"loom", "project", "archive", ref, "--dry-run"},
-		RawDetails:    payload,
-		RefreshScreen: ScreenProjects,
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This project row does not include a project ref."
-	} else if detail.Registration == nil {
-		action.State = ActionDisabled
-		action.DisabledReason = "This project has no registered project contract."
-	} else if projectRuntimeQuarantined(project) {
-		action.State = ActionDisabled
-		action.DisabledReason = projectRuntimeQuarantineReason(project)
 	}
 	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
 	return action
@@ -895,9 +764,9 @@ func NewProjectActivateAction(detail projects.ProjectRegistrationDetail, facet s
 	} else if projectRuntimeQuarantined(project) {
 		action.State = ActionDisabled
 		action.DisabledReason = projectRuntimeQuarantineReason(project)
-	} else if reason := projectActivationDependencyDisabledReason(detail, facet); reason != "" {
+	} else if !projectFacetCanActivate(facet) {
 		action.State = ActionDisabled
-		action.DisabledReason = reason
+		action.DisabledReason = "This facet has no project activation action."
 	}
 	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
 	return action
@@ -951,7 +820,7 @@ func NewProjectAutomationHealthAction(detail projects.ProjectRegistrationDetail,
 	action := PortalAction{
 		ID:            fmt.Sprintf("project.%s.automation_health", safeActionID(ref)),
 		Label:         "View Automation Health",
-		Description:   "Inspect project contract, activation, capabilities, schedules, events, jobs, runtime bindings, and data policy in one composed view.",
+		Description:   "Inspect project contract, activation, schedules, events, jobs, and data policy.",
 		Domain:        "projects",
 		SourceScreen:  NormalizeScreen(sourceScreen),
 		TargetKind:    "project",
@@ -1076,76 +945,6 @@ func NewProjectWorkflowInspectAction(detail projects.ProjectRegistrationDetail, 
 	return action
 }
 
-func NewProjectWorkflowCapabilityInspectAction(detail projects.ProjectRegistrationDetail, workflow ProjectWorkflowIntent, sourceScreen string) PortalAction {
-	projectRef := projectRef(detail.Project.Project)
-	capabilityRef := strings.TrimSpace(workflow.CapabilityAddress)
-	payload := projectWorkflowPayload(projectRef, workflow)
-	action := PortalAction{
-		ID:            fmt.Sprintf("project.%s.workflow.%s.capability.inspect", safeActionID(projectRef), safeActionID(firstNonEmpty(capabilityRef, workflow.WorkflowID))),
-		Label:         "Inspect Workflow Capability",
-		Description:   "Inspect the capability endpoint registered for this workflow.",
-		Domain:        "capabilities",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "capability",
-		TargetRef:     capabilityRef,
-		TargetLabel:   firstNonEmpty(capabilityRef, workflow.Name, workflow.WorkflowID),
-		Risk:          ActionRiskInspect,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorCapabilityInspect, Target: capabilityRef, Payload: payload},
-		RawCommand:    []string{"loom", "capability", "inspect", capabilityRef},
-		RawDetails:    payload,
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if capabilityRef == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This workflow has no registered capability URL."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
-func NewProjectWorkflowCapabilityCallAction(detail projects.ProjectRegistrationDetail, workflow ProjectWorkflowIntent, sourceScreen string) PortalAction {
-	projectRef := projectRef(detail.Project.Project)
-	capabilityRef := strings.TrimSpace(workflow.CapabilityAddress)
-	payload := projectWorkflowPayload(projectRef, workflow)
-	action := PortalAction{
-		ID:           fmt.Sprintf("project.%s.workflow.%s.capability.call", safeActionID(projectRef), safeActionID(firstNonEmpty(capabilityRef, workflow.WorkflowID))),
-		Label:        "Call Workflow Capability",
-		Description:  "Call this workflow through the normal capability router with JSON input.",
-		Domain:       "capabilities",
-		SourceScreen: NormalizeScreen(sourceScreen),
-		TargetKind:   "capability",
-		TargetRef:    capabilityRef,
-		TargetLabel:  firstNonEmpty(capabilityRef, workflow.Name, workflow.WorkflowID),
-		Risk:         ActionRiskSensitive,
-		State:        ActionAvailable,
-		InputFields: []PortalActionField{{
-			Name:        "input_json",
-			Label:       "Input JSON",
-			Kind:        ActionFieldTextareaJSON,
-			Required:    false,
-			Value:       "{}",
-			Placeholder: "{}",
-			Help:        "Minimal JSON input sent to the workflow capability.",
-		}},
-		InputValues:   map[string]string{"input_json": "{}"},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorCapabilityCall, Target: capabilityRef, Payload: payload},
-		RawCommand:    []string{"loom", "capability", "call", capabilityRef, "--input", "{}"},
-		RawDetails:    payload,
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if capabilityRef == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This workflow has no registered capability URL."
-	} else if workflow.RuntimeKind == "" || workflow.RuntimeBindingID == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This workflow has no active runtime binding yet."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
 func NewProjectWorkflowJobsAction(detail projects.ProjectRegistrationDetail, workflow ProjectWorkflowIntent, sourceScreen string) PortalAction {
 	projectRef := projectRef(detail.Project.Project)
 	payload := projectWorkflowPayload(projectRef, workflow)
@@ -1218,40 +1017,6 @@ func newProjectStatusAction(detail projects.ProjectRegistrationDetail, sourceScr
 	return action
 }
 
-func NewRuntimeBindingInspectAction(binding capabilities.RuntimeBindingInspection, sourceScreen string) PortalAction {
-	ref := binding.Binding.RuntimeBindingID
-	payload := map[string]string{
-		"runtime_binding_id": ref,
-		"runtime_kind":       binding.Binding.RuntimeKind,
-		"status":             binding.Binding.Status,
-		"capability":         binding.Endpoint.CompactAddress,
-		"provider":           binding.Provider.CompactAddress,
-	}
-	action := PortalAction{
-		ID:            fmt.Sprintf("capability.runtime_binding.%s.inspect", safeActionID(ref)),
-		Label:         "Inspect Runtime Binding",
-		Description:   "Inspect runtime binding status and implementation kind.",
-		Domain:        "capabilities",
-		SourceScreen:  NormalizeScreen(sourceScreen),
-		TargetKind:    "runtime_binding",
-		TargetRef:     ref,
-		TargetLabel:   firstNonEmpty(binding.Endpoint.CompactAddress, ref),
-		Risk:          ActionRiskInspect,
-		State:         ActionAvailable,
-		InputValues:   map[string]string{},
-		Executor:      PortalActionExecutor{Kind: PortalExecutorRuntimeBindingInspect, Target: ref, Payload: payload},
-		RawCommand:    []string{"loom", "capability", "runtime-binding", "inspect", ref},
-		RawDetails:    payload,
-		RefreshScreen: NormalizeScreen(sourceScreen),
-	}
-	if ref == "" {
-		action.State = ActionDisabled
-		action.DisabledReason = "This runtime binding row does not include a binding ref."
-	}
-	action.ConfirmationPolicy = confirmationPolicyForRisk(action.Risk)
-	return action
-}
-
 func projectPayload(project projects.Project) map[string]string {
 	return map[string]string{
 		"project_id":        project.ProjectID,
@@ -1284,127 +1049,10 @@ func projectWorkflowPayload(projectRef string, workflow ProjectWorkflowIntent) m
 	}
 }
 
-func projectActivationDependencyDisabledReason(detail projects.ProjectRegistrationDetail, facet string) string {
-	facet = strings.ReplaceAll(strings.TrimSpace(facet), "-", "_")
-	if facet != "schedules" && facet != "direct_events" {
-		return ""
-	}
-	if detail.Registration == nil || len(detail.Registration.RegistrationPlan) == 0 {
-		return ""
-	}
-	var plan projectcontracts.ProjectPlan
-	if err := json.Unmarshal(detail.Registration.RegistrationPlan, &plan); err != nil {
-		return ""
-	}
-	report := projectcontracts.ValidationReport{
-		DerivedProviders: plan.DerivedProviders,
-		Scripts:          plan.Scripts,
-		Workflows:        plan.Workflows,
-		Connectors:       plan.Connectors,
-		Modules:          plan.Modules,
-		Schedules:        plan.Schedules,
-		DirectEvents:     plan.DirectEvents,
-	}
-	if facet == "schedules" {
-		for _, schedule := range report.Schedules {
-			if strings.TrimSpace(schedule.ManifestPath) == "" || strings.TrimSpace(schedule.ContractStatus) == "disabled" {
-				continue
-			}
-			if reason := projectTargetDependencyReason(detail, report, "schedule", schedule.Key, schedule.TargetCapability); reason != "" {
-				return reason
-			}
-		}
-		return ""
-	}
-	for _, event := range report.DirectEvents {
-		if strings.TrimSpace(event.ManifestPath) == "" || strings.TrimSpace(event.ContractStatus) == "disabled" {
-			continue
-		}
-		if reason := projectTargetDependencyReason(detail, report, "direct event", event.Key, event.TargetCapability); reason != "" {
-			return reason
-		}
-	}
-	return ""
-}
-
-func projectTargetDependencyReason(detail projects.ProjectRegistrationDetail, report projectcontracts.ValidationReport, kind, key, target string) string {
-	target = strings.TrimSpace(target)
-	if target == "" {
-		return fmt.Sprintf("%s %s has no target capability.", kind, key)
-	}
-	address, err := capabilities.ParseAddress(target)
-	if err != nil {
-		return fmt.Sprintf("%s %s target capability is invalid.", kind, key)
-	}
-	normalized := address.CompactAddress
-	if projectActiveCapabilityURL(detail, normalized) {
-		return ""
-	}
-	localCapabilities := projectcontracts.LocalCapabilitySources(&report)
-	if source := localCapabilities[normalized]; source.Facet != "" {
-		if projectLocalCapabilitySourceActive(detail, source) {
-			return ""
-		}
-		return fmt.Sprintf("%s %s needs %s from the %s facet. Activate %s first or use Activate All.", titleFromToken(kind), key, normalized, source.Facet, source.Facet)
-	}
-	localProviders := projectcontracts.LocalProviderSources(&report)
-	providerAddress := address.ScopePath + "@" + address.ProviderKey
-	if localProviders[providerAddress] != "" {
-		return fmt.Sprintf("%s %s points at project-local provider %s, but that capability is not declared or active.", titleFromToken(kind), key, providerAddress)
-	}
-	return ""
-}
-
-func projectActiveCapabilityURL(detail projects.ProjectRegistrationDetail, target string) bool {
-	target, err := capabilities.NormalizeAddress(target)
-	if err != nil {
-		return false
-	}
-	for _, exposure := range detail.ScriptExposures {
-		if exposure.ActivationStatus != projects.ProjectScriptExposureStatusActive {
-			continue
-		}
-		if normalized, err := capabilities.NormalizeAddress(exposure.CapabilityAddress); err == nil && normalized == target {
-			return true
-		}
-	}
-	for _, workflow := range detail.WorkflowRegistrations {
-		if workflow.ActivationStatus != projects.ProjectWorkflowRegistrationStatusActive {
-			continue
-		}
-		if normalized, err := capabilities.NormalizeAddress(workflow.CapabilityAddress); err == nil && normalized == target {
-			return true
-		}
-	}
-	return false
-}
-
-func projectLocalCapabilitySourceActive(detail projects.ProjectRegistrationDetail, source projectcontracts.LocalCapabilitySource) bool {
-	switch source.Facet {
-	case "scripts":
-		for _, exposure := range detail.ScriptExposures {
-			if exposure.ScriptKey == source.Key && exposure.ActivationStatus == projects.ProjectScriptExposureStatusActive {
-				return true
-			}
-		}
-	case "workflows":
-		for _, workflow := range detail.WorkflowRegistrations {
-			if workflow.WorkflowKey == source.Key && workflow.ActivationStatus == projects.ProjectWorkflowRegistrationStatusActive {
-				return true
-			}
-		}
-	case "connectors":
-		for _, connector := range detail.ConnectorRegistrations {
-			if connector.ConnectorKey == source.Key && connector.ActivationStatus == projects.ProjectConnectorRegistrationStatusActive {
-				return true
-			}
-		}
-	case "modules":
-		for _, module := range detail.ModuleRegistrations {
-			if module.ModuleKey == source.Key && module.ActivationStatus == projects.ProjectModuleRegistrationStatusRegistered {
-				return true
-			}
-		}
+func projectFacetCanActivate(facet string) bool {
+	switch facet {
+	case "", "all", "modules", "services":
+		return true
 	}
 	return false
 }

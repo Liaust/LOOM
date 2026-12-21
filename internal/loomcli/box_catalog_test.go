@@ -106,7 +106,7 @@ func TestBoxCLISelectedCatalogFieldsAndPathJSON(t *testing.T) {
 	if err != nil || resolved.BoxID != "box_company" || resolved.RootRef != "box:box_company" || resolved.RootPath != f.company || resolved.RuntimeStateRoot != filepath.Join(f.data, "boxes", "box_company") || resolved.OwnerNode != "main" {
 		t.Fatalf("selected identity/root/state lost: %+v err=%v", resolved, err)
 	}
-	stdout, stderr, err := executeRootCommand("--socket", socket, "--box", "company", "--json", "box", "path", "--path", f.company)
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--socket", socket, "--box", "company", "--json", "box", "path", "--path", f.company)
 	if err != nil {
 		t.Fatalf("box path: %v %s", err, stderr)
 	}
@@ -134,7 +134,7 @@ func TestBoxCLIInitUnavailableCompanyUsesOneIdentityAndLiveCatalog(t *testing.T)
 			}
 			var id string
 			for attempt := 0; attempt < 2; attempt++ {
-				stdout, stderr, err := executeRootCommand("--socket", socket, "--box", "company", "--json", "box", "init")
+				stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--socket", socket, "--box", "company", "--json", "box", "init")
 				if err != nil {
 					t.Fatalf("init attempt %d: %v stderr=%s stdout=%s", attempt, err, stderr, stdout)
 				}
@@ -180,7 +180,7 @@ func TestBoxCLIInitOfflineLocalCatalogAndDryRun(t *testing.T) {
 		if dryRun {
 			args = append(args, "--dry-run")
 		}
-		stdout, stderr, err := executeRootCommand(args...)
+		stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), args...)
 		if err != nil {
 			t.Fatalf("owning-node offline init: %v %s %s", err, stderr, stdout)
 		}
@@ -203,7 +203,7 @@ func TestBoxCLIRejectsForeignDaemonBeforeInitMutation(t *testing.T) {
 	socket := f.serve(t)
 	for _, extra := range [][]string{nil, {"--path", f.company}} {
 		args := append([]string{"--socket", socket, "--box", "company", "box", "init"}, extra...)
-		if _, _, err := executeRootCommand(args...); err == nil || !strings.Contains(err.Error(), "not local node") {
+		if _, _, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), args...); err == nil || !strings.Contains(err.Error(), "not local node") {
 			t.Fatalf("foreign daemon accepted: %v", err)
 		}
 	}
@@ -219,7 +219,7 @@ func TestBoxCLIRejectsBoundPathMismatchAndUnavailableReads(t *testing.T) {
 	f := newCLIBoxCatalogFixture(t, "root_missing")
 	socket := f.serve(t)
 	for _, test := range []struct{ ref, path string }{{"company", f.personal}, {"personal", f.company}} {
-		_, _, err := executeRootCommand("--socket", socket, "--box", test.ref, "box", "init", "--path", test.path)
+		_, _, err := executeOwnerCommand(ownerTestRoot(newBoxCommand), "--socket", socket, "--box", test.ref, "box", "init", "--path", test.path)
 		if err == nil || !strings.Contains(err.Error(), "explicit path disagrees") {
 			t.Fatalf("bound path mismatch accepted: %v", err)
 		}

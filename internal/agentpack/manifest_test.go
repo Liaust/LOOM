@@ -3,8 +3,6 @@ package agentpack_test
 import (
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -31,59 +29,6 @@ type manifestContract struct {
 		Files []string `yaml:"files"`
 	} `yaml:"templates"`
 	Compatibility map[string]string `yaml:"compatibility"`
-}
-
-func TestManifestDeclaresNarrowArchivistWorkspaceAndSkillSet(t *testing.T) {
-	manifest := loadManifestContract(t)
-	set, ok := manifest.RecommendedSkillSets["archivist"]
-	if !ok {
-		t.Fatal("manifest must declare the archivist recommended skill set")
-	}
-	if len(set.Visibility) != 1 || set.Visibility[0] != "shared_provenance" {
-		t.Fatalf("archivist visibility=%v, want only shared_provenance", set.Visibility)
-	}
-
-	var provenanceSkill *struct {
-		Name       string `yaml:"name"`
-		Path       string `yaml:"path"`
-		Visibility string `yaml:"visibility"`
-	}
-	for index := range manifest.Skills {
-		if manifest.Skills[index].Name == "use-loom-provenance" {
-			provenanceSkill = &manifest.Skills[index]
-			break
-		}
-	}
-	if provenanceSkill == nil || provenanceSkill.Path != "skills/use-loom-provenance" || provenanceSkill.Visibility != "shared_provenance" {
-		t.Fatalf("unexpected provenance skill declaration: %#v", provenanceSkill)
-	}
-
-	wantFiles := []string{
-		"AGENTS.md", "ARCHIVIST.md", "OPERATING-POLICY.md", "WORKFLOW.md", "WORKSPACE-MAP.md",
-		"handoffs/HANDOFF-TEMPLATE.md", "investigations/README.md", "protocols/CANDIDATE-REVIEW.md",
-		"protocols/README.md", "protocols/RETRIEVAL-ROUTING.md", "skills/README.md",
-	}
-	var gotFiles []string
-	for _, template := range manifest.Templates {
-		if template.Name == "archivist" {
-			if template.Path != "templates/archivist" {
-				t.Fatalf("archivist path=%q", template.Path)
-			}
-			gotFiles = append(gotFiles, template.Files...)
-		}
-	}
-	sort.Strings(gotFiles)
-	sort.Strings(wantFiles)
-	if strings.Join(gotFiles, "\n") != strings.Join(wantFiles, "\n") {
-		t.Fatalf("archivist template files=%v, want %v", gotFiles, wantFiles)
-	}
-	for _, relative := range gotFiles {
-		for _, component := range strings.Split(filepath.ToSlash(relative), "/") {
-			if strings.EqualFold(component, "memory") {
-				t.Fatalf("archivist template must not declare private memory: %q", relative)
-			}
-		}
-	}
 }
 
 func loadManifestContract(t *testing.T) manifestContract {
@@ -125,7 +70,7 @@ func TestManifestDeclaresAdaptivePackContract(t *testing.T) {
 	if got := manifest.Skills[len(manifest.Skills)-1].Name; got != "eighth-test-skill" {
 		t.Fatalf("manifest shape rejected arbitrary skill addition: %q", got)
 	}
-	if manifest.Compatibility["project_layout"] == "" || manifest.Compatibility["worktree_authority"] != "native-harness" || manifest.Compatibility["credential_authority"] != "proton-pass" {
+	if manifest.Compatibility["project_layout"] == "" || manifest.Compatibility["worktree_authority"] != "native-harness" || manifest.Compatibility["credential_authority"] != "1password" || manifest.Compatibility["credential_references"] != ".loom/contracts/credentials.yaml" {
 		t.Fatalf("missing compatibility boundaries: %#v", manifest.Compatibility)
 	}
 	if _, legacy := manifest.Harnesses["orca"]; legacy {

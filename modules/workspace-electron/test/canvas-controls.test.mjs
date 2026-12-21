@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {CanvasModel,canvasData,canvasMoveIds,canvasBounds,canvasEdgeGeometry,canvasColor} from '../src/canvas-model.mjs';
+import {CanvasModel,canvasData,canvasMoveIds,canvasSelectionMoveIds,canvasFindNodes,canvasBounds,canvasEdgeGeometry,canvasColor} from '../src/canvas-model.mjs';
 import {canvasPoint,canvasZoomAt,canvasFit,canvasWheelZoom} from '../src/canvas-controls.mjs';
 import {CanvasEditor} from '../renderer/canvas-editor.js';
 
@@ -106,6 +106,7 @@ test('fit frames negative and very large coordinates without changing any model 
 function gestureEditor() {
   const editor = Object.create(CanvasEditor.prototype);
   Object.assign(editor,{model:new CanvasModel(JSON.stringify(fixture())),camera:{x:100,y:50,zoom:.5},editable:true,
+    selectedIds:new Set(),
     cards:new Map(fixture().nodes.map(n => [n.id,{style:{}}])),edgeRecords:[],viewport:{focus(){}},
     board:{style:{}},tools:{querySelector(){return null;}},
     saves:0,renders:0,changed(){this.saves++;},render(){this.renders++;},selection(){},notice(message){throw Error(message);}});
@@ -158,7 +159,148 @@ test('read-only Canvas rejects mutations at public action boundaries',async() =>
   const editor = gestureEditor(), before = editor.model.text(); editor.editable = false;
   editor.addAt('text',1,2,true); await editor.add('text'); editor.selected = 'inside'; editor.removeSelected();
   editor.connect('inside','outside','top','bottom'); await editor.editEdge('edge');
+  editor.arrange('left');
   assert.equal(editor.model.text(),before); assert.equal(editor.saves,0);
+});
+
+test('selection movement deduplicates group contents and records a single validated history step',() => {
+  const source = JSON.stringify(fixture()), model = new CanvasModel(source), ids = ['group','nested','nested-child','outside'];
+  assert.deepEqual([...canvasSelectionMoveIds(model.nodes,ids)],['group','inside','nested','nested-child','outside']);
+  assert.equal(model.moveMany(ids,40,-20),true); assert.equal(model.undoStack.length,1);
+  for (const node of model.nodes) {
+    const initial = fixture().nodes.find(n => n.id === node.id), moved = node.id !== 'partial';
+    assert.equal(node.x,initial.x+(moved ? 40 : 0)); assert.equal(node.y,initial.y-(moved ? 20 : 0));
+  }
+  assert.deepEqual(model.data.custom,fixture().custom); assert.deepEqual(model.data.edges,fixture().edges);
+  const after = model.text(); assert.equal(model.moveMany(ids,0,0),false);
+  assert.throws(() => model.moveMany(ids,1000001,0),/Invalid/); assert.equal(model.text(),after);
+  model.undo(); assert.equal(model.text(),source); model.redo(); assert.equal(model.text(),after);
+});
+
+test('all six alignment commands affect only selected card positions and undo exactly',() => {
+  const nodes = [textNode('a',-100,-80,100,80),textNode('b',200,160,200,120),textNode('untouched',700,700)];
+  const source = ' {"nodes":'+JSON.stringify(nodes)+',"custom":{"keep":1}}\r\n';
+  for (const [mode,coordinate,expected] of [['left','x',[-100,-100]],['center','x',[100,50]],['right','x',[300,200]],
+    ['top','y',[-80,-80]],['middle','y',[60,40]],['bottom','y',[200,160]]]) {
+    const model = new CanvasModel(source);
+    assert.equal(model.align(['a','b'],mode),true); assert.equal(model.undoStack.length,1);
+    assert.deepEqual(model.nodes.slice(0,2).map(n => n[coordinate]),expected);
+    assert.deepEqual(model.nodes[2],nodes[2]); assert.deepEqual(model.data.custom,{keep:1});
+    for (const [i,node] of model.nodes.entries()) assert.equal(node[coordinate === 'x' ? 'y' : 'x'],nodes[i][coordinate === 'x' ? 'y' : 'x']);
+    assert.equal(model.align(['a','b'],mode),false); model.undo(); assert.equal(model.text(),source);
+  }
+  const model = new CanvasModel(source); assert.equal(model.align(['a'],'left'),false);
+  assert.throws(() => model.align(['a','b'],'diagonal'),/alignment/); assert.equal(model.text(),source);
+});
+
+test('aligning a group preserves contained offsets even when its children are also selected',() => {
+  const model = new CanvasModel(JSON.stringify(fixture())), source = model.text();
+  assert.equal(model.align(['group','inside','nested','nested-child'],'right'),false);
+  assert.equal(model.align(['group','inside','nested-child','outside'],'right'),true);
+  for (const id of ['group','inside','nested','nested-child']) {
+    const initial = fixture().nodes.find(n => n.id === id), next = model.nodes.find(n => n.id === id);
+    assert.equal(next.x,initial.x+700); assert.equal(next.y,initial.y);
+  }
+  assert.deepEqual(model.nodes.find(n => n.id === 'partial'),fixture().nodes.find(n => n.id === 'partial'));
+  assert.equal(model.undoStack.length,1); model.undo(); assert.equal(model.text(),source);
+});
+
+test('ambiguous overlapping group alignment refuses without moving a shared card',() => {
+  const model = new CanvasModel(JSON.stringify({nodes:[
+    {id:'a',type:'group',x:0,y:0,width:200,height:200},
+    {id:'b',type:'group',x:100,y:100,width:200,height:200},textNode('shared',110,110,50,50),
+  ]})), source = model.text();
+  assert.throws(() => model.align(['a','b'],'left'),/overlap/);
+  assert.equal(model.text(),source); assert.equal(model.undoStack.length,0);
+  assert.equal(model.moveMany(['a','b'],30,30),true);
+  assert.equal(model.nodes.find(n => n.id === 'shared').x,140);
+});
+
+test('batch removal is explicit, removes incident edges only and is one reversible operation',() => {
+  const model = new CanvasModel(JSON.stringify(fixture())), source = model.text();
+  assert.equal(model.removeMany(['group','outside']),true); assert.equal(model.undoStack.length,1);
+  assert.equal(model.nodes.length,4); assert.ok(model.nodes.some(n => n.id === 'inside')); assert.deepEqual(model.data.edges,[]);
+  model.undo(); assert.equal(model.text(),source);
+  assert.equal(model.removeMany(['missing']),false); assert.equal(model.text(),source);
+});
+
+test('card search uses loaded text, group labels, file subpaths, URLs and stable IDs only',() => {
+  const nodes = [...fixture().nodes,
+    {id:'file',type:'file',x:0,y:0,width:100,height:80,file:'Notes/Research.md',subpath:'#Methods'},
+    {id:'link',type:'link',x:0,y:0,width:100,height:80,url:'https://example.test/source'},
+  ];
+  for (const [query,ids] of [[' RESEARCH ',['file']],['methods',['file']],['EXAMPLE.TEST',['link']],['group',['group']],
+    ['nested-child',['nested-child']],['#physics',['inside','nested-child','partial','outside']],['not loaded',[]]])
+    assert.deepEqual(canvasFindNodes(nodes,query).map(n => n.id),ids);
+  assert.equal(canvasFindNodes(nodes,'').length,nodes.length);
+});
+
+test('shift-card selection toggles membership without following links or collapsing the move set',() => {
+  const editor = gestureEditor(), target = {closest:() => null}; let prevented = 0;
+  const event = {button:0,target,shiftKey:false,preventDefault(){prevented++;},stopPropagation(){}};
+  editor.cardPointerDown('inside',event); editor.cardPointerDown('outside',{...event,shiftKey:true});
+  assert.deepEqual([...editor.selectedIds],['inside','outside']); assert.equal(editor.selected,null);
+  editor.cardClick(event); assert.equal(prevented,2);
+  editor.cardPointerDown('inside',event); assert.equal(editor.selectedIds.size,2);
+  editor.startGesture(editor.model.nodes.find(n => n.id === 'inside'),'move');
+  editor.previewGesture({dx:10,dy:-10}); editor.flush();
+  assert.equal(editor.model.nodes.find(n => n.id === 'inside').x,-230);
+  assert.equal(editor.model.nodes.find(n => n.id === 'outside').x,920); assert.equal(editor.model.undoStack.length,1);
+  editor.cardPointerDown('inside',{...event,shiftKey:true}); assert.equal(editor.selected,'outside');
+  editor.selectCard('inside'); assert.deepEqual([...editor.selectedIds],['inside']);
+});
+
+test('selection fitting and find navigation change the camera, not the source or history',() => {
+  const editor = gestureEditor(), source = editor.model.text();
+  Object.assign(editor.viewport,{clientWidth:800,clientHeight:500}); editor.toggleFind = open => {editor.findOpen = open;};
+  editor.selectNodes(['inside','nested-child']); editor.fitSelection();
+  assert.deepEqual(editor.camera,canvasFit(canvasBounds(editor.model.nodes.filter(n => editor.selectedIds.has(n.id))),800,500));
+  editor.findCard('outside'); assert.equal(editor.selected,'outside'); assert.equal(editor.findOpen,false);
+  assert.deepEqual(editor.camera,canvasFit(canvasBounds([editor.model.nodes.find(n => n.id === 'outside')]),800,500));
+  assert.equal(editor.model.text(),source); assert.equal(editor.saves,0); assert.equal(editor.model.undoStack.length,0);
+  editor.findCard('missing'); assert.equal(editor.selected,'outside');
+});
+
+test('Canvas navigation shortcuts work read-only and do not consume text input commands',() => {
+  const editor = gestureEditor(); editor.editable = false; let fit = 0,selectionFit = 0,find = 0,prevented = 0;
+  editor.fit = () => fit++; editor.fitSelection = () => selectionFit++; editor.toggleFind = () => find++;
+  const key = extra => ({key:'a',target:{closest:() => null},preventDefault(){prevented++;},...extra});
+  editor.keydown(key({ctrlKey:true})); assert.equal(editor.selectedIds.size,6);
+  editor.keydown(key({key:'!',code:'Digit1',shiftKey:true})); assert.equal(fit,1);
+  editor.keydown(key({key:'@',code:'Digit2',shiftKey:true})); assert.equal(selectionFit,1);
+  editor.keydown(key({key:'f',metaKey:true})); assert.equal(find,1);
+  editor.keydown(key({ctrlKey:true,target:{closest:() => true}})); assert.equal(prevented,4);
+  editor.keydown(key({key:'Delete'})); assert.equal(editor.model.nodes.length,6); assert.equal(editor.saves,0);
+});
+
+test('context tools track multiple cards, a single text card and a selected connection',() => {
+  const editor = gestureEditor(), buttons = new Map();
+  const button = selector => {if (!buttons.has(selector)) buttons.set(selector,{dataset:{},setAttribute(){}}); return buttons.get(selector);};
+  editor.dom = {querySelector:button}; editor.selectionTools = {querySelector:button};
+  editor.selectNodes(['inside','outside']); editor.controls();
+  assert.equal(editor.selectionTools.hidden,false); assert.equal(button('[aria-label="Align left"]').disabled,false);
+  assert.equal(button('[aria-label="Connect selected card"]').hidden,true);
+  assert.equal(button('.canvas-selection-count').textContent,'2 cards');
+  editor.selectNodes(['inside']); editor.controls();
+  assert.equal(button('[aria-label="Align left"]').hidden,true); assert.equal(button('[aria-label="Edit selected text card"]').hidden,false);
+  editor.selected = null; editor.selectedEdge = 'edge'; editor.controls();
+  assert.equal(button('[aria-label="Edit connection label"]').disabled,false); assert.equal(button('[aria-label="Zoom to selection"]').disabled,true);
+  editor.editable = false; editor.controls(); assert.equal(button('[aria-label="Edit connection label"]').disabled,true);
+  editor.selectedEdge = null; editor.controls(); assert.equal(editor.selectionTools.hidden,true);
+});
+
+test('file picking uses only the parent callback, supports cancellation and refuses a stale Canvas',async() => {
+  const editor = gestureEditor(); Object.assign(editor.viewport,{clientWidth:800,clientHeight:500});
+  editor.form = () => {throw Error('Unexpected fallback form');}; editor.pickFile = async() => 'Notes/Chosen.md';
+  await editor.add('file'); assert.equal(editor.model.nodes.at(-1).file,'Notes/Chosen.md'); assert.equal(editor.saves,1);
+  editor.pickFile = async() => null; await editor.add('file'); assert.equal(editor.saves,1);
+  editor.pickFile = async() => ({path:'invalid'}); await assert.rejects(editor.add('file'),/source-relative/);
+  let finish,notice; editor.notice = message => {notice = message;};
+  editor.pickFile = () => new Promise(resolve => {finish = resolve;}); const pending = editor.add('file');
+  editor.model = new CanvasModel('{}'); finish('Notes/Do-not-add.md'); await pending;
+  assert.equal(editor.model.nodes.length,0); assert.match(notice,/changed/);
+  editor.pickFile = null; editor.form = async() => ({value:'Notes/Manual.md'});
+  await editor.add('file'); assert.equal(editor.model.nodes.at(-1).file,'Notes/Manual.md');
 });
 
 test('double-click only creates a text card on empty space at the pointer world coordinate',() => {

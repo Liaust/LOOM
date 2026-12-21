@@ -28,6 +28,10 @@ func TestCloudProtectionUploadProjectionBoundedAndNotRestore(t *testing.T) {
 		t.Fatal("unsafe evidence rendered")
 	}
 	operation.Status = OperationFailed
+	operation.ResultJSON = json.RawMessage(`{"committed":true,"code":"openclaw_recovery_incomplete","archive_ref":"saved"}`)
+	if receipt := cloudUploadEvidence(operation); receipt.FailureCode != "openclaw_recovery_incomplete" || receipt.Result != OperationFailed || receipt.ArchiveRef != "saved" {
+		t.Fatal("committed archive missing OpenClaw was not exposed as incomplete")
+	}
 	operation.ResultJSON = json.RawMessage(`{"status":"succeeded","archive_class":"invented"}`)
 	projection = cloudUploadEvidence(operation)
 	if projection.Result != OperationFailed || projection.ArchiveClass != "unknown" {
@@ -271,134 +275,10 @@ func TestBackupOperationMatchesRefUsesRecordedBackupDirectory(t *testing.T) {
 	}
 }
 
-func TestDBStatusApplyRunSummary(t *testing.T) {
-	status := DBStatus{Status: "unknown", MigrationStatus: "unknown"}
-	status.applyRunSummary(json.RawMessage(`{"status":"ok","migration_status":"ok","current_version":18,"latest_version":18,"pending":0}`))
-	if status.Status != "ok" {
-		t.Fatalf("status = %q, want ok", status.Status)
-	}
-	if status.MigrationStatus != "ok" {
-		t.Fatalf("migration status = %q, want ok", status.MigrationStatus)
-	}
-	if status.CurrentVersion != 18 || status.LatestVersion != 18 {
-		t.Fatalf("versions = %d/%d, want 18/18", status.CurrentVersion, status.LatestVersion)
-	}
-}
-
-func TestDatabaseRetentionPlansSeparateCandidatesAndAuditExclusions(t *testing.T) {
-	tables := []DatabaseTable{
-		{QualifiedName: "events.events", Rows: 1000, TotalBytes: 10_000, RetentionRole: databaseRetentionRole("events.events")},
-		{QualifiedName: "workers.worker_runs", Rows: 200, TotalBytes: 20_000, RetentionRole: databaseRetentionRole("workers.worker_runs")},
-		{QualifiedName: "maintenance.operations", Rows: 10, TotalBytes: 1_000, RetentionRole: databaseRetentionRole("maintenance.operations")},
-	}
-	candidates := map[string]int64{
-		"events.events":       100,
-		"workers.worker_runs": 20,
-	}
-	plans := databaseRetentionPlans(tables, candidates)
-	eventsPlan := retentionPlanByTable(plans, "events.events")
-	if eventsPlan.CandidateClass != "routine_success_events" || eventsPlan.CandidateRows != 100 || eventsPlan.EstimatedBytes != 1000 || !eventsPlan.CompactableLater {
-		t.Fatalf("unexpected events retention plan: %#v", eventsPlan)
-	}
-	workerPlan := retentionPlanByTable(plans, "workers.worker_runs")
-	if workerPlan.CandidateRows != 20 || workerPlan.CompactableLater {
-		t.Fatalf("worker runs should be rollup-only until reference safety is proven: %#v", workerPlan)
-	}
-	maintenancePlan := retentionPlanByTable(plans, "maintenance.operations")
-	if maintenancePlan.CandidateRows != 0 || maintenancePlan.CompactableLater || maintenancePlan.FutureAction != "no destructive retention action planned" {
-		t.Fatalf("maintenance operations should stay audit evidence: %#v", maintenancePlan)
-	}
-	exclusions := databaseAuditCriticalExclusions()
-	if len(exclusions) == 0 || exclusions[0].Table == "" || exclusions[0].Rule == "" {
-		t.Fatalf("audit exclusions missing: %#v", exclusions)
-	}
-}
-
-func TestDatabaseTableWarningsPointToRetentionDryRun(t *testing.T) {
-	warnings := databaseTableWarnings([]DatabaseTable{
-		{QualifiedName: "events.events", TotalBytes: 6 << 30, Pressure: databasePressure(6 << 30)},
-		{QualifiedName: "workers.worker_runs", TotalBytes: 2 << 30, Pressure: databasePressure(2 << 30)},
-	})
-	if len(warnings) != 2 {
-		t.Fatalf("warnings = %#v", warnings)
-	}
-	for _, warning := range warnings {
-		if !strings.Contains(warning, "loom maintenance retention dry-run --json") {
-			t.Fatalf("warning should point to retention dry-run: %q", warning)
-		}
-	}
-}
-
-func TestValidateDatabaseRetentionApplyAllowsOnlyReviewedClasses(t *testing.T) {
-	plans := []DatabaseRetentionPlan{
-		{Table: "events.events", CandidateClass: "routine_success_events", CandidateRows: 10},
-		{Table: "workers.worker_leases", CandidateClass: "settled_worker_leases", CandidateRows: 5},
-		{Table: "workers.worker_runs", CandidateClass: "routine_succeeded_non_manual_runs", CandidateRows: 3},
-		{Table: "maintenance.operations", CandidateClass: "none_audit_evidence", CandidateRows: 0},
-	}
-	if err := validateDatabaseRetentionApply(plans); err != nil {
-		t.Fatalf("validateDatabaseRetentionApply returned error: %v", err)
-	}
-	if err := validateDatabaseRetentionApply([]DatabaseRetentionPlan{
-		{Table: "unknown.table", CandidateClass: "routine", CandidateRows: 1},
-	}); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("unknown table error = %v, want ErrInvalid", err)
-	}
-	if err := validateDatabaseRetentionApply([]DatabaseRetentionPlan{
-		{Table: "events.events", CandidateClass: "audit_events", CandidateRows: 1},
-	}); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("wrong event class error = %v, want ErrInvalid", err)
-	}
-}
-
-func TestDatabaseRetentionApplyWarningsCallOutPreservedTables(t *testing.T) {
-	warnings := databaseRetentionApplyWarnings([]DatabaseRetentionPlan{
-		{Table: "workers.worker_runs", CandidateRows: 4},
-		{Table: "workers.worker_controls", CandidateRows: 2},
-	})
-	joined := strings.Join(warnings, "\n")
-	for _, want := range []string{"worker-run deletion remains disabled", "control deletion remains disabled", "audit/security events", "manual actions"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("warnings missing %q:\n%s", want, joined)
-		}
-	}
-}
-
-func TestDatabaseCompactionLimitsAreBoundedAndTableScoped(t *testing.T) {
-	limits, warnings := databaseCompactionLimits(DatabaseCompactInput{
-		MaxRowsPerBatch: maxDBCompactMaxRowsPerBatch + 1,
-		MaxTotalRows:    maxDBCompactMaxTotalRows + 1,
-	}, []DatabaseRetentionPlan{
-		{Table: "events.events", CandidateRows: maxDBCompactMaxTotalRows + 1000},
-		{Table: "workers.worker_leases", CandidateRows: 0},
-		{Table: "workers.worker_controls", CandidateRows: 20},
-	})
-	if limits.MaxRowsPerBatch != maxDBCompactMaxRowsPerBatch {
-		t.Fatalf("max rows per batch = %d, want cap %d", limits.MaxRowsPerBatch, maxDBCompactMaxRowsPerBatch)
-	}
-	if limits.MaxTotalRows != maxDBCompactMaxTotalRows {
-		t.Fatalf("max total rows = %d, want cap %d", limits.MaxTotalRows, maxDBCompactMaxTotalRows)
-	}
-	if limits.RowLimits["events.events"] != maxDBCompactMaxTotalRows {
-		t.Fatalf("events row limit = %d, want capped total %d", limits.RowLimits["events.events"], maxDBCompactMaxTotalRows)
-	}
-	if limits.RowLimits["workers.worker_leases"] != 0 {
-		t.Fatalf("zero-candidate leases row limit = %d, want 0", limits.RowLimits["workers.worker_leases"])
-	}
-	if _, ok := limits.RowLimits["workers.worker_controls"]; ok {
-		t.Fatalf("worker controls should not be in destructive row limits: %#v", limits.RowLimits)
-	}
-	joined := strings.Join(warnings, "\n")
-	for _, want := range []string{"max_rows_per_batch", "max_total_rows"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("warnings missing %q: %#v", want, warnings)
-		}
-	}
-}
-
 func TestDatabaseCompactPlanHashRejectsTampering(t *testing.T) {
 	plan := DatabaseCompactResult{
-		Status:            "planned",
+		Status:            "dry_run",
+		PlanVersion:       databaseCompactPlanVersion,
 		DryRun:            true,
 		RecentSuccessDays: 14,
 		CutoffAt:          time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC),
@@ -436,26 +316,4 @@ func TestDatabaseCompactPlanHashRejectsTampering(t *testing.T) {
 	if _, _, err := decodeDatabaseCompactPlan(tampered); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("tampered plan error = %v, want ErrInvalid", err)
 	}
-}
-
-func TestDatabaseCandidateDriftReportsAddedChangedAndMissing(t *testing.T) {
-	drift := databaseCandidateDrift(
-		map[string]int64{"events.events": 10, "workers.worker_leases": 5, "workers.worker_runs": 2},
-		map[string]int64{"events.events": 13, "workers.worker_leases": 5, "workers.worker_controls": 1},
-	)
-	if drift["events.events"] != 3 || drift["workers.worker_runs"] != -2 || drift["workers.worker_controls"] != 1 {
-		t.Fatalf("unexpected drift: %#v", drift)
-	}
-	if got := databaseCandidateDrift(map[string]int64{"events.events": 10}, map[string]int64{"events.events": 10}); got != nil {
-		t.Fatalf("unchanged candidates drift = %#v, want nil", got)
-	}
-}
-
-func retentionPlanByTable(plans []DatabaseRetentionPlan, table string) DatabaseRetentionPlan {
-	for _, plan := range plans {
-		if plan.Table == table {
-			return plan
-		}
-	}
-	return DatabaseRetentionPlan{}
 }

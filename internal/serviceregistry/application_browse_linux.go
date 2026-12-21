@@ -14,6 +14,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Inspect the held descriptor. Mount IDs also distinguish same-device bind
+// mounts and are only compared inside this read and mount namespace.
+func applicationBrowseMountID(fd int) (uint64, error) {
+	var st unix.Statx_t
+	if unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID, &st) != nil || st.Mask&unix.STATX_MNT_ID == 0 {
+		return 0, applicationError("browse.mount_identity_unavailable")
+	}
+	return st.Mnt_id, nil
+}
+
 func (c ApplicationHelperClient) Browse(ctx context.Context, q ApplicationBrowseRequest) (ApplicationBrowseReceipt, error) {
 	x, e := c.exchange(ctx, ApplicationHelperEnvelope{Browse: &q})
 	if x.Browse == nil {

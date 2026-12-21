@@ -146,8 +146,8 @@ func readWorkspacePathProject(ctx context.Context, tx *sql.Tx, id string) (works
 		return p, workspacePathHold("projects.project_contract_registrations", id, "", "current_registration_unavailable")
 	}
 	r.ProjectID, r.Contract, r.RegistrationPlan = p.ID, contract, plan
-	if p.ID != id || p.Status != "active" || p.NodeKey != "main" || r.RegistrationStatus != "registered" || r.RegistrationRevision < 1 || !workspacePathExactAbsolute(r.ProjectRoot) {
-		return p, workspacePathHold("projects.project_contract_registrations", id, r.ProjectRoot, "active_Main_registration_required")
+	if p.ID != id || p.Status == "archived" || p.NodeKey != "main" || r.RegistrationStatus != "registered" || r.RegistrationRevision < 1 || !workspacePathExactAbsolute(r.ProjectRoot) {
+		return p, workspacePathHold("projects.project_contract_registrations", id, r.ProjectRoot, "current_Main_registration_required")
 	}
 	return p, nil
 }

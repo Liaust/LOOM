@@ -59,6 +59,31 @@ type ProjectOverview struct {
 	Complete        bool                  `json:"complete"`
 }
 
+// Inventory is the current project list. Legacy registry fields are retained
+// by the historical readers, outside this location-neutral view.
+func (p ProjectOverview) Inventory() any {
+	type item struct {
+		ProjectID      string    `json:"project_id"`
+		ProjectScopeID string    `json:"project_scope_id"`
+		Name           string    `json:"name"`
+		Slug           string    `json:"slug"`
+		Description    string    `json:"description"`
+		UpdatedAt      time.Time `json:"updated_at"`
+	}
+	items := make([]item, 0, len(p.Items))
+	for _, v := range p.Items {
+		items = append(items, item{v.ProjectID, v.ProjectScopeID, v.Name, v.Slug, v.Description, v.UpdatedAt})
+	}
+	return struct {
+		ObservedAt    time.Time `json:"observed_at"`
+		Total         int64     `json:"total"`
+		FilteredTotal int64     `json:"filtered_total"`
+		Items         []item    `json:"items"`
+		NextCursor    string    `json:"next_cursor"`
+		Complete      bool      `json:"complete"`
+	}{p.ObservedAt, p.Total, p.FilteredTotal, items, p.NextCursor, p.Complete}
+}
+
 type projectOverviewCursor struct {
 	SelectionDigest string    `json:"selection_digest,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at"`

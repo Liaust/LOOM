@@ -14,7 +14,7 @@ func TestApplicationSourcePolicyPreservesExistingPreparedGrant(t *testing.T) {
 	policy.Provisioning.ProjectRoot = "/srv/loom/box/Projects"
 	policy.Provisioning.RuntimeCredentialRoot = "/var/lib/loom-project-application-credentials"
 	policy.Provisioning.RuntimeCredentialImportRoots = []string{"/private/oauth"}
-	policy.Provisioning.Network = &ApplicationNetworkPolicy{Profiles: []ApplicationNetworkProfile{ApplicationNetworkLoopback, ApplicationNetworkOutboundHTTPS}, Resolvers: []string{"10.82.0.1"}}
+	policy.Provisioning.Network = &ApplicationNetworkPolicy{Profiles: []ApplicationNetworkProfile{ApplicationNetworkLoopback, ApplicationNetworkOutboundHTTPS}, Resolvers: []string{"10.99.0.53"}}
 	after, err := policy.deriveGrant(request)
 	if err != nil || before.Revision != after.Revision || applicationSHA(before.Grant) != applicationSHA(after.Grant) {
 		t.Fatalf("legacy grant drifted: %s / %s / %v", before.Revision, after.Revision, err)

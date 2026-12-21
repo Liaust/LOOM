@@ -2,7 +2,7 @@ package workers
 
 import (
 	"context"
-	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -50,6 +50,11 @@ func (s Supervisor) runLoop(ctx context.Context, req requestctx.Context, lane st
 	}
 	probes := map[string]time.Time{}
 	kinds := map[string]string{}
+	// A busy row can have no natural deadline. Keep only the dirty kinds,
+	// recheck durable readiness after a delay and cap retries at the safety interval.
+	retry := map[string]bool{}
+	var retryAt time.Time
+	delay := min(time.Second, interval)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for ctx.Err() == nil {
@@ -61,6 +66,9 @@ func (s Supervisor) runLoop(ctx context.Context, req requestctx.Context, lane st
 		if err != nil {
 			next = time.Now().Add(interval)
 		}
+		if len(retry) > 0 && retryAt.Before(next) {
+			next = retryAt
+		}
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
@@ -68,21 +76,37 @@ func (s Supervisor) runLoop(ctx context.Context, req requestctx.Context, lane st
 			}
 		}
 		timer.Reset(max(0, time.Until(next)))
+		var hints map[string]bool
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+			if len(retry) == 0 || time.Now().Before(retryAt) {
+				continue
+			}
+			hints, retry = retry, map[string]bool{}
 		case <-s.Wakes.channel(lane):
-			hints := s.Wakes.take(lane)
-			invalidateWorkerProbes(probes, kinds, hints)
-			if err := s.Service.refreshQueueWakeDeadlines(ctx, hints, time.Now().UTC(), lane); err != nil && s.Logger != nil {
-				s.Logger.Warn("queue wake recheck failed; deadline fallback active", "component", "workers")
+			hints = s.Wakes.take(lane)
+		}
+		invalidateWorkerProbes(probes, kinds, hints)
+		missed, err := s.Service.refreshQueueWakeDeadlines(ctx, hints, time.Now().UTC(), lane)
+		if err != nil && s.Logger != nil {
+			s.Logger.Warn("queue wake recheck failed; retry pending", "component", "workers")
+		}
+		for kind := range retry {
+			if hints[kind] || hints["*"] {
+				delete(retry, kind)
 			}
-			if (lane == "control" || lane == "") && (hints[KindAutomationScheduler] || hints["*"]) {
-				if err := s.Service.refreshSchedulerWakeDeadline(ctx, time.Now().UTC()); err != nil && s.Logger != nil {
-					s.Logger.Warn("scheduler wake recheck failed; deadline fallback active", "component", "workers", "error", err.Error())
-				}
-			}
+		}
+		if len(missed) > 0 && len(retry) == 0 {
+			retryAt = time.Now().Add(delay)
+			delay = min(2*delay, interval)
+		}
+		for kind := range missed {
+			retry[kind] = true
+		}
+		if len(retry) == 0 {
+			delay = min(time.Second, interval)
 		}
 	}
 }
@@ -123,7 +147,7 @@ func (s Supervisor) runDueWithReadinessKinds(ctx context.Context, req requestctx
 			excluded = append(excluded, id)
 		}
 	}
-	workers, err := s.Service.listDueWorkersExcluding(ctx, now, 50, lane, excluded)
+	workers, err := s.Service.listDueWorkersExcluding(ctx, now, 50, lane, excluded, s.Service.registeredKinds())
 	if err != nil {
 		return SupervisorResult{}, err
 	}
@@ -145,6 +169,9 @@ func (s Supervisor) runDueWithReadinessKinds(ctx context.Context, req requestctx
 			continue
 		}
 		if !policy.Due(now, worker.NextRunAfter) {
+			// A stale/legacy selector must not turn an ineligible row into a
+			// millisecond deadline loop. Committed hints invalidate this probe.
+			probes[worker.WorkerInstanceID] = now.Add(safety)
 			result.Skipped++
 			continue
 		}
@@ -216,7 +243,7 @@ func supervisorTickIdempotencyKey(worker WorkerInstance, policy TickPolicy, now 
 	if policy.Mode == TickModeDailyLocal && worker.NextRunAfter != nil {
 		return fmt.Sprintf("worker_tick_%s_daily_%d", worker.WorkerInstanceID, worker.NextRunAfter.UTC().Unix())
 	}
-	if (worker.WorkerKind == KindAutomationScheduler || queueWakeKind(worker.WorkerKind)) && policy.Mode == TickModeInterval && worker.NextRunAfter != nil {
+	if queueWakeKind(worker.WorkerKind) && policy.Mode == TickModeInterval && worker.NextRunAfter != nil {
 		return fmt.Sprintf("worker_tick_%s_scheduler_%s", worker.WorkerInstanceID, worker.NextRunAfter.UTC().Format(time.RFC3339Nano))
 	}
 	interval := policy.IntervalSeconds
@@ -229,19 +256,21 @@ func supervisorTickIdempotencyKey(worker WorkerInstance, policy TickPolicy, now 
 
 func queueWakeKind(kind string) bool {
 	switch kind {
-	case KindJobRunner, KindApplicationBuilder, KindKnowledgeIndexer, KindKnowledgeHeavy, KindAutomationDispatcher:
+	case KindKnowledgeIndexer, KindKnowledgeHeavy:
 		return true
 	}
 	return false
 }
 
 // Recompute an idle deadline from durable queue readiness, never from the hint
-// alone. Locking the instance also serializes this with policy changes/claims.
-func (s Service) refreshQueueWakeDeadlines(ctx context.Context, hints map[string]bool, now time.Time, lane string) error {
+// alone. Apply the result only while the selected instance state still holds.
+func (s Service) refreshQueueWakeDeadlines(ctx context.Context, hints map[string]bool, now time.Time, lane string) (map[string]bool, error) {
 	if s.Registry == nil {
-		return nil
+		return nil, nil
 	}
-	for _, kind := range []string{KindJobRunner, KindApplicationBuilder, KindKnowledgeIndexer, KindKnowledgeHeavy, KindAutomationDispatcher} {
+	retry := map[string]bool{}
+	var failures error
+	for _, kind := range []string{KindKnowledgeIndexer, KindKnowledgeHeavy} {
 		if lane != "" && workerLane(kind) != lane {
 			continue
 		}
@@ -256,48 +285,56 @@ func (s Service) refreshQueueWakeDeadlines(ctx context.Context, hints map[string
 		if !ok {
 			continue
 		}
-		if err := s.refreshQueueKindDeadline(ctx, kind, readyRuntime, now); err != nil {
-			return err
+		lost, err := s.refreshQueueKindDeadline(ctx, kind, readyRuntime, now)
+		if lost || err != nil {
+			retry[kind] = true
+			failures = errors.Join(failures, err)
 		}
 	}
-	return nil
+	return retry, failures
 }
 
-func (s Service) refreshQueueKindDeadline(ctx context.Context, kind string, runtime AutomaticReadiness, now time.Time) error {
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, workerInstanceSelectSQL()+`
+func (s Service) refreshQueueKindDeadline(ctx context.Context, kind string, runtime AutomaticReadiness, now time.Time) (bool, error) {
+	// Keep due workers and retry cooldowns out of the bounded candidate page.
+	rows, err := s.DB.QueryContext(ctx, workerInstanceSelectSQL()+`
 		WHERE worker_kind=$1 AND locality=$2 AND enabled AND NOT paused
 		AND lifecycle_status IN ('registered','active','degraded','failed')
 		AND current_run_id IS NULL AND tick_policy_json->>'mode'='interval'
-		ORDER BY worker_key LIMIT 50 FOR UPDATE SKIP LOCKED`, kind, LocalityMainOwned)
+		AND ((next_run_after > $3 AND consecutive_failures=0) OR
+		     (next_run_after IS NULL AND (tick_policy_json->>'run_on_startup') IS DISTINCT FROM 'true'))
+		ORDER BY worker_key LIMIT 50`, kind, LocalityMainOwned, now.UTC())
 	if err != nil {
-		return err
+		return false, err
 	}
 	var instances []WorkerInstance
 	for rows.Next() {
 		instance, err := scanWorkerInstance(rows)
 		if err != nil {
 			rows.Close()
-			return err
+			return false, err
 		}
 		instances = append(instances, instance)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return err
+		return false, err
 	}
+
+	type deadlineAdvance struct {
+		instance WorkerInstance
+		deadline time.Time
+	}
+	var advances []deadlineAdvance
+	// Readiness may query the same pool. Release the selection connection
+	// before probing and only open a write transaction for actual advances.
 	for _, instance := range instances {
 		if !queueWakeEligible(instance, now) {
 			continue
 		}
 		ready, next, err := runtime.AutomaticReady(ctx, instance, now)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if ready {
 			next = &now
@@ -312,11 +349,49 @@ func (s Service) refreshQueueKindDeadline(ctx context.Context, kind string, runt
 		if instance.NextRunAfter != nil && !deadline.Before(*instance.NextRunAfter) {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE workers.worker_instances SET next_run_after=$2,updated_at=now() WHERE worker_instance_id=$1`, instance.WorkerInstanceID, deadline); err != nil {
-			return err
-		}
+		advances = append(advances, deadlineAdvance{instance, deadline})
 	}
-	return tx.Commit()
+	if len(advances) == 0 {
+		return false, nil
+	}
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	retry := false
+	for _, advance := range advances {
+		instance := advance.instance
+		// Skip a busy or changed row. Check the original policy, routing,
+		// occurrence and backoff as well as the row's update timestamp.
+		result, err := tx.ExecContext(ctx, `
+			UPDATE workers.worker_instances SET next_run_after=$2, updated_at=now()
+			WHERE worker_instance_id=(
+				SELECT worker_instance_id FROM workers.worker_instances
+				WHERE worker_instance_id=$1 AND updated_at=$3
+					AND next_run_after IS NOT DISTINCT FROM $4
+					AND backoff_until IS NOT DISTINCT FROM $5
+					AND last_run_id IS NOT DISTINCT FROM $6
+					AND enabled AND NOT paused AND current_run_id IS NULL
+					AND (worker_kind, locality, lifecycle_status, owner_node_id, COALESCE(host_node_id,''),
+					     consecutive_failures, tick_policy_json, config_json) =
+					    ($7, $8, $9, $10, $11, $12, $13::jsonb, $14::jsonb)
+				FOR UPDATE SKIP LOCKED
+			)`, instance.WorkerInstanceID, advance.deadline, instance.UpdatedAt,
+			instance.NextRunAfter, instance.BackoffUntil, instance.LastRunID,
+			instance.WorkerKind, instance.Locality, instance.LifecycleStatus, instance.OwnerNodeID, instance.HostNodeID,
+			instance.ConsecutiveFails, string(instance.TickPolicyJSON), string(instance.ConfigJSON))
+		if err != nil {
+			return false, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		retry = retry || count == 0
+	}
+	return retry, tx.Commit()
 }
 
 func queueWakeEligible(instance WorkerInstance, now time.Time) bool {
@@ -330,105 +405,9 @@ func queueWakeEligible(instance WorkerInstance, now time.Time) bool {
 	default:
 		return false
 	}
+	// The lane's due pass will check readiness before attempting this worker.
+	if policy.Due(now, instance.NextRunAfter) {
+		return false
+	}
 	return !(instance.ConsecutiveFails > 0 && instance.NextRunAfter != nil && instance.NextRunAfter.After(now))
-}
-
-// A schedule-owner hint requests discovery, not execution of a schedule. Move
-// only the scheduler's worker deadline; RunOnce still locks and checks policy.
-func (s Service) refreshSchedulerWakeDeadline(ctx context.Context, now time.Time) error {
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := refreshSchedulerWakeDeadlineTx(ctx, tx, s.Registry, now); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// This optional hook is deliberately used only for automation_scheduler.
-type schedulerWakeRuntime interface {
-	NextSchedulerWakeDeadline(context.Context, *sql.Tx, WorkerInstance, time.Time) (*time.Time, error)
-}
-
-func refreshSchedulerWakeDeadlineTx(ctx context.Context, tx *sql.Tx, registry *Registry, now time.Time) error {
-	if registry == nil {
-		return nil
-	}
-	runtime, ok := registry.Get(KindAutomationScheduler)
-	if !ok {
-		return nil
-	}
-	deadlineRuntime, ok := runtime.(schedulerWakeRuntime)
-	if !ok {
-		return nil
-	}
-	rows, err := tx.QueryContext(ctx, workerInstanceSelectSQL()+`
-		WHERE worker_kind = $1 AND locality = $2 AND enabled AND NOT paused
-		  AND lifecycle_status IN ('registered','active','degraded','failed')
-		  AND current_run_id IS NULL AND tick_policy_json->>'mode' = $3
-		ORDER BY worker_key LIMIT 50 FOR UPDATE SKIP LOCKED
-	`, KindAutomationScheduler, LocalityMainOwned, TickModeInterval)
-	if err != nil {
-		return err
-	}
-	var instances []WorkerInstance
-	for rows.Next() {
-		instance, err := scanWorkerInstance(rows)
-		if err != nil {
-			rows.Close()
-			return err
-		}
-		instances = append(instances, instance)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, instance := range instances {
-		if instance.ConsecutiveFails > 0 && instance.NextRunAfter != nil && instance.NextRunAfter.After(now) {
-			continue
-		}
-		proposed, err := deadlineRuntime.NextSchedulerWakeDeadline(ctx, tx, instance, now)
-		if err != nil {
-			return err
-		}
-		if next := schedulerWakeDeadline(instance, now, proposed); next != nil {
-			if _, err := tx.ExecContext(ctx, `UPDATE workers.worker_instances
-				SET next_run_after = $2, updated_at = now() WHERE worker_instance_id = $1
-			`, instance.WorkerInstanceID, *next); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func schedulerWakeDeadline(instance WorkerInstance, now time.Time, proposed *time.Time) *time.Time {
-	policy, err := ParseTickPolicy(instance.TickPolicyJSON)
-	if err != nil || policy.Mode != TickModeInterval || instance.WorkerKind != KindAutomationScheduler ||
-		instance.Locality != LocalityMainOwned || !instance.Enabled || instance.Paused || instance.CurrentRunID != nil {
-		return nil
-	}
-	switch instance.LifecycleStatus {
-	case LifecycleRegistered, LifecycleActive, LifecycleDegraded, LifecycleFailed:
-	default:
-		return nil
-	}
-	if instance.ConsecutiveFails > 0 && instance.NextRunAfter != nil && instance.NextRunAfter.After(now) {
-		return nil
-	}
-	if proposed == nil {
-		return nil
-	}
-	next := proposed.UTC()
-	if instance.BackoffUntil != nil && instance.BackoffUntil.After(next) {
-		next = *instance.BackoffUntil
-	}
-	if instance.NextRunAfter != nil && !next.Before(*instance.NextRunAfter) {
-		return nil
-	}
-	return &next
 }

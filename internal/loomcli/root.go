@@ -18,7 +18,6 @@ import (
 	loomerrors "loom.local/loom/internal/errors"
 	"loom.local/loom/internal/localclient"
 	"loom.local/loom/internal/response"
-	"loom.local/loom/internal/version"
 )
 
 type options struct {
@@ -45,14 +44,16 @@ func newRootCommand(opts *options) *cobra.Command {
 	var versionFlag bool
 
 	cmd := &cobra.Command{
-		Use:           "loom",
-		Short:         "Operate LOOM",
-		SilenceUsage:  true,
-		SilenceErrors: true,
-		Args:          cobra.NoArgs,
+		Use:               "loom",
+		Short:             "Find work and information, inspect LOOM, and maintain its installation",
+		Example:           "  loom work task list --needs operator --json\n  loom files find report.md\n  loom auth whoami --json\n  loom health list",
+		CompletionOptions: cobra.CompletionOptions{HiddenDefaultCmd: true},
+		SilenceUsage:      true,
+		SilenceErrors:     true,
+		Args:              cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if versionFlag {
-				return renderVersion(cmd, opts)
+				return renderCLIVersion(cmd, opts)
 			}
 			return cmd.Help()
 		},
@@ -72,93 +73,43 @@ func newRootCommand(opts *options) *cobra.Command {
 	cmd.PersistentFlags().BoolVar(&opts.noAnimation, "no-animation", false, "disable spinners and animations")
 	cmd.PersistentFlags().StringVar(&opts.theme, "theme", "", "CLI theme name")
 
-	cmd.AddCommand(newHealthCommand(opts))
-	cmd.AddCommand(newStatusCommand(opts))
-	cmd.AddCommand(newEnterCommand(opts))
-	cmd.AddCommand(newDocsCommand(opts))
-	cmd.AddCommand(newSetupCommand(opts))
-	cmd.AddCommand(newBootstrapCommand(opts))
-	cmd.AddCommand(newBoxCommand(opts))
-	cmd.AddCommand(newAgentCommand(opts))
-	cmd.AddCommand(newActorCommand(opts))
-	cmd.AddCommand(newNodeCommand(opts))
-	cmd.AddCommand(newScopeCommand(opts))
-	cmd.AddCommand(newProjectCommand(opts))
-	cmd.AddCommand(newRepositoryStateCommand(opts))
-	cmd.AddCommand(newObjectCommand(opts))
-	cmd.AddCommand(newSearchCommand(opts))
-	cmd.AddCommand(newStorageCommand(opts))
-	cmd.AddCommand(newFilesCommand(opts))
-	cmd.AddCommand(newNotesCommand(opts))
-	cmd.AddCommand(newProvenanceCommand(opts))
-	cmd.AddCommand(newIndexCommand(opts))
-	cmd.AddCommand(newIndexesCommand(opts))
-	cmd.AddCommand(newScriptCommand(opts))
-	cmd.AddCommand(newScriptsCommand(opts))
-	cmd.AddCommand(newJobCommand(opts))
-	cmd.AddCommand(newJobsCommand(opts))
-	cmd.AddCommand(newRunnerCommand(opts))
-	cmd.AddCommand(newRunnersCommand(opts))
-	cmd.AddCommand(newArtifactCommand(opts))
-	cmd.AddCommand(newArtifactsCommand(opts))
-	cmd.AddCommand(newAutomationsCommand(opts))
-	cmd.AddCommand(newAutomationCommand(opts))
-	cmd.AddCommand(newIntegrationsCommand(opts))
-	cmd.AddCommand(newIntegrationCommand(opts))
-	cmd.AddCommand(newDirectEventsCommand(opts))
-	cmd.AddCommand(newDirectEventCommand(opts))
-	cmd.AddCommand(newSchedulesCommand(opts))
-	cmd.AddCommand(newScheduleCommand(opts))
-	cmd.AddCommand(newInvocationsCommand(opts))
-	cmd.AddCommand(newInvocationCommand(opts))
-	cmd.AddCommand(newProviderAdvertisementsCommand(opts))
-	cmd.AddCommand(newProviderAdvertisementCommand(opts))
-	cmd.AddCommand(newProviderCommand(opts))
-	cmd.AddCommand(newProvidersCommand(opts))
-	cmd.AddCommand(newCapabilityCommand(opts))
-	cmd.AddCommand(newCapabilitiesCommand(opts))
-	cmd.AddCommand(newServicesCommand(opts))
-	cmd.AddCommand(newServiceCommand(opts))
-	cmd.AddCommand(newModuleCommand(opts))
-	cmd.AddCommand(newModulesCommand(opts))
-	cmd.AddCommand(newPolicyCommand(opts))
-	cmd.AddCommand(newApprovalsCommand(opts))
-	cmd.AddCommand(newApprovalCommand(opts))
-	cmd.AddCommand(newGrantsCommand(opts))
-	cmd.AddCommand(newGrantCommand(opts))
-	cmd.AddCommand(newRoutesCommand(opts))
-	cmd.AddCommand(newRouteCommand(opts))
-	cmd.AddCommand(newCapabilityCallsCommand(opts))
-	cmd.AddCommand(newCapabilityCallCommand(opts))
-	cmd.AddCommand(newCommunicationCommand(opts))
-	cmd.AddCommand(newMessagesCommand(opts))
-	cmd.AddCommand(newMessageCommand(opts))
-	cmd.AddCommand(newRealtimeCommand(opts))
-	cmd.AddCommand(newSyncCommand(opts))
-	cmd.AddCommand(newWatchedRootsCommand(opts))
-	cmd.AddCommand(newSecurityCommand(opts))
-	cmd.AddCommand(newEventsCommand(opts))
-	cmd.AddCommand(newEventCommand(opts))
-	cmd.AddCommand(newWorkersCommand(opts))
-	cmd.AddCommand(newWorkerCommand(opts))
-	cmd.AddCommand(newBackupCommand(opts))
-	cmd.AddCommand(newCloudCommand(opts))
-	cmd.AddCommand(newSupportCommand(opts))
-	cmd.AddCommand(newLaneCommand(opts))
-	cmd.AddCommand(newIgnoreCommand(opts))
-	cmd.AddCommand(newDatabaseCommand(opts))
-	cmd.AddCommand(newUpdateCommand(opts))
-	cmd.AddCommand(newMaintenanceCommand(opts))
-	cmd.AddCommand(newCompletionCommand(opts))
-	cmd.AddCommand(newVersionCommand(opts))
+	cmd.AddGroup(
+		&cobra.Group{ID: "everyday", Title: "Everyday"},
+		&cobra.Group{ID: "context", Title: "Context"},
+		&cobra.Group{ID: "operations", Title: "Operations"},
+		&cobra.Group{ID: "shell", Title: "Shell"},
+	)
+	files := retainCLIPaths(newFilesCommand(opts),
+		"roots", "find", "explain", "application-data",
+		"clients list", "clients invite", "clients revoke", "metadata status", "metadata latest",
+		"metadata pause", "metadata cancel", "relocate status", "relocate cancel", "relocate apply")
+	notes := retainCLIPaths(newNotesCommand(opts),
+		"overview", "search", "read", "passage get", "passage locate", "conflicts list", "conflicts show",
+		"conflicts resolve", "objects list", "objects show", "roots list", "embeddings status",
+		"pipelines list", "pipelines inspect", "pipelines status", "pipelines failures", "pipelines eligibility",
+		"files reconcile", "files retained", "moves review", "moves apply")
+	addCLIGroup(cmd, "everyday", newWorkCommand(opts), newInboxCommand(opts), files, notes)
+	addCLIGroup(cmd, "context", newAuthCommand(opts), newConnectionsCommand(opts), newDocsCommand(opts), newHealthCommand(opts))
+	backup := retainCLIPaths(newBackupCommand(opts),
+		"status", "coverage", "list", "create", "verify", "restore-drill", "notes-inventory",
+		"remote status", "remote list", "remote fetch", "remote verify",
+		"retention plan", "retention apply", "retention verify", "retention protect-capture",
+		"retention resume-capture", "retention verify-capture", "retention record-capture", "retention check-capture-cloud",
+		"contracts status", "contracts list", "contracts inspect", "contracts disable")
+	addCLIGroup(cmd, "operations", newActivityCommand(opts), backup, newUpdateCommand(opts), newAdminCommand(opts))
+	addCLIGroup(cmd, "shell", newCompletionCommand(opts))
 
+	addRetainedCLI(cmd, opts)
+	setCLIHelp(cmd, opts)
 	return cmd
 }
 
 func newHealthCommand(opts *options) *cobra.Command {
-	return &cobra.Command{
-		Use:   "health",
-		Short: "Show LOOM daemon health",
+	cmd := &cobra.Command{
+		Use:     "health",
+		Short:   "Check daemon readiness or inspect service health",
+		Args:    cobra.NoArgs,
+		Example: "  loom health --json\n  loom health list --host\n  loom health history protection recovery_package --host",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			commandCtx, err := resolveCommandContext(opts)
 			if err != nil {
@@ -192,6 +143,13 @@ func newHealthCommand(opts *options) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.AddCommand(
+		newHealthReportCommand(opts),
+		newHealthReadCommand(opts, "list", "List current service health reports"),
+		newHealthReadCommand(opts, "show", "Show the current result for one service check"),
+		newHealthReadCommand(opts, "history", "List retained changes for one service check"),
+	)
+	return cmd
 }
 
 func newStatusCommand(opts *options) *cobra.Command {
@@ -227,7 +185,6 @@ func newStatusCommand(opts *options) *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "Bootstrap: %s\n", report.Health.Checks.Bootstrap.Status)
 			fmt.Fprintf(cmd.OutOrStdout(), "Jobs: running=%d failed_recent=%d completed_recent=%d\n", report.Jobs.Running, report.Jobs.FailedRecent, report.Jobs.CompletedRecent)
 			fmt.Fprintf(cmd.OutOrStdout(), "Search: failed_recent=%d\n", report.Search.FailedRecent)
-			fmt.Fprintf(cmd.OutOrStdout(), "Events: recent=%d\n", report.Events.Recent)
 			fmt.Fprintf(cmd.OutOrStdout(), "Runner: %s", report.Runner.Status)
 			if report.Runner.RunnerKey != "" {
 				fmt.Fprintf(cmd.OutOrStdout(), " (%s)", report.Runner.RunnerKey)
@@ -244,29 +201,6 @@ func newStatusCommand(opts *options) *cobra.Command {
 	}
 }
 
-func newVersionCommand(opts *options) *cobra.Command {
-	return &cobra.Command{Use: "version", Short: "Print CLI version", RunE: func(cmd *cobra.Command, args []string) error { return renderVersion(cmd, opts) }}
-}
-func renderVersion(cmd *cobra.Command, opts *options) error {
-	if _, err := resolveOutputMode(opts); err != nil {
-		return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
-	}
-	info := version.Current()
-	if opts.jsonOutput {
-		return json.NewEncoder(cmd.OutOrStdout()).Encode(info)
-	}
-	if opts.plainOutput {
-		_, err := fmt.Fprintln(cmd.OutOrStdout(), info.Version)
-		return err
-	}
-	if info.Commit != "" || info.BuildDate != "" {
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "loom %s commit=%s build_date=%s\n", info.Version, info.Commit, info.BuildDate)
-		return err
-	}
-	_, err := fmt.Fprintf(cmd.OutOrStdout(), "loom %s\n", info.Version)
-	return err
-}
-
 func renderError(cmd *cobra.Command, opts *options, correlationID string, err error) error {
 	return renderOwnedCLIError(cmd, err, func(cmd *cobra.Command) error {
 		var requestErr *localclient.RequestError
@@ -281,19 +215,21 @@ func renderError(cmd *cobra.Command, opts *options, correlationID string, err er
 				err = failure
 			}
 		}
+		if envelope.Error.Code == "" {
+			envelope = response.Failure(correlation.Normalize(correlationID), err)
+			envelope.Meta.Source, envelope.Meta.Freshness = "local-cli", ""
+		}
 		if opts.jsonOutput {
-			if envelope.Error.Code == "" {
-				envelope = response.Failure(correlationID, err)
-			}
 			if hint := cloudServiceContextHint(cmd, envelope, err); hint != "" {
 				envelope.Error.Hint = hint
 			}
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
+			encoder := json.NewEncoder(cmd.OutOrStdout())
+			if usesCLIErrorMessage(cmd) {
+				return encoder.Encode(cliJSONError(envelope))
+			}
+			return encoder.Encode(envelope)
 		}
 
-		if envelope.Error.Code == "" {
-			envelope = response.Failure(correlationID, err)
-		}
 		errOut := cmd.ErrOrStderr()
 		fmt.Fprintf(errOut, "Error: %s: %s\n", envelope.Error.Code, envelope.Error.Summary)
 		if opts != nil && opts.verboseOutput {
@@ -436,4 +372,12 @@ func cloudErrorContext(cmd *cobra.Command, envelope response.ErrorEnvelope, err 
 		}
 	}
 	return false
+}
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }

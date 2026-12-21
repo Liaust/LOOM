@@ -204,7 +204,7 @@ func TestErrActionNotFoundIncludesActionID(t *testing.T) {
 	if got := ErrActionNotFound("missing.action").Error(); !strings.Contains(got, "missing.action") {
 		t.Fatalf("error does not include action id: %s", got)
 	}
-	if got := ErrActionNotFoundOnScreen("missing.action", ScreenCapabilities).Error(); !strings.Contains(got, "missing.action") || !strings.Contains(got, ScreenCapabilities) {
+	if got := ErrActionNotFoundOnScreen("missing.action", ScreenServices).Error(); !strings.Contains(got, "missing.action") || !strings.Contains(got, ScreenServices) {
 		t.Fatalf("screen-aware not found error missing context: %s", got)
 	}
 }
@@ -224,8 +224,6 @@ func TestResolvePortalActionFindsRegistryAndLiveDynamicActions(t *testing.T) {
 		{"registry", "background.open", ScreenHome, PortalExecutorNavigate},
 		{"worker", "worker.main_worker_selfcheck.run_once", ScreenBackground, PortalExecutorWorkerRunOnce},
 		{"database object", "database.object.object_test.inspect", ScreenDatabase, PortalExecutorObjectInspect},
-		{"provider", "capability.provider.provider_test.health", ScreenCapabilities, PortalExecutorProviderHealth},
-		{"capability", "capability.endpoint.capability_endpoint_test.usage_docs", ScreenCapabilities, PortalExecutorCapabilityUsageDocs},
 		{"job", "job.job_recent.inspect", ScreenJobs, PortalExecutorJobInspect},
 		{"node", "node.node_main.health", ScreenNodes, PortalExecutorNodeHealth},
 	}

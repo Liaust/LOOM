@@ -46,6 +46,15 @@ def read_request(path):
     return hashlib.sha256(raw).hexdigest()
 
 
+def failure_code(process):
+    try:
+        value = json.loads(getattr(process, "stdout", b"") or b"{}")
+        code = value.get("error", {}).get("code", value.get("code", ""))
+        return code[:160] if isinstance(code, str) else ""
+    except (ValueError, TypeError, AttributeError):
+        return ""
+
+
 def execute(cfg):
     mode = cfg["mode"]
     if mode not in ("disabled", "plan", "apply"):
@@ -76,17 +85,21 @@ def execute(cfg):
     receipt = {"schema": "loom.local_retention.pass.v1", "request_sha256": request_hash, "mode": mode,
                "policy_revision": revision, "observed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                "status": "started", "scopes": {}}
-    receipt_path = receipts / (request_hash + ".json")
+    attempt = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    receipt_path = receipts / (request_hash + "-" + attempt + ".json")
     atomic_json(receipt_path, receipt)
     command = [cfg["loom"], "--config", cfg["main_config"], "backup", "retention"]
+    deferred = []
     for scope in ("notes", "operational"):
         # Plan operational only after Notes apply, so expired reference pins do
         # not require another pass and a pre-Notes digest is never reused.
         process = subprocess.run(command + ["plan", "--scope", scope, "--cloud-config", cfg["cloud_config"], "--json"], capture_output=True)
         if process.returncode:
-            receipt.update(status="deferred", reason="retention_plan_unavailable", scope=scope)
+            detail = {"scope": scope, "reason": "retention_plan_unavailable", "code": failure_code(process)}
+            deferred.append(detail)
+            receipt["scopes"][scope] = {"status": "deferred", **detail}
             atomic_json(receipt_path, receipt)
-            return {"status": "deferred", "reason": receipt["reason"], "scope": scope}
+            continue
         plan = json.loads(process.stdout)
         receipt["scopes"][scope] = {"plan": plan}
         atomic_json(receipt_path, receipt)
@@ -94,11 +107,17 @@ def execute(cfg):
             process = subprocess.run(command + ["apply", "--scope", scope, "--cloud-config", cfg["cloud_config"],
                                                  "--plan-hash", plan["plan_hash"], "--yes", "--json"], capture_output=True)
             if process.returncode:
-                receipt.update(status="deferred", reason="retention_apply_refused_or_partial", scope=scope)
+                detail = {"scope": scope, "reason": "retention_apply_refused_or_partial", "code": failure_code(process)}
+                deferred.append(detail)
+                receipt["scopes"][scope].update(status="deferred", **detail)
                 atomic_json(receipt_path, receipt)
-                return {"status": "deferred", "reason": receipt["reason"], "scope": scope}
+                continue
             receipt["scopes"][scope]["result"] = json.loads(process.stdout)
             atomic_json(receipt_path, receipt)
+    if deferred:
+        receipt.update(status="deferred", deferred=deferred)
+        atomic_json(receipt_path, receipt)
+        return {"status": "deferred", **deferred[0], "deferred": deferred, "receipt_path": str(receipt_path)}
     receipt["status"] = "applied" if mode == "apply" else "planned"
     atomic_json(receipt_path, receipt)
     # A completion that arrived during this pass is not acknowledged or lost.
@@ -113,7 +132,10 @@ if __name__ == "__main__":
     if os.geteuid() != 0:
         raise SystemExit("local retention requires its existing root owner")
     try:
-        print(json.dumps(execute(json.loads(Path(sys.argv[1]).read_text()))))
+        result = execute(json.loads(Path(sys.argv[1]).read_text()))
     except Exception:
-        print(json.dumps({"status": "deferred", "reason": "local_retention_evidence_unavailable"}))
+        result = {"status": "deferred", "reason": "local_retention_evidence_unavailable"}
         # Keep the durable request; the next completion/operator can retry.
+    print(json.dumps(result))
+    if result.get("status") == "deferred":
+        raise SystemExit(1)

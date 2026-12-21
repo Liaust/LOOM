@@ -1,9 +1,11 @@
 package runtimes
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"time"
 
 	"loom.local/loom/internal/notesworkspacesync"
@@ -54,7 +56,7 @@ func (r NotesWorkspaceRuntime) ValidateConfig(_ context.Context, raw json.RawMes
 	var cfg struct {
 		SchemaVersion string `json:"schema_version"`
 	}
-	if err := decodeProvenanceArchivistJSON(raw, &cfg); err != nil || cfg.SchemaVersion != "notes_workspace.config.v1" {
+	if err := decodeNotesWorkspaceConfig(raw, &cfg); err != nil || cfg.SchemaVersion != "notes_workspace.config.v1" {
 		return errors.New("invalid Notes workspace worker configuration")
 	}
 	return nil
@@ -97,4 +99,19 @@ func notesWorkspaceNextRun(policy workers.TickPolicy, watch int, replication str
 		return policy.NextAfter(started)
 	}
 	return policy.NextAfter(now)
+}
+
+func decodeNotesWorkspaceConfig(raw []byte, destination any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(destination); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err == nil {
+		return errors.New("request must contain one JSON object")
+	} else if !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }

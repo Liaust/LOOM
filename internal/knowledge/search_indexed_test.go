@@ -264,11 +264,22 @@ func TestIndexedNotesOwnedPathRestrictsEveryMatchLane(t *testing.T) {
 		if !strings.Contains(query.SQL, "scoped_documents AS NOT MATERIALIZED") {
 			t.Fatal("path-only scope must prefilter matching too")
 		}
-		if strings.Contains(query.SQL, "FROM search.search_documents sd,all_query_terms") || !strings.Contains(query.SQL, "JOIN scoped_documents sd USING(search_document_id)") || !strings.Contains(query.SQL, "FROM search.search_documents sd JOIN scoped_documents scoped USING(search_document_id)") {
-			t.Fatal("an indexed match lane still expands outside the selected path")
-		}
 		args := []any{input.Query, query.Args[1], query.Args[2]}
 		scope := notesIndexedScopeSQL(input, &args)
+		for _, lane := range []struct{ start, end, restriction string }{
+			{"scoped_documents AS NOT MATERIALIZED", "primary_ids AS MATERIALIZED", "AND " + scope},
+			{"primary_ids AS MATERIALIZED", "literal_terms AS MATERIALIZED", "FROM scoped_documents sd CROSS JOIN native_query nq"},
+			{"primary_ids AS MATERIALIZED", "literal_terms AS MATERIALIZED", "UNION SELECT sd.search_document_id FROM scoped_documents sd WHERE"},
+			{"primary_ids AS MATERIALIZED", "literal_terms AS MATERIALIZED", "JOIN scoped_documents sd USING(search_document_id)"},
+			{"literal_fallback AS MATERIALIZED", "primary_scores AS MATERIALIZED", "FROM scoped_documents sd CROSS JOIN native_query nq"},
+			{"unfiltered_fallback AS MATERIALIZED", "indexed_scores AS MATERIALIZED", "AND " + scope + " AND custody.source_lifecycle=request.lifecycle"},
+		} {
+			_, tail, startFound := strings.Cut(query.SQL, lane.start)
+			body, _, endFound := strings.Cut(tail, lane.end)
+			if !startFound || !endFound || !strings.Contains(body, lane.restriction) {
+				t.Fatalf("indexed match lane %s lost its selected path", lane.start)
+			}
+		}
 		if strings.Count(query.SQL, scope) != 3 || !reflect.DeepEqual(args, query.Args) {
 			t.Fatal("early path filter must use the same full scope and bound parameters as eligibility")
 		}

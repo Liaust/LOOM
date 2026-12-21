@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"loom.local/loom/internal/box"
 	"loom.local/loom/internal/projectcontracts"
 	"loom.local/loom/internal/projectdoctor"
@@ -21,6 +23,36 @@ import (
 	"loom.local/loom/internal/setup"
 	"loom.local/loom/internal/storagearchive"
 )
+
+func TestProjectActivationShowsOnlyCurrentOwners(t *testing.T) {
+	detail := projects.ProjectRegistrationDetail{
+		Registration: &projects.ProjectContractRegistration{},
+		Facets: []projects.ProjectContractFacet{
+			{FacetKey: "modules", Enabled: true, FacetStatus: projects.ProjectFacetStatusActivated},
+			{FacetKey: "services", Enabled: true},
+			{FacetKey: "scripts", Enabled: true, FacetStatus: projects.ProjectFacetStatusActivated},
+			{FacetKey: "connectors", Enabled: true, FacetStatus: projects.ProjectFacetStatusActivated},
+			{FacetKey: "schedules", Enabled: true},
+			{FacetKey: "workflows", Enabled: true},
+		},
+		ScriptExposures:        []projects.ProjectScriptExposure{{ScriptKey: "old-script"}},
+		ConnectorRegistrations: []projects.ProjectConnectorRegistration{{ConnectorKey: "old-connector"}},
+	}
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	renderProjectActivation(cmd, detail)
+	for _, line := range []string{"Activated facets: modules\n", "Pending facets: services\n", "Historical project scripts:", "old-script", "Historical project connectors:", "old-connector"} {
+		if !strings.Contains(out.String(), line) {
+			t.Fatalf("missing %q in %s", line, out.String())
+		}
+	}
+	for _, stale := range []string{"scripts activated", "connectors activated", "executable", "Exposed capabilities:"} {
+		if strings.Contains(out.String(), stale) {
+			t.Fatalf("advertised retired operation %q in %s", stale, out.String())
+		}
+	}
+}
 
 func TestProjectPhysicalArchiveInspectCommand(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -291,6 +323,11 @@ func TestProjectWorkflowsListCommandLocalJSONAndHuman(t *testing.T) {
 		t.Fatalf("ScaffoldProject returned error: %v", err)
 	}
 
+	const fixture = "../../examples/projects/everything-template/workflows/example_workflow"
+	if err := os.CopyFS(filepath.Join(result.ProjectRoot, "workflows", "example_workflow"), os.DirFS(fixture)); err != nil {
+		t.Fatal(err)
+	}
+
 	stdout, stderr, err := executeRootCommand("--json", "project", "workflows", "list", result.ProjectRoot)
 	if err != nil {
 		t.Fatalf("workflow list returned error: %v stderr=%s", err, stderr)
@@ -332,705 +369,9 @@ func TestProjectWorkflowsListCommandLocalJSONAndHuman(t *testing.T) {
 	if err != nil {
 		t.Fatalf("workflow inspect human returned error: %v stderr=%s", err, stderr)
 	}
-	for _, want := range []string{"Workflow: example_workflow", "Input schema:", "Output schema:", "loom capability call"} {
+	for _, want := range []string{"Workflow: example_workflow", "Input schema:", "Output schema:"} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("workflow inspect stdout missing %q:\n%s", want, stdout)
-		}
-	}
-}
-
-func TestProjectScaffoldCommandHumanOutput(t *testing.T) {
-	dir := t.TempDir()
-	stdout, stderr, err := executeRootCommand(
-		"project", "scaffold", "Gmail Automation",
-		"--owner-node", "main",
-		"--preset", "automation",
-		"--directory", dir,
-	)
-	if err != nil {
-		t.Fatalf("scaffold returned error: %v stderr=%s", err, stderr)
-	}
-	for _, want := range []string{
-		"Project scaffold: created",
-		"Project: gmail-automation",
-		"Owner node: main",
-		"Preset: automation",
-		"Validation: 0 errors, 0 warnings",
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("stdout missing %q:\n%s", want, stdout)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(dir, "gmail-automation", filepath.FromSlash(projectcontracts.CanonicalRootContractPath))); err != nil {
-		t.Fatalf("expected scaffolded root contract: %v", err)
-	}
-	agents, err := os.ReadFile(filepath.Join(dir, "gmail-automation", "AGENTS.md"))
-	if err != nil {
-		t.Fatalf("read scaffolded agent entry point: %v", err)
-	}
-	for _, want := range []string{"search-loom-docs", "manage-loom-projects", "loom project validate .", "Proton Pass"} {
-		if !strings.Contains(string(agents), want) {
-			t.Fatalf("scaffolded AGENTS.md missing %q:\n%s", want, agents)
-		}
-	}
-}
-
-func TestProjectScaffoldCommandJSON(t *testing.T) {
-	dir := t.TempDir()
-	stdout, stderr, err := executeRootCommand(
-		"--json",
-		"project", "scaffold", "Research Notes",
-		"--owner-node", "macbook",
-		"--preset", "research",
-		"--directory", dir,
-	)
-	if err != nil {
-		t.Fatalf("scaffold returned error: %v stderr=%s", err, stderr)
-	}
-	var result projectcontracts.ScaffoldResult
-	if decodeErr := json.Unmarshal([]byte(stdout), &result); decodeErr != nil {
-		t.Fatalf("decode scaffold json: %v output=%s", decodeErr, stdout)
-	}
-	if !result.OK || result.Slug != "research-notes" || len(result.Files) == 0 {
-		t.Fatalf("unexpected scaffold result: %#v", result)
-	}
-	if result.BoxDefault || result.DirSource != projectcontracts.ScaffoldDirectoryExplicit {
-		t.Fatalf("explicit directory should not use Box default: %#v", result)
-	}
-}
-
-func TestProjectMigrateLayoutCommandDefaultsToDryRunAndRequiresConfirmation(t *testing.T) {
-	root := writeProjectContractFixture(t, `
-kind: loom.project
-schema_version: project.contract.v0.3
-project:
-  slug: migrate-layout-cli
-  name: Migrate Layout CLI
-  owner_node: main
-`)
-	stdout, stderr, err := executeRootCommand("project", "migrate-layout", root)
-	if err != nil {
-		t.Fatalf("dry-run migrate-layout returned error: %v stderr=%s", err, stderr)
-	}
-	for _, want := range []string{"Project layout migration: planned", "Layout: legacy", "Actions:", "loom project validate"} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("stdout missing %q:\n%s", want, stdout)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(projectcontracts.CanonicalRootContractPath))); !os.IsNotExist(err) {
-		t.Fatalf("default dry-run should not write canonical contract, stat err=%v", err)
-	}
-
-	if _, _, err := executeRootCommand("project", "migrate-layout", root, "--apply"); err == nil {
-		t.Fatal("expected --apply without --yes to fail")
-	}
-	stdout, stderr, err = executeRootCommand("project", "migrate-layout", root, "--apply", "--yes")
-	if err != nil {
-		t.Fatalf("apply migrate-layout returned error: %v stderr=%s", err, stderr)
-	}
-	if !strings.Contains(stdout, "Project layout migration: applied") || !strings.Contains(stdout, "Layout: legacy -> canonical") {
-		t.Fatalf("unexpected apply output:\n%s", stdout)
-	}
-	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(projectcontracts.CanonicalRootContractPath))); err != nil {
-		t.Fatalf("expected canonical contract after apply: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, projectcontracts.LegacyRootContractPath)); !os.IsNotExist(err) {
-		t.Fatalf("expected legacy contract removal, stat err=%v", err)
-	}
-}
-
-func TestProjectMigrateLayoutCommandBackendUsesRemoteEndpoint(t *testing.T) {
-	var sawRequest bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawRequest = true
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/project-layout-migrations" {
-			t.Fatalf("unexpected backend request %s %s", r.Method, r.URL.Path)
-		}
-		var input projectcontracts.LayoutMigrationOptions
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-			t.Fatalf("decode backend migration body: %v", err)
-		}
-		if input.ProjectRef != "legacy-layout" || !input.Apply || !input.Yes || input.ProjectRoot != "" {
-			t.Fatalf("unexpected backend migration body: %#v", input)
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success("corr_layout", projectcontracts.LayoutMigrationResult{
-			OK:           true,
-			Applied:      true,
-			ProjectRoot:  "/home/loomadmin/loom-box/Projects/legacy-layout",
-			BeforeLayout: projectcontracts.ProjectLayoutLegacy,
-			AfterLayout:  projectcontracts.ProjectLayoutCanonical,
-			Actions: []projectcontracts.LayoutMigrationAction{{
-				Order:       1,
-				Operation:   "move_contract",
-				Kind:        "root_contract",
-				Source:      projectcontracts.LegacyRootContractPath,
-				Destination: projectcontracts.CanonicalRootContractPath,
-				Status:      "applied",
-			}},
-			NextActions: []string{"loom project validate legacy-layout --backend"},
-		}))
-	}))
-	defer server.Close()
-
-	configPath := filepath.Join(t.TempDir(), "loom.env")
-	if err := os.WriteFile(configPath, []byte(strings.Join([]string{
-		"LOOM_NODE_ID=macbook",
-		"LOOM_NODE_KIND=workspace",
-		"LOOM_NODE_ROLE=workspace",
-		"LOOM_RUNTIME_CLASS=workspace",
-		"LOOM_MAIN_URL=" + server.URL,
-		"",
-	}, "\n")), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	stdout, stderr, err := executeRootCommand(
-		"--config", configPath,
-		"project", "migrate-layout", "legacy-layout",
-		"--backend", "--apply", "--yes",
-	)
-	if err != nil {
-		t.Fatalf("backend migrate-layout returned error: %v stderr=%s stdout=%s", err, stderr, stdout)
-	}
-	if !sawRequest {
-		t.Fatal("backend migrate-layout did not reach test server")
-	}
-	for _, want := range []string{
-		"Project layout migration: applied",
-		"Layout: legacy -> canonical",
-		"Backend: " + server.URL,
-		"Correlation: corr_layout",
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("stdout missing %q:\n%s", want, stdout)
-		}
-	}
-}
-
-func TestProjectScaffoldBackendRegisterCommand(t *testing.T) {
-	var sawScaffold bool
-	var sawRegister bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/project-scaffolds":
-			sawScaffold = true
-			var input projectcontracts.ScaffoldOptions
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Fatalf("decode scaffold body: %v", err)
-			}
-			if input.Name != "Remote Main Project" || input.OwnerNode != "main" || input.Preset != projectcontracts.PresetAutomation {
-				t.Fatalf("unexpected scaffold body: %#v", input)
-			}
-			response.WriteJSON(w, http.StatusOK, response.Success("corr_test", projectcontracts.ScaffoldResult{
-				OK:           true,
-				ProjectRoot:  "/home/loomadmin/loom-box/Projects/remote-main-project",
-				ParentDir:    "/home/loomadmin/loom-box/Projects",
-				ContractPath: "/home/loomadmin/loom-box/Projects/remote-main-project/.loom/project.yaml",
-				Name:         "Remote Main Project",
-				Slug:         "remote-main-project",
-				OwnerNode:    "main",
-				Preset:       projectcontracts.PresetAutomation,
-				Facets:       []string{"notes", "scripts"},
-				Validation:   projectcontracts.ScaffoldValidationSummary{State: projectcontracts.ScaffoldValidationPassed, OK: true},
-			}))
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/project-contract-registrations/from-backend":
-			sawRegister = true
-			var input projects.RegisterProjectContractFromBackendInput
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Fatalf("decode backend register body: %v", err)
-			}
-			if input.ProjectRef != "remote-main-project" || input.ProjectRoot != "/home/loomadmin/loom-box/Projects/remote-main-project" {
-				t.Fatalf("unexpected backend register body: %#v", input)
-			}
-			response.WriteJSON(w, http.StatusOK, response.Success("corr_test", projects.RegisterProjectContractResult{
-				Detail: projects.ProjectRegistrationDetail{
-					Project: projects.ProjectDetail{Project: projects.Project{
-						ProjectID: "project_remote_main",
-						Slug:      "remote-main-project",
-						Name:      "Remote Main Project",
-						Status:    "active",
-					}},
-					Registration: &projects.ProjectContractRegistration{
-						ProjectRoot:          "/home/loomadmin/loom-box/Projects/remote-main-project",
-						ContractPath:         "/home/loomadmin/loom-box/Projects/remote-main-project/.loom/project.yaml",
-						RegistrationStatus:   projects.ProjectRegistrationStatusRegistered,
-						RegistrationRevision: 1,
-					},
-				},
-				Updated: true,
-			}))
-		default:
-			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
-		}
-	}))
-	defer server.Close()
-	configPath := filepath.Join(t.TempDir(), "loom.env")
-	if err := os.WriteFile(configPath, nil, 0o600); err != nil {
-		t.Fatalf("write test config: %v", err)
-	}
-	t.Setenv("LOOM_MAIN_URL", server.URL)
-
-	stdout, stderr, err := executeRootCommand(
-		"--config", configPath,
-		"project", "scaffold", "Remote Main Project",
-		"--backend",
-		"--owner-node", "main",
-		"--preset", projectcontracts.PresetAutomation,
-		"--register",
-	)
-	if err != nil {
-		t.Fatalf("backend scaffold/register returned error: %v stderr=%s", err, stderr)
-	}
-	if !sawScaffold || !sawRegister {
-		t.Fatalf("expected scaffold and register requests, scaffold=%t register=%t", sawScaffold, sawRegister)
-	}
-	for _, want := range []string{
-		"Project scaffold: created",
-		"Project registration: updated",
-		"Registration: registered",
-		"Revision: 1",
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("stdout missing %q:\n%s", want, stdout)
-		}
-	}
-}
-
-func TestProjectScaffoldCommandDefaultsIntoBoxProjects(t *testing.T) {
-	boxRoot := initCLIBoxFixture(t, box.ProfileWorkspace)
-	t.Setenv("LOOM_BOX_PATH", boxRoot)
-	t.Setenv("LOOM_BOX_PROFILE", box.ProfileWorkspace)
-
-	stdout, stderr, err := executeRootCommand(
-		"--json",
-		"project", "scaffold", "Box Smoke Project",
-		"--owner-node", "macbook",
-		"--preset", "minimal",
-	)
-	if err != nil {
-		t.Fatalf("scaffold returned error: %v stderr=%s", err, stderr)
-	}
-	var result projectcontracts.ScaffoldResult
-	if decodeErr := json.Unmarshal([]byte(stdout), &result); decodeErr != nil {
-		t.Fatalf("decode scaffold json: %v output=%s", decodeErr, stdout)
-	}
-	wantRoot := filepath.Join(boxRoot, "Projects", "box-smoke-project")
-	if !result.OK || result.ProjectRoot != wantRoot || !result.BoxDefault || result.DirSource != projectcontracts.ScaffoldDirectoryBox {
-		t.Fatalf("unexpected Box scaffold result: %#v", result)
-	}
-	if result.ParentDir != filepath.Join(boxRoot, "Projects") || result.BoxRoot != boxRoot || result.BoxProfile != box.ProfileWorkspace {
-		t.Fatalf("unexpected Box metadata: %#v", result)
-	}
-	if _, err := os.Stat(filepath.Join(wantRoot, filepath.FromSlash(projectcontracts.CanonicalRootContractPath))); err != nil {
-		t.Fatalf("expected scaffolded project under Box Projects: %v", err)
-	}
-}
-
-func TestProjectScaffoldCommandHumanOutputShowsBoxDefault(t *testing.T) {
-	boxRoot := initCLIBoxFixture(t, box.ProfileWorkspace)
-	t.Setenv("LOOM_BOX_PATH", boxRoot)
-	t.Setenv("LOOM_BOX_PROFILE", box.ProfileWorkspace)
-
-	stdout, stderr, err := executeRootCommand(
-		"project", "scaffold", "Human Box Project",
-		"--owner-node", "macbook",
-		"--preset", "minimal",
-	)
-	if err != nil {
-		t.Fatalf("scaffold returned error: %v stderr=%s", err, stderr)
-	}
-	for _, want := range []string{
-		"Project scaffold: created",
-		"Path: " + filepath.Join(boxRoot, "Projects", "human-box-project"),
-		"Box: " + boxRoot,
-		"Directory source: box_default",
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("stdout missing %q:\n%s", want, stdout)
-		}
-	}
-}
-
-func TestProjectScaffoldCommandFailsClearlyWhenBoxMissing(t *testing.T) {
-	useIsolatedCLIBoxState(t)
-	boxRoot := filepath.Join(t.TempDir(), "Missing LOOM Box")
-	t.Setenv("LOOM_BOX_PATH", boxRoot)
-	t.Setenv("LOOM_BOX_PROFILE", box.ProfileWorkspace)
-
-	stdout, stderr, err := executeRootCommand(
-		"project", "scaffold", "Missing Box Project",
-		"--owner-node", "macbook",
-	)
-	if err == nil {
-		t.Fatalf("expected missing Box scaffold to fail, stdout=%s stderr=%s", stdout, stderr)
-	}
-	if !strings.Contains(err.Error(), "LOOM Box is not initialized") || !strings.Contains(err.Error(), "pass --directory") {
-		t.Fatalf("unexpected missing Box error: %v", err)
-	}
-	if !strings.Contains(stderr, "LOOM Box is not initialized") || !strings.Contains(stderr, "loom box init") {
-		t.Fatalf("stderr should explain missing Box recovery, got: %s", stderr)
-	}
-	if _, statErr := os.Stat(boxRoot); !os.IsNotExist(statErr) {
-		t.Fatalf("missing Box scaffold should not create Box root, stat err=%v", statErr)
-	}
-}
-
-func TestProjectScaffoldCommandExplicitDirectoryOverridesMissingBox(t *testing.T) {
-	boxRoot := filepath.Join(t.TempDir(), "Missing LOOM Box")
-	dir := t.TempDir()
-	t.Setenv("LOOM_BOX_PATH", boxRoot)
-	t.Setenv("LOOM_BOX_PROFILE", box.ProfileWorkspace)
-
-	stdout, stderr, err := executeRootCommand(
-		"--json",
-		"project", "scaffold", "Explicit Outside Box",
-		"--owner-node", "macbook",
-		"--directory", dir,
-	)
-	if err != nil {
-		t.Fatalf("explicit directory scaffold returned error: %v stderr=%s", err, stderr)
-	}
-	var result projectcontracts.ScaffoldResult
-	if decodeErr := json.Unmarshal([]byte(stdout), &result); decodeErr != nil {
-		t.Fatalf("decode scaffold json: %v output=%s", decodeErr, stdout)
-	}
-	wantRoot := filepath.Join(dir, "explicit-outside-box")
-	if result.ProjectRoot != wantRoot || result.BoxDefault || result.DirSource != projectcontracts.ScaffoldDirectoryExplicit {
-		t.Fatalf("explicit directory should override Box default: %#v", result)
-	}
-	if _, err := os.Stat(filepath.Join(wantRoot, filepath.FromSlash(projectcontracts.CanonicalRootContractPath))); err != nil {
-		t.Fatalf("expected explicit scaffold root contract: %v", err)
-	}
-	if _, statErr := os.Stat(filepath.Join(boxRoot, "Projects", "explicit-outside-box")); !os.IsNotExist(statErr) {
-		t.Fatalf("explicit directory should not write into missing Box, stat err=%v", statErr)
-	}
-}
-
-func TestProjectScaffoldCommandExplicitFacetsOverridePreset(t *testing.T) {
-	dir := t.TempDir()
-	stdout, stderr, err := executeRootCommand(
-		"--json",
-		"project", "scaffold", "Small Script",
-		"--owner-node", "main",
-		"--preset", "automation",
-		"--facets", "notes,scripts,direct-events",
-		"--directory", dir,
-	)
-	if err != nil {
-		t.Fatalf("scaffold returned error: %v stderr=%s", err, stderr)
-	}
-	var result projectcontracts.ScaffoldResult
-	if decodeErr := json.Unmarshal([]byte(stdout), &result); decodeErr != nil {
-		t.Fatalf("decode scaffold json: %v output=%s", decodeErr, stdout)
-	}
-	if got := strings.Join(result.Facets, ","); got != "notes,scripts,direct_events" {
-		t.Fatalf("facets = %s", got)
-	}
-}
-
-func TestProjectScaffoldCommandRejectsInvalidInputBeforeWriting(t *testing.T) {
-	dir := t.TempDir()
-	if _, _, err := executeRootCommand(
-		"project", "scaffold", "Bad Owner",
-		"--owner-node", "Main",
-		"--directory", dir,
-	); err == nil {
-		t.Fatal("expected invalid owner to fail")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "bad-owner")); !os.IsNotExist(err) {
-		t.Fatalf("invalid owner should not write project root, stat err=%v", err)
-	}
-
-	if _, _, err := executeRootCommand(
-		"project", "scaffold", "Bad Facet",
-		"--owner-node", "main",
-		"--facets", "notes,nope",
-		"--directory", dir,
-	); err == nil {
-		t.Fatal("expected invalid facet to fail")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "bad-facet")); !os.IsNotExist(err) {
-		t.Fatalf("invalid facet should not write project root, stat err=%v", err)
-	}
-}
-
-func TestProjectScaffoldCommandDryRunWritesNothing(t *testing.T) {
-	dir := t.TempDir()
-	stdout, stderr, err := executeRootCommand(
-		"project", "scaffold", "Dry Run Project",
-		"--owner-node", "main",
-		"--directory", dir,
-		"--dry-run",
-	)
-	if err != nil {
-		t.Fatalf("dry-run scaffold returned error: %v stderr=%s", err, stderr)
-	}
-	if !strings.Contains(stdout, "Project scaffold: planned") || !strings.Contains(stdout, "Files:") {
-		t.Fatalf("unexpected dry-run output:\n%s", stdout)
-	}
-	if !strings.Contains(stdout, "Validation: planned_only") {
-		t.Fatalf("dry-run output should explain validation did not run:\n%s", stdout)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "dry-run-project")); !os.IsNotExist(err) {
-		t.Fatalf("dry run should not write project root, stat err=%v", err)
-	}
-}
-
-func TestProjectScaffoldCommandDryRunJSONValidationState(t *testing.T) {
-	dir := t.TempDir()
-	stdout, stderr, err := executeRootCommand(
-		"--json",
-		"project", "scaffold", "Dry JSON Project",
-		"--owner-node", "main",
-		"--directory", dir,
-		"--dry-run",
-	)
-	if err != nil {
-		t.Fatalf("dry-run scaffold returned error: %v stderr=%s", err, stderr)
-	}
-	if strings.Contains(stdout, `"ok":false`) {
-		t.Fatalf("dry-run JSON should not contain validation ok=false with no diagnostics:\n%s", stdout)
-	}
-	var result projectcontracts.ScaffoldResult
-	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
-		t.Fatalf("decode scaffold dry-run json: %v output=%s", err, stdout)
-	}
-	if result.Validation.State != projectcontracts.ScaffoldValidationPlannedOnly {
-		t.Fatalf("validation state = %q, want %q", result.Validation.State, projectcontracts.ScaffoldValidationPlannedOnly)
-	}
-}
-
-func TestProjectFacetAddCommandAddsScripts(t *testing.T) {
-	dir := t.TempDir()
-	scaffold, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
-		Name:      "Facet Add CLI",
-		OwnerNode: "main",
-		Directory: dir,
-		Facets:    []string{"docs"},
-	})
-	if err != nil {
-		t.Fatalf("scaffold project: %v", err)
-	}
-	stdout, stderr, err := executeRootCommand(
-		"project", "facet", "add", scaffold.ProjectRoot, "scripts",
-	)
-	if err != nil {
-		t.Fatalf("facet add returned error: %v stderr=%s", err, stderr)
-	}
-	for _, want := range []string{
-		"Project facets: updated",
-		"Added facets: scripts",
-		"loom project validate " + scaffold.ProjectRoot,
-		"loom project plan " + scaffold.ProjectRoot,
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("stdout missing %q:\n%s", want, stdout)
-		}
-	}
-	analysis := projectcontracts.Analyze(scaffold.ProjectRoot)
-	if !analysis.Report.OK || len(analysis.Report.Scripts) != 1 {
-		t.Fatalf("project should include script facet after command, diagnostics=%#v scripts=%#v", analysis.Report.Diagnostics, analysis.Report.Scripts)
-	}
-}
-
-func TestProjectFacetAddCommandDryRunJSON(t *testing.T) {
-	dir := t.TempDir()
-	scaffold, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
-		Name:      "Facet Add Dry JSON",
-		OwnerNode: "main",
-		Directory: dir,
-		Facets:    []string{"docs"},
-	})
-	if err != nil {
-		t.Fatalf("scaffold project: %v", err)
-	}
-	stdout, stderr, err := executeRootCommand(
-		"--json",
-		"project", "facet", "add", scaffold.ProjectRoot, "scripts",
-		"--dry-run",
-	)
-	if err != nil {
-		t.Fatalf("facet add dry-run returned error: %v stderr=%s", err, stderr)
-	}
-	var result projectcontracts.AddProjectFacetsResult
-	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
-		t.Fatalf("decode facet add dry-run json: %v output=%s", err, stdout)
-	}
-	if !result.DryRun || result.Validation.State != projectcontracts.ScaffoldValidationPassed || !result.Validation.OK || !testStringSliceContains(result.AddedFacets, "scripts") {
-		t.Fatalf("unexpected dry-run facet add result: %#v", result)
-	}
-	if _, err := os.Stat(filepath.Join(scaffold.ProjectRoot, "scripts")); !os.IsNotExist(err) {
-		t.Fatalf("dry-run should not create scripts folder, stat err=%v", err)
-	}
-}
-
-func TestProjectFacetAddCommandBackendUsesRemoteEndpoint(t *testing.T) {
-	var sawRequest bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawRequest = true
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/project-facet-additions" {
-			t.Errorf("unexpected backend request %s %s", r.Method, r.URL.Path)
-			http.Error(w, "unexpected request", http.StatusBadRequest)
-			return
-		}
-		var input projectcontracts.AddProjectFacetsOptions
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-			t.Errorf("decode backend facet add body: %v", err)
-			http.Error(w, "bad json", http.StatusBadRequest)
-			return
-		}
-		if input.ProjectRef != "osint-tools" || strings.Join(input.Facets, ",") != "notes" || !input.DryRun {
-			t.Errorf("unexpected backend facet add body: %#v", input)
-			http.Error(w, "bad body", http.StatusBadRequest)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success("corr_http", projectcontracts.AddProjectFacetsResult{
-			OK:              true,
-			DryRun:          true,
-			ProjectRoot:     "/home/loomadmin/loom-box/Projects/osint-tools",
-			ContractPath:    "/home/loomadmin/loom-box/Projects/osint-tools/.loom/project.yaml",
-			Slug:            "osint-tools",
-			Name:            "osint-tools",
-			OwnerNode:       "main",
-			RequestedFacets: []string{"notes"},
-			AddedFacets:     []string{"notes"},
-			Facets:          []string{"notes", "scripts"},
-			Files:           []projectcontracts.ScaffoldFileResult{{Path: projectcontracts.CanonicalRootContractPath, Kind: "root_contract", Action: "planned_update"}},
-			Validation:      projectcontracts.ScaffoldValidationSummary{State: projectcontracts.ScaffoldValidationPlannedOnly},
-		}))
-	}))
-	defer server.Close()
-	t.Setenv("LOOM_MAIN_URL", server.URL)
-
-	configPath := filepath.Join(t.TempDir(), "loom.env")
-	if err := os.WriteFile(configPath, []byte(strings.Join([]string{
-		"LOOM_NODE_ID=macbook",
-		"LOOM_NODE_KIND=workspace",
-		"LOOM_NODE_ROLE=workspace",
-		"LOOM_RUNTIME_CLASS=workspace",
-		"LOOM_MAIN_URL=" + server.URL,
-		"",
-	}, "\n")), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	stdout, stderr, err := executeRootCommand(
-		"--config", configPath,
-		"project", "facet", "add", "osint-tools", "notes",
-		"--backend",
-		"--dry-run",
-	)
-	if err != nil {
-		t.Fatalf("backend facet add returned error: %v stderr=%s stdout=%s", err, stderr, stdout)
-	}
-	if !sawRequest {
-		t.Fatal("backend facet add did not reach test server")
-	}
-	for _, want := range []string{
-		"Project facets: planned",
-		"Project: osint-tools",
-		"Added facets: notes",
-		"Backend: " + server.URL,
-		"Correlation: corr_http",
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("stdout missing %q:\n%s", want, stdout)
-		}
-	}
-}
-
-func TestProjectFacetAddCommandBackendApplyRegistersContract(t *testing.T) {
-	var sawFacetAdd bool
-	var sawRegister bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/project-facet-additions":
-			sawFacetAdd = true
-			var input projectcontracts.AddProjectFacetsOptions
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Fatalf("decode backend facet add body: %v", err)
-			}
-			if input.ProjectRef != "osint-tools" || strings.Join(input.Facets, ",") != "notes" || input.DryRun {
-				t.Fatalf("unexpected backend facet add body: %#v", input)
-			}
-			response.WriteJSON(w, http.StatusOK, response.Success("corr_http", projectcontracts.AddProjectFacetsResult{
-				OK:              true,
-				ProjectRoot:     "/home/loomadmin/loom-box/Projects/osint-tools",
-				ContractPath:    "/home/loomadmin/loom-box/Projects/osint-tools/.loom/project.yaml",
-				Slug:            "osint-tools",
-				Name:            "osint-tools",
-				OwnerNode:       "main",
-				RequestedFacets: []string{"notes"},
-				AddedFacets:     []string{"notes"},
-				Facets:          []string{"notes", "scripts"},
-				Files:           []projectcontracts.ScaffoldFileResult{{Path: projectcontracts.CanonicalRootContractPath, Kind: "root_contract", Action: "updated"}},
-				Validation:      projectcontracts.ScaffoldValidationSummary{State: projectcontracts.ScaffoldValidationPassed, OK: true},
-			}))
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/project-contract-registrations/from-backend":
-			sawRegister = true
-			var input projects.RegisterProjectContractFromBackendInput
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Fatalf("decode backend register body: %v", err)
-			}
-			if input.ProjectRef != "osint-tools" || input.ProjectRoot != "/home/loomadmin/loom-box/Projects/osint-tools" {
-				t.Fatalf("unexpected backend register body: %#v", input)
-			}
-			response.WriteJSON(w, http.StatusOK, response.Success("corr_http", projects.RegisterProjectContractResult{
-				Detail: projects.ProjectRegistrationDetail{
-					Project: projects.ProjectDetail{Project: projects.Project{
-						ProjectID: "project_osint_tools",
-						Slug:      "osint-tools",
-						Name:      "OSINT Tools",
-						Status:    "active",
-					}},
-					Registration: &projects.ProjectContractRegistration{
-						ProjectRoot:          "/home/loomadmin/loom-box/Projects/osint-tools",
-						ContractPath:         "/home/loomadmin/loom-box/Projects/osint-tools/.loom/project.yaml",
-						RegistrationStatus:   projects.ProjectRegistrationStatusRegistered,
-						RegistrationRevision: 2,
-					},
-				},
-				Updated: true,
-			}))
-		default:
-			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
-		}
-	}))
-	defer server.Close()
-	t.Setenv("LOOM_MAIN_URL", server.URL)
-
-	configPath := filepath.Join(t.TempDir(), "loom.env")
-	if err := os.WriteFile(configPath, []byte(strings.Join([]string{
-		"LOOM_NODE_ID=macbook",
-		"LOOM_NODE_KIND=workspace",
-		"LOOM_NODE_ROLE=workspace",
-		"LOOM_RUNTIME_CLASS=workspace",
-		"LOOM_MAIN_URL=" + server.URL,
-		"",
-	}, "\n")), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	stdout, stderr, err := executeRootCommand(
-		"--config", configPath,
-		"project", "facet", "add", "osint-tools", "notes",
-		"--backend",
-	)
-	if err != nil {
-		t.Fatalf("backend facet add apply returned error: %v stderr=%s stdout=%s", err, stderr, stdout)
-	}
-	if !sawFacetAdd || !sawRegister {
-		t.Fatalf("expected facet add and register requests, facet_add=%t register=%t", sawFacetAdd, sawRegister)
-	}
-	for _, want := range []string{
-		"Project facets: updated",
-		"Project registration: updated",
-		"Registration: registered",
-		"Revision: 2",
-		"Backend: " + server.URL,
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("stdout missing %q:\n%s", want, stdout)
 		}
 	}
 }
@@ -1145,8 +486,8 @@ func TestProjectDoctorBackendCommandUsesRemoteAnalysisReport(t *testing.T) {
 	}
 }
 
-func TestProjectArchiveCommandsUseRemoteArchiveEndpoints(t *testing.T) {
-	var sawArchive, sawInspect, sawRestore bool
+func TestProjectCLIInspectsOlderOriginalAndRetiresNewAdmissions(t *testing.T) {
+	var sawInspect bool
 	detail := projectArchiveCommandTestDetail()
 	manifest := storagearchive.ProjectRuntimeArchiveManifest{
 		ProjectRuntimeArchiveID: "project_runtime_archive_test",
@@ -1160,23 +501,6 @@ func TestProjectArchiveCommandsUseRemoteArchiveEndpoints(t *testing.T) {
 	archiveState := json.RawMessage(`{"status":"archived","project_runtime_archive_id":"project_runtime_archive_test","runtime_manifest_path":"/srv/loom/archive/osint-tools/runtime.json","source_ref":"main/Backups/Projects/osint-tools/current","target_path":"main/Archive/Projects/osint-tools","safe_to_delete":true}`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects/osint-tools/archive":
-			sawArchive = true
-			var input storagearchive.ProjectArchiveInput
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Fatalf("decode archive body: %v", err)
-			}
-			if !input.DryRun || input.TargetPath != "main/Archive/Projects/osint-tools" {
-				t.Fatalf("unexpected archive input: %#v", input)
-			}
-			response.WriteJSON(w, http.StatusOK, response.Success("corr_test", storagearchive.ProjectArchiveResult{
-				Project:             detail,
-				RuntimeManifest:     manifest,
-				RuntimeManifestPath: "/srv/loom/archive/osint-tools/runtime.json",
-				ArchiveState:        archiveState,
-				DryRun:              true,
-				SafeToDelete:        true,
-			}))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/osint-tools/archive/inspect":
 			sawInspect = true
 			response.WriteJSON(w, http.StatusOK, response.Success("corr_test", storagearchive.ProjectArchiveInspectResult{
@@ -1185,21 +509,6 @@ func TestProjectArchiveCommandsUseRemoteArchiveEndpoints(t *testing.T) {
 				RuntimeManifest:     &manifest,
 				RuntimeManifestPath: "/srv/loom/archive/osint-tools/runtime.json",
 			}))
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects/osint-tools/archive/restore":
-			sawRestore = true
-			var input storagearchive.ProjectArchiveRestoreInput
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Fatalf("decode restore body: %v", err)
-			}
-			if !input.DryRun || input.ToNode != "macbook" {
-				t.Fatalf("unexpected restore input: %#v", input)
-			}
-			response.WriteJSON(w, http.StatusOK, response.Success("corr_test", storagearchive.ProjectArchiveRestorePlan{
-				Project:      detail,
-				ArchiveState: archiveState,
-				Steps:        []storagearchive.ProjectArchivePlanStep{{Key: "storage", Kind: "restore", Status: "would_restore", Summary: "Restore project files."}},
-				DryRun:       true,
-			}))
 		default:
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
@@ -1207,119 +516,40 @@ func TestProjectArchiveCommandsUseRemoteArchiveEndpoints(t *testing.T) {
 	defer server.Close()
 
 	configPath := writeProjectBackendInstallManifest(t, server.URL)
-	stdout, stderr, err := executeRootCommand("--config", configPath, "project", "archive", "osint-tools", "--dry-run", "--to", "main/Archive/Projects/osint-tools")
-	if err != nil {
-		t.Fatalf("project archive returned error: %v stderr=%s stdout=%s", err, stderr, stdout)
+	for _, args := range [][]string{{"archive", "osint-tools", "--dry-run"}, {"archive", "restore", "osint-tools", "--dry-run"}} {
+		if _, _, err := executeRootCommand(append([]string{"--config", configPath, "project"}, args...)...); err == nil {
+			t.Fatalf("retired command accepted: %v", args)
+		}
 	}
-	if !strings.Contains(stdout, "Project archive: dry-run") || !strings.Contains(stdout, "loom project archive restore osint-tools --dry-run") {
-		t.Fatalf("archive output missing expected guidance:\n%s", stdout)
-	}
-	stdout, stderr, err = executeRootCommand("--config", configPath, "project", "archive", "inspect", "osint-tools")
+	stdout, stderr, err := executeRootCommand("--config", configPath, "project", "archive", "inspect", "osint-tools")
 	if err != nil {
 		t.Fatalf("project archive inspect returned error: %v stderr=%s stdout=%s", err, stderr, stdout)
 	}
 	if !strings.Contains(stdout, "Project archive inspect") || !strings.Contains(stdout, "project_runtime_archive_test") {
 		t.Fatalf("inspect output missing expected fields:\n%s", stdout)
 	}
-	stdout, stderr, err = executeRootCommand("--config", configPath, "project", "archive", "restore", "osint-tools", "--dry-run", "--to-node", "macbook")
-	if err != nil {
-		t.Fatalf("project archive restore returned error: %v stderr=%s stdout=%s", err, stderr, stdout)
-	}
-	if !strings.Contains(stdout, "Project archive restore plan") || !strings.Contains(stdout, "would_restore") {
-		t.Fatalf("restore output missing expected fields:\n%s", stdout)
-	}
-	if !sawArchive || !sawInspect || !sawRestore {
-		t.Fatalf("expected archive, inspect, and restore endpoints, saw archive=%t inspect=%t restore=%t", sawArchive, sawInspect, sawRestore)
+	if !sawInspect {
+		t.Fatal("historical inspection request missing")
 	}
 }
 
-func TestProjectScaffoldCleanupCommandRemovesUntouchedExamples(t *testing.T) {
-	dir := t.TempDir()
+func legacyScheduleCleanupFixture(t *testing.T) (projectcontracts.ScaffoldResult, string) {
+	t.Helper()
 	scaffold, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
-		Name:      "Cleanup CLI",
+		Name:      "Everything Template",
 		OwnerNode: "main",
-		Directory: dir,
-		Facets:    []string{"scripts", "workflows", "schedules", "direct_events"},
+		Directory: t.TempDir(),
+		Facets:    []string{"schedules"},
 	})
 	if err != nil {
-		t.Fatalf("scaffold project: %v", err)
+		t.Fatal(err)
 	}
-	stdout, stderr, err := executeRootCommand("project", "scaffold", "cleanup", scaffold.ProjectRoot)
-	if err != nil {
-		t.Fatalf("scaffold cleanup returned error: %v stderr=%s", err, stderr)
+	const fixture = "../../examples/projects/everything-template/schedules/example_schedule"
+	example := filepath.Join(scaffold.ProjectRoot, "schedules", "example_schedule")
+	if err := os.CopyFS(example, os.DirFS(fixture)); err != nil {
+		t.Fatal(err)
 	}
-	for _, want := range []string{
-		"Project scaffold cleanup: cleaned",
-		"Packages: 4 removed",
-		"loom project validate " + scaffold.ProjectRoot,
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Fatalf("stdout missing %q:\n%s", want, stdout)
-		}
-	}
-	for _, rel := range []string{
-		"scripts/hello_world",
-		"workflows/example_workflow",
-		"schedules/example_schedule",
-		"direct_events/example_event",
-	} {
-		if _, err := os.Stat(filepath.Join(scaffold.ProjectRoot, filepath.FromSlash(rel))); !os.IsNotExist(err) {
-			t.Fatalf("expected %s to be removed, stat err=%v", rel, err)
-		}
-	}
-}
-
-func TestProjectScaffoldCleanupCommandDryRunJSON(t *testing.T) {
-	dir := t.TempDir()
-	scaffold, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
-		Name:      "Cleanup CLI Dry",
-		OwnerNode: "main",
-		Directory: dir,
-		Facets:    []string{"scripts", "workflows", "schedules", "direct_events"},
-	})
-	if err != nil {
-		t.Fatalf("scaffold project: %v", err)
-	}
-	stdout, stderr, err := executeRootCommand("--json", "project", "scaffold", "cleanup", scaffold.ProjectRoot, "--dry-run")
-	if err != nil {
-		t.Fatalf("scaffold cleanup dry-run returned error: %v stderr=%s", err, stderr)
-	}
-	var result projectcontracts.ScaffoldCleanupResult
-	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
-		t.Fatalf("decode scaffold cleanup json: %v output=%s", err, stdout)
-	}
-	if !result.DryRun || len(result.Removed) != 4 || result.Validation.State != projectcontracts.ScaffoldValidationPlannedOnly {
-		t.Fatalf("unexpected cleanup dry-run result: %#v", result)
-	}
-	if _, err := os.Stat(filepath.Join(scaffold.ProjectRoot, "scripts", "hello_world")); err != nil {
-		t.Fatalf("dry-run should leave scaffold examples in place: %v", err)
-	}
-}
-
-func TestProjectScaffoldCommandExistingDestinationRequiresForce(t *testing.T) {
-	dir := t.TempDir()
-	if _, _, err := executeRootCommand(
-		"project", "scaffold", "Existing Project",
-		"--owner-node", "main",
-		"--directory", dir,
-	); err != nil {
-		t.Fatalf("initial scaffold returned error: %v", err)
-	}
-	if _, _, err := executeRootCommand(
-		"project", "scaffold", "Existing Project",
-		"--owner-node", "main",
-		"--directory", dir,
-	); err == nil {
-		t.Fatal("expected existing destination to fail without force")
-	}
-	if _, _, err := executeRootCommand(
-		"project", "scaffold", "Existing Project",
-		"--owner-node", "main",
-		"--directory", dir,
-		"--force",
-	); err != nil {
-		t.Fatalf("forced scaffold returned error: %v", err)
-	}
+	return scaffold, example
 }
 
 func initCLIBoxFixture(t *testing.T, profile string) string {
@@ -1529,44 +759,6 @@ facets:
 	}
 }
 
-func TestProjectRegisterCommandFailsInvalidContractBeforeTransport(t *testing.T) {
-	root := writeProjectContractFixture(t, `
-kind: loom.project
-schema_version: project.contract.v0.3
-project:
-  slug: Invalid Slug
-  name: Gmail Automation
-  owner_node: main
-`)
-	stdout, _, err := executeRootCommand("project", "register", root)
-	if err == nil {
-		t.Fatal("expected invalid register to fail")
-	}
-	if !strings.Contains(stdout, "project.slug_invalid") {
-		t.Fatalf("expected validation output before transport, got:\n%s", stdout)
-	}
-}
-
-func TestProjectRegisterStrictFailsWarningsBeforeTransport(t *testing.T) {
-	root := writeProjectContractFixture(t, `
-kind: loom.project
-schema_version: project.contract.v0.3
-project:
-  slug: gmail-automation
-  name: Gmail Automation
-  owner_node: main
-facets:
-  workflows: true
-`)
-	stdout, _, err := executeRootCommand("project", "register", root, "--strict")
-	if err == nil {
-		t.Fatal("expected strict warning-only register to fail")
-	}
-	if !strings.Contains(stdout, "facet.folder_missing") {
-		t.Fatalf("expected strict validation output before transport, got:\n%s", stdout)
-	}
-}
-
 func TestNormalizeProjectRootOverride(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
@@ -1598,7 +790,9 @@ func TestNormalizeProjectRootOverride(t *testing.T) {
 }
 
 func executeRootCommand(args ...string) (string, string, error) {
-	cmd := NewRootCommand()
+	// Exercise the Project constructor alongside the other unit fixtures.
+	// Process tests use the installed entry point without it.
+	cmd := newProjectTestRoot()
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.SetOut(&stdout)
@@ -1675,94 +869,4 @@ func writeProjectBackendInstallManifest(t *testing.T, mainURL string) string {
 		t.Fatalf("write install manifest: %v", err)
 	}
 	return manifestPath
-}
-
-func TestProjectCreateCallerLocalOutputAndLegacyScaffold(t *testing.T) {
-	parent := t.TempDir()
-	stdout, stderr, err := executeRootCommand("--json", "project", "create", "Local plain", "--owner-node", "main", "--directory", parent)
-	if err != nil {
-		t.Fatalf("create: %v %s", err, stderr)
-	}
-	var result projectcontracts.ScaffoldResult
-	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
-		t.Fatal(err)
-	}
-	if result.ExecutionLocation != "caller_local" || result.OwnerNode != "main" || result.Mode != projectcontracts.ScaffoldModeDeclaration {
-		t.Fatalf("location: %+v", result)
-	}
-	stdout, stderr, err = executeRootCommand("--json", "project", "scaffold", "Legacy plain", "--owner-node", "main", "--preset", "minimal", "--directory", parent)
-	if err != nil {
-		t.Fatalf("legacy scaffold: %v %s", err, stderr)
-	}
-	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := projectcontracts.LoadProject(result.ProjectRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if loaded.Contract.SchemaVersion != projectcontracts.ProjectSchemaV04 || !loaded.Contract.Facets["notes"] || !loaded.Contract.Facets["backup_policy"] {
-		t.Fatal("legacy preset default changed")
-	}
-}
-
-func TestProjectCreateBackendResolution(t *testing.T) {
-	called := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/project-scaffolds" {
-			t.Errorf("unexpected endpoint: %s", r.URL.Path)
-			w.WriteHeader(400)
-			return
-		}
-		var input projectcontracts.ScaffoldOptions
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-			t.Error(err)
-		}
-		if input.Mode != projectcontracts.ScaffoldModeDeclaration || input.Directory != "" || input.OwnerNode != "main" || !input.DryRun {
-			t.Errorf("input: %+v", input)
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success("corr_test", projectcontracts.ScaffoldResult{OK: true, Mode: projectcontracts.ScaffoldModeDeclaration, ProjectRoot: "/backend/box/Projects/backend-plain", OwnerNode: "main", DirSource: projectcontracts.ScaffoldDirectoryBox, BoxDefault: true, Files: []projectcontracts.ScaffoldFileResult{}}))
-	}))
-	defer server.Close()
-	configPath := writeProjectBackendInstallManifest(t, server.URL)
-	stdout, stderr, err := executeRootCommand("--json", "--config", configPath, "project", "create", "Backend plain", "--owner-node", "main", "--backend", "--dry-run")
-	if err != nil {
-		t.Fatalf("backend: %v %s", err, stderr)
-	}
-	var result projectcontracts.ScaffoldResult
-	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
-		t.Fatal(err)
-	}
-	if !called || result.ExecutionLocation != "configured_backend" || result.ProjectRoot != "/backend/box/Projects/backend-plain" {
-		t.Fatalf("location: %+v", result)
-	}
-}
-
-func TestProjectCreateRegistrationFailurePreservesCreatedFiles(t *testing.T) {
-	calls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if r.URL.Path == "/v1/project-scaffolds" {
-			response.WriteJSON(w, http.StatusServiceUnavailable, struct {
-				response.ErrorEnvelope
-				Data projectcontracts.ScaffoldResult `json:"data"`
-			}{response.ErrorEnvelope{Error: response.ErrorBody{Code: "project.context_pending", Summary: "Registration unavailable"}}, projectcontracts.ScaffoldResult{SourceState: "source_created", ContextState: "context_pending", Mode: projectcontracts.ScaffoldModeDeclaration, ProjectID: "project_01ARZ3NDEKTSV4RRFFQ69G5FAV", ProjectRoot: "/fixture/created", Slug: "created", Files: []projectcontracts.ScaffoldFileResult{{Path: ".loom/project.yaml", Action: "created"}}}})
-			return
-		}
-		http.Error(w, "fixture registration unavailable", http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-	configPath := writeProjectBackendInstallManifest(t, server.URL)
-	stdout, _, err := executeRootCommand("--json", "--config", configPath, "project", "create", "Created", "--owner-node", "main", "--backend", "--register")
-	if err == nil || calls != 1 {
-		t.Fatalf("registration refusal not returned: %v calls=%d", err, calls)
-	}
-	var partial projectcontracts.ScaffoldResult
-	if err := json.NewDecoder(strings.NewReader(stdout)).Decode(&partial); err != nil {
-		t.Fatal(err)
-	}
-	if partial.ContextState != "context_pending" || partial.ProjectRoot != "/fixture/created" || len(partial.Files) != 1 || partial.Files[0].Action != "created" {
-		t.Fatalf("partial effects lost: %s", stdout)
-	}
 }

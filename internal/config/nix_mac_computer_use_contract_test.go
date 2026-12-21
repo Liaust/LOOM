@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -21,7 +20,7 @@ const macRender = `actual: let system = (import ./tests/nix/legacy_agent_host.ni
    loom.morathustra.recoveryEnabled = lib.mkForce false;
    loom.morathustra.recoveryPublicKey = lib.mkForce "";
    loom.mina = { selected = true; enable = true; browserEnabled = true; externalAccountsEnabled = true;
-     externalAccountBinding = old.loom.morathustra.externalAccountBinding;
+     externalAccountBinding = system.fixtureBinding "mina";
      model = old.loom.morathustra.model; modelProvider = old.loom.morathustra.modelProvider;
    };
  };
@@ -29,16 +28,17 @@ const macRender = `actual: let system = (import ./tests/nix/legacy_agent_host.ni
  minaOn = (system.extendModules { modules = [ minaBase { loom.mina.macComputerUseEnabled = true; } ]; }).config;
  minaPinned = (system.extendModules { modules = [ minaBase { loom.mina = {
    macComputerUseEnabled = true;
-   macComputerUseBindingSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+   macComputerUseBindingSHA256 = builtins.concatStringsSep "" (builtins.genList (_: "a") 64);
  }; } ]; }).config;
- selectedOnly = (system.extendModules { modules = [ minaBase ({ lib, ... }: {
+ failures = system.fixtureFailures;
+ independent = (system.extendModules { modules = [ minaBase ({lib,...}: {
    loom.mina.enable = lib.mkForce false;
    loom.mina.macComputerUseEnabled = true;
  }) ]; }).config;
- failures = c: map (a: a.message) (builtins.filter (a: !a.assertion) c.assertions);
  conflicts = [
    (system.extendModules { modules = [{ loom.mina.macComputerUseEnabled = true; }]; }).config
    (system.extendModules { modules = [ minaBase { loom.morathustra.macComputerUseEnabled = true; } ]; }).config
+   (system.extendModules { modules = [ minaBase ({lib,...}: { loom.mina.selected = lib.mkForce false; loom.mina.enable = lib.mkForce false; loom.mina.macComputerUseEnabled = true; }) ]; }).config
    (system.extendModules { modules = [({lib,...}: { loom.morathustra.enable = lib.mkForce false; loom.morathustra.macComputerUseEnabled = true; })]; }).config
    (system.extendModules { modules = [{ loom.mina.enable = true; loom.morathustra.macComputerUseEnabled = true; loom.mina.macComputerUseEnabled = true; }]; }).config
  ];
@@ -78,18 +78,37 @@ const macRender = `actual: let system = (import ./tests/nix/legacy_agent_host.ni
    old = capture old "morathustra"; oldOn = capture oldOn "morathustra";
    mina = capture mina "mina"; minaOn = capture minaOn "mina";
    minaPinned = capture minaPinned "mina";
-   selectedOnly = {
-     failed = failures selectedOnly;
-     environment = selectedOnly.loom.mina.macComputerUseEnvironment;
-     packages = map toString selectedOnly.users.users.agents.packages;
-     gateway = selectedOnly.systemd.services ? loom-mina;
-   };
    pinnedBridge = (f.packages.x86_64-linux.mac-computer-use-bridge.overrideAttrs (_: {
      pinnedBindingSHA256 = minaPinned.loom.mina.macComputerUseBindingSHA256;
    })).drvPath;
    conflicts = map failures conflicts;
+   independent = {
+     failed = failures independent;
+     gateway = independent.systemd.services ? loom-mina;
+     packages = map toString independent.users.users.agents.packages;
+   };
    conflictActivationRefused = !(builtins.tryEval (builtins.head conflicts).system.build.toplevel.drvPath).success;
-   connector = builtins.listToAttrs (map (system: { name = system; value = toString f.packages.${system}.mac-computer-use-bridge; }) [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ]);
+   connector = builtins.listToAttrs (map (system: let
+     packages = f.packages.${system};
+     p = packages.mac-computer-use-bridge;
+     lock = builtins.fromJSON p.dependencyLock.text;
+     lockPath = builtins.unsafeDiscardStringContext (toString p.dependencyLock);
+     upstream = f.inputs.hermes-upstream;
+     lib = f.inputs.nixpkgs.lib;
+   in { name = system; value = {
+     path = toString p;
+     inherit (p) system buildCommand;
+     sharedLock = lib.hasInfix "cp ${lockPath} " p.buildCommand
+       && lib.hasInfix lockPath packages.hermes-agent.postInstall
+       && lock.cua.artifact.size_bytes == 68476207
+       && lock.cua.artifact.observed_sha256 == lock.cua.artifact.published_sha256
+       && lock.cua.artifact.published_sha256 == "41333e2367a52dbfee27bbd44187ed1bbfe497a6aa66d5463c6bd05dd6e01500"
+       && lock.cua.bundle == { id = "com.trycua.driver"; version = "0.26.1"; };
+     patchLock = lock.hermes.revision == upstream.rev
+       && builtins.length (builtins.attrNames lock.hermes.file_sha256) == 6
+       && lib.all (name: builtins.hashFile "sha256" ("${upstream}/" + name) == lock.hermes.file_sha256.${name})
+         (builtins.attrNames lock.hermes.file_sha256);
+   }; }) [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ]);
  }`
 
 type macSnapshot struct {
@@ -149,8 +168,8 @@ func TestNixMacComputerUseRuntimeRender(t *testing.T) {
 	nix := "/nix/var/nix/profiles/default/bin/nix"
 	if p, err := exec.LookPath("nix"); err == nil {
 		nix = p
-	} else if _, err := os.Stat(nix); err != nil {
-		t.Skip("Mac runtime render requires Nix")
+	} else if _, err := os.Stat(nix); os.IsNotExist(err) {
+		t.Skip("Mac computer-use render requires Nix")
 	}
 	cmd := exec.Command(nix, "--extra-experimental-features", "nix-command flakes", "eval", "--offline", "--impure", "--json", ".#nixosConfigurations.hardware-main", "--apply", macRender)
 	cmd.Dir = minaRepo(t)
@@ -162,14 +181,16 @@ func TestNixMacComputerUseRuntimeRender(t *testing.T) {
 	}
 	var result struct {
 		Old, OldOn, Mina, MinaOn, MinaPinned macSnapshot
-		PinnedBridge                         string
-		Conflicts                            [][]string
-		ConflictActivationRefused            bool
-		Connector                            map[string]string
-		SelectedOnly                         struct {
+		Independent                          struct {
 			Failed, Packages []string
-			Environment      map[string]string
 			Gateway          bool
+		}
+		PinnedBridge              string
+		Conflicts                 [][]string
+		ConflictActivationRefused bool
+		Connector                 map[string]struct {
+			Path, System, BuildCommand string
+			SharedLock, PatchLock      bool
 		}
 	}
 	if err := json.Unmarshal(b, &result); err != nil {
@@ -193,20 +214,18 @@ func TestNixMacComputerUseRuntimeRender(t *testing.T) {
 			}
 		}
 	}
-	if !result.ConflictActivationRefused || len(result.Conflicts) != 4 {
+	if !result.ConflictActivationRefused || len(result.Conflicts) != 5 {
 		t.Fatal("missing selector refusal")
 	}
-	for _, v := range result.Conflicts {
+	for i, v := range result.Conflicts {
 		if len(v) == 0 {
-			t.Fatal("orphan/retired/conflicting opt-in admitted")
+			t.Fatalf("orphan/retired/conflicting opt-in %d admitted", i)
 		}
 	}
-	bridge := result.Connector["x86_64-linux"]
-	if len(result.SelectedOnly.Failed) != 0 || result.SelectedOnly.Gateway ||
-		!slices.Contains(result.SelectedOnly.Packages, bridge) ||
-		result.SelectedOnly.Environment["HERMES_CUA_DRIVER_CMD"] != bridge+"/bin/loom-mac-computer-use-bridge" ||
-		result.SelectedOnly.Environment["HERMES_MAC_BINDING"] != "/etc/loom-mac-computer-use/binding.json" {
-		t.Fatal("selected MINA Mac route must remain explicitly bound without the legacy gateway")
+	// A selected MINA can use the tool even without the legacy gateway.
+	if len(result.Independent.Failed) != 0 || result.Independent.Gateway ||
+		!slices.Contains(result.Independent.Packages, result.Connector["x86_64-linux"].Path) {
+		t.Fatal("independent MINA tool selection failed")
 	}
 	for _, v := range []*macSnapshot{&result.Old, &result.OldOn, &result.Mina, &result.MinaOn} {
 		if len(v.Failed) > 0 {
@@ -258,7 +277,7 @@ func TestNixMacComputerUseRuntimeRender(t *testing.T) {
 		if off.Selector != "" || off.Env["HERMES_MAC_BINDING"] != "" || off.Env["HERMES_CUA_DRIVER_CMD"] != "" || strings.Contains(off.Bwrap, "loom-mac-computer-use") {
 			t.Fatal("disabled route escaped")
 		}
-		bridge := result.Connector["x86_64-linux"]
+		bridge := result.Connector["x86_64-linux"].Path
 		if on.Env["HERMES_CUA_DRIVER_CMD"] != bridge+"/bin/loom-mac-computer-use-bridge" || on.Env["HERMES_MAC_BINDING"] != "/etc/loom-mac-computer-use/binding.json" {
 			t.Fatal("canonical binding/installed bridge mismatch")
 		}
@@ -311,7 +330,7 @@ func TestNixMacComputerUseRuntimeRender(t *testing.T) {
 		if !reflect.DeepEqual(want, onSkills["disabled"]) {
 			t.Fatal("unrelated skill disabled choice changed")
 		}
-		// Marshal copies so the receipt retains the real enabled and disabled lists.
+		// Do not mutate the actual enabled and disabled settings under comparison.
 		clone := map[string]any{}
 		for k, v := range onSkills {
 			clone[k] = v
@@ -324,29 +343,14 @@ func TestNixMacComputerUseRuntimeRender(t *testing.T) {
 			t.Fatal("unrelated model/context/skill baseline changed")
 		}
 	}
-	if len(result.Connector) != 3 {
-		t.Fatal("exported connector platform set changed")
-	}
-	// Source evaluation must not require a maintainer's previously realized store
-	// output. The output hash changes when the pinned package inputs change.
-	for _, platform := range []string{"aarch64-darwin", "x86_64-linux", "aarch64-linux"} {
-		out := result.Connector[platform]
-		if !strings.HasPrefix(out, "/nix/store/") || !strings.HasSuffix(out, "-loom-mac-computer-use-bridge-0.1.0") || filepath.Clean(out) != out {
-			t.Errorf("invalid connector output for %s: %q", platform, out)
+	// Store output hashes change with source inputs and cannot be a portable
+	// fixture. Check the actual package recipes, not locally realized binaries.
+	for _, platform := range []string{"aarch64-darwin", "aarch64-linux", "x86_64-linux"} {
+		p := result.Connector[platform]
+		if p.System != platform || !strings.HasPrefix(p.Path, "/nix/store/") ||
+			!strings.HasSuffix(p.Path, "-loom-mac-computer-use-bridge-0.1.0") || !p.SharedLock || !p.PatchLock {
+			t.Fatalf("connector package/pin mismatch for %s", platform)
 		}
-	}
-	receipt := filepath.Join(minaRepo(t), ".loom-acceptance/main-mac-wiring")
-	if err := os.MkdirAll(receipt, 0700); err != nil {
-		t.Fatal(err)
-	}
-	b, err = json.MarshalIndent(result, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(receipt, "render.json"), b, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(receipt, "render-apply.nix"), []byte(macRender), 0600); err != nil {
-		t.Fatal(err)
+		require(p.BuildCommand, "loom-mac-computer-use-setup", "loom-mac-computer-use-bridge", "loom-mac-endpoint", "payload-sha256.json")
 	}
 }

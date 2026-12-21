@@ -10,6 +10,8 @@ model weights, or external application binaries.
 | Material | Origin and license |
 | --- | --- |
 | Geist and Geist Mono font files | Vercel and basement.studio; SIL Open Font License 1.1. Full notice is retained at [fonts/LICENSE.txt](internal/minidashboard/web/fonts/LICENSE.txt). |
+| Capacitor iOS app scaffold | Drifty Co.; [MIT notice](licenses/capacitor-MIT.txt) for the template, including AppDelegate, placeholder icon and splash assets. |
+| OpenClaw icon | OpenClaw control UI; [upstream MIT notice](modules/loom-work/OpenClaw-LICENSE) included alongside the Herdr integration. |
 | Hermes compatibility patches | Against NousResearch/hermes-agent, pinned in `flake.lock`; upstream MIT notice retained at [licenses/hermes-MIT.txt](licenses/hermes-MIT.txt). LOOM changes cover native profile/runtime integration, desktop/browser access and compatibility repairs. |
 | ORCA folder bootstrap patch | Against stablyai/orca 1.4.191; upstream MIT notice retained at [licenses/orca-MIT.txt](licenses/orca-MIT.txt). LOOM changes expose the non-Git folder CLI path. |
 | Cua contract integration | The adapter and selected compatibility fixtures refer to trycua/cua's pinned driver contract; upstream MIT notice retained at [licenses/cua-MIT.txt](licenses/cua-MIT.txt). |
@@ -25,6 +27,9 @@ patched packages and preserve any additional notices those packages contain.
 - **Go libraries:** exact modules/checksums are in `go.mod` and `go.sum`.
   Upstream licenses remain with the modules; a future binary distribution must
   include the notices applicable to its linked dependency set.
+- **iPhone:** Capacitor, Swift packages, editor and renderer dependencies are
+  separately resolved. See `modules/workspace-mobile/package-lock.json` and
+  the iOS project for the package declarations.
 - **Desktop JavaScript libraries and Electron:** exact direct and transitive
   versions are in `modules/workspace-electron/package-lock.json`. The renderer
   uses independently licensed editor, parser, PDF, graph, chart and icon

@@ -28,7 +28,7 @@ TMP_ROOT="${TMP_ROOT%/}"
 TMP_DIR="$(mktemp -d "$TMP_ROOT/loom-v0-5-3-launchd-setup.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-HOME_DIR="$TMP_DIR/home/leonardo"
+HOME_DIR="$TMP_DIR/home/operator"
 BOX_PATH="$HOME_DIR/LOOM Box"
 MAIN_URL="http://10.44.0.2:8080"
 PLIST_PATH="$HOME_DIR/Library/LaunchAgents/local.loom.node-agent.plist"
@@ -48,7 +48,7 @@ COMMON_ARGS=(
   --install-mode service
   --service-manager launchd
   --home-dir "$HOME_DIR"
-  --user-name leonardo
+  --user-name operator
   --box-path "$BOX_PATH"
 )
 

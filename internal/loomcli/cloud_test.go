@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -45,7 +46,7 @@ func TestCloudSnapshotStatusSummaryPreservesJSONInventory(t *testing.T) {
 		response.WriteJSON(w, http.StatusOK, response.Success("cloud", report))
 	})
 	defer stop()
-	out, stderr, err := executeRootCommand("--socket", socket, "cloud", "snapshot", "status")
+	out, stderr, err := executeRootCommand("--socket", socket, "backup", "remote", "status")
 	if err != nil || len(out) > 2000 || strings.Contains(out, "remote-inventory-") {
 		t.Fatalf("inventory dumped: %s %s %v", out, stderr, err)
 	}
@@ -54,7 +55,7 @@ func TestCloudSnapshotStatusSummaryPreservesJSONInventory(t *testing.T) {
 			t.Fatalf("missing %q: %s", want, out)
 		}
 	}
-	out, _, err = executeRootCommand("--socket", socket, "--json", "cloud", "snapshot", "status")
+	out, _, err = executeRootCommand("--socket", socket, "--json", "backup", "remote", "status")
 	var decoded response.Envelope[localclient.CloudSnapshotStatusReport]
 	if err != nil || json.Unmarshal([]byte(out), &decoded) != nil || len(decoded.Data.Snapshots.Snapshots) != 100 || decoded.Data.Snapshots.Snapshots[0].RemoteURI != "remote-inventory-0" || decoded.Data.Producer.LatestUpload.OperationID != "upload" || decoded.Data.Producer.LatestUpload.CapturedAt != nil || !decoded.Data.Producer.LatestUpload.FinishedAt.Equal(finished) || !decoded.Data.Producer.ObservedAt.Equal(observed) {
 		t.Fatalf("JSON detail lost: %s %v", out, err)
@@ -65,6 +66,27 @@ func TestCloudSnapshotStatusSummaryPreservesJSONInventory(t *testing.T) {
 	renderCloudSnapshotList(cmd, list)
 	if !strings.Contains(inventory.String(), "remote-inventory-0") || !strings.Contains(inventory.String(), "remote-inventory-99") {
 		t.Fatal("explicit list lost detail")
+	}
+}
+
+func TestCloudSnapshotStatusOpenClawIncomplete(t *testing.T) {
+	report := localclient.CloudSnapshotStatusReport{
+		Cloud: cloudstorage.StatusReport{Status: "reachable"},
+		Producer: maintenance.CloudProtectionStatus{Verification: "failed", LatestUpload: &maintenance.CloudUploadEvidence{
+			Result: "failed", FailureCode: "openclaw_recovery_incomplete", ArchiveRef: "saved",
+		}},
+	}
+	socket, stop := startStorageCommandServer(t, func(w http.ResponseWriter, r *http.Request) {
+		response.WriteJSON(w, http.StatusOK, response.Success("cloud", report))
+	})
+	defer stop()
+	out, _, err := executeRootCommand("--socket", socket, "backup", "remote", "status")
+	if err != nil || !strings.Contains(out, "Backup incomplete: Borg saved the archive") || !strings.Contains(out, "OpenClaw") {
+		t.Fatalf("missing coverage warning: %s %v", out, err)
+	}
+	out, _, err = executeRootCommand("--socket", socket, "--plain", "backup", "remote", "status")
+	if err != nil || strings.TrimSpace(out) != "incomplete" {
+		t.Fatalf("plain status: %s %v", out, err)
 	}
 }
 
@@ -250,7 +272,7 @@ func TestCloudRestoreDrillDelegatedTypedFailureDoesNotFallbackOrLeak(t *testing.
 func TestCloudStatusCommandExposesQuietingFlags(t *testing.T) {
 	t.Parallel()
 
-	cmd := NewRootCommand()
+	cmd := ownerTestRoot(newCloudCommand)
 	statusCmd, _, err := cmd.Find([]string{"cloud", "status"})
 	if err != nil {
 		t.Fatalf("Find cloud status returned error: %v", err)
@@ -362,10 +384,11 @@ func TestCloudStatusCommandExposesQuietingFlags(t *testing.T) {
 }
 
 func TestCloudRestoreDrillWiresReviewedAuthorityConfigurationWithoutSerializingConnection(t *testing.T) {
-	secretURL := "postgresql://loom_provenance:credential-MUST-NOT-LEAK@localhost/loom_provenance"
+	secretURL := (&url.URL{Scheme: "postgresql", User: url.UserPassword("loom_provenance", "credential-MUST-NOT-LEAK"), Host: "localhost", Path: "/loom_provenance"}).String()
 	input := cloudstorage.CloudRestoreDrillInput{}
 	runtimeConfig := config.Config{
 		ProvenanceDBURL:             secretURL,
+		MigrationsDir:               "/fixture/private-core-migrations",
 		RestoreAuthoritySocketPath:  "/tmp/restore-authority.sock",
 		RestoreAuthoritySocketOwner: strconv.Itoa(os.Getuid()),
 		RestoreAuthoritySocketGroup: strconv.Itoa(os.Getgid()),
@@ -380,12 +403,15 @@ func TestCloudRestoreDrillWiresReviewedAuthorityConfigurationWithoutSerializingC
 	if input.RestoreAuthority == nil || input.ActiveDatabase != "loom_main" || input.Owner != "loom" || input.ProvenanceDatabaseURL != secretURL || input.ProvenanceTargetDatabase != "loom_provenance_restore_drill_cli" || input.ProvenanceActiveDatabase != "loom_provenance" || input.ProvenanceOwner != "loom_provenance" || input.ProvenanceRestore != nil {
 		t.Fatalf("CLI restore authority wiring = %#v", input)
 	}
+	if input.MigrationsDir != runtimeConfig.MigrationsDir {
+		t.Fatal("explicit local restore did not use the runtime migration directory")
+	}
 	raw, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), secretURL) || strings.Contains(string(raw), "credential-MUST-NOT-LEAK") || strings.Contains(string(raw), "postgresql://") {
-		t.Fatalf("CLI restore input serialized credentials: %s", raw)
+	if strings.Contains(string(raw), secretURL) || strings.Contains(string(raw), "credential-MUST-NOT-LEAK") || strings.Contains(string(raw), "postgresql://") || strings.Contains(string(raw), runtimeConfig.MigrationsDir) {
+		t.Fatalf("CLI restore input serialized private runtime configuration: %s", raw)
 	}
 }
 
@@ -447,7 +473,7 @@ func TestCloudRestoreFailureCLIExposesStableTypedMetadataWithoutRuntimeDetail(t 
 			ErrorCode:        restoreauthority.ErrorDatabaseCreateFailed,
 			CleanupAttempted: true, CleanupSucceeded: true,
 		},
-		Cause: errors.New("postgresql://owner:credential-MUST-NOT-LEAK@localhost/database /private/staging/dump"),
+		Cause: errors.New((&url.URL{Scheme: "postgresql", User: url.UserPassword("owner", "credential-MUST-NOT-LEAK"), Host: "localhost", Path: "/database"}).String() + " /private/staging/dump"),
 	}
 	typed := loomerrors.Wrap(
 		"backup.restore_authority.database_create_failed", "backup", target,
@@ -542,7 +568,7 @@ func TestRenderCloudStatusIncludesCachedRemoteState(t *testing.T) {
 func TestCloudStatusLocalJSONUsesLocalMetadata(t *testing.T) {
 	t.Parallel()
 
-	stdout, stderr, err := executeRootCommand("--json", "cloud", "status", "--local", "--cloud-config", filepath.Join(t.TempDir(), "missing-cloud.json"))
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newCloudCommand), "--json", "cloud", "status", "--local", "--cloud-config", filepath.Join(t.TempDir(), "missing-cloud.json"))
 	if err != nil {
 		t.Fatalf("cloud status --local returned error: %v stderr=%s", err, stderr)
 	}
@@ -561,7 +587,7 @@ func TestCloudStatusLocalJSONUsesLocalMetadata(t *testing.T) {
 func TestCloudSnapshotBackendInitRequiresConfirmJSON(t *testing.T) {
 	t.Parallel()
 
-	stdout, stderr, err := executeRootCommand("--json", "cloud", "snapshot", "backend", "init")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newCloudCommand), "--json", "cloud", "snapshot", "backend", "init")
 	if err == nil {
 		t.Fatal("backend init without --confirm should return an error")
 	}
@@ -580,7 +606,7 @@ func TestCloudSnapshotBackendInitRequiresConfirmJSON(t *testing.T) {
 func TestCloudSnapshotPushDryRunUsesManualWorkerWithoutLocalBackupGeneration(t *testing.T) {
 	t.Parallel()
 
-	stdout, stderr, err := executeRootCommand(
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newCloudCommand),
 		"--json",
 		"cloud", "snapshot", "push",
 		"--allow-non-production",
@@ -646,7 +672,7 @@ func TestCloudSnapshotPushEmitsExactBackupOperationSelectorMetadata(t *testing.T
 		t.Run(test.name, func(t *testing.T) {
 			args := []string{"--socket", socketPath, "--json", "cloud", "snapshot", "push", "--allow-non-production"}
 			args = append(args, test.args...)
-			if stdout, stderr, err := executeRootCommand(args...); err != nil {
+			if stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newCloudCommand), args...); err != nil {
 				t.Fatalf("snapshot push: %v stdout=%s stderr=%s", err, stdout, stderr)
 			}
 			input := <-requests
@@ -683,7 +709,7 @@ func TestCloudSnapshotPushRejectsInvalidBackupOperationSelectorBeforeWorkerCall(
 	defer shutdown()
 	valid := ids.NewMaintenanceOperationID()
 	for _, value := range []string{"", " " + valid, "maintenance_operation_bad", "maintenance_finding_01M19BDYH0HSGQ2JW9B21NXZ38"} {
-		_, _, err := executeRootCommand("--socket", socketPath, "cloud", "snapshot", "push", "--allow-non-production", "--backup-operation-id="+value)
+		_, _, err := executeOwnerCommand(ownerTestRoot(newCloudCommand), "--socket", socketPath, "cloud", "snapshot", "push", "--allow-non-production", "--backup-operation-id="+value)
 		if err == nil || !strings.Contains(err.Error(), "exact maintenance operation ID") {
 			t.Fatalf("selector %q error = %v", value, err)
 		}
@@ -696,7 +722,7 @@ func TestCloudSnapshotPushRejectsInvalidBackupOperationSelectorBeforeWorkerCall(
 func TestCloudSnapshotPushRejectsHistoricalArbitraryRootFlags(t *testing.T) {
 	t.Parallel()
 
-	_, _, err := executeRootCommand("cloud", "snapshot", "push", "--allow-non-production", "--dry-run", "--backup-root", t.TempDir())
+	_, _, err := executeOwnerCommand(ownerTestRoot(newCloudCommand), "cloud", "snapshot", "push", "--allow-non-production", "--dry-run", "--backup-root", t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "unknown flag: --backup-root") {
 		t.Fatalf("historical arbitrary backup root flag error = %v", err)
 	}
@@ -708,7 +734,7 @@ func TestCloudSnapshotVerifyLocalMissingConfigUsesSpecificError(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "missing-cloud.json")
 	stdout, stderr, err := executeRootCommand(
 		"--json",
-		"cloud", "snapshot", "verify", "latest",
+		"backup", "remote", "verify", "latest",
 		"--local",
 		"--cloud-config", configPath,
 	)
@@ -763,13 +789,13 @@ func TestCloudSnapshotVerifyProfilesAreExclusiveAndTyped(t *testing.T) {
 	t.Parallel()
 
 	for _, args := range [][]string{
-		{"cloud", "snapshot", "verify", "latest", "--profile", "rolling_repository", "--max-duration", "1m"},
-		{"cloud", "snapshot", "verify", "--profile", "rolling_repository"},
-		{"cloud", "snapshot", "verify", "exact", "--profile", "metadata", "--max-duration", "1m"},
-		{"cloud", "snapshot", "verify", "latest", "--profile", "archive_data"},
-		{"cloud", "snapshot", "verify", "exact", "--profile", "archive_data", "--max-duration", "1m"},
-		{"cloud", "snapshot", "verify", "exact", "--profile", "full"},
-		{"cloud", "snapshot", "verify", "exact", "--profile", "archive_data", "--root-evidence"},
+		{"backup", "remote", "verify", "latest", "--profile", "rolling_repository", "--max-duration", "1m"},
+		{"backup", "remote", "verify", "--profile", "rolling_repository"},
+		{"backup", "remote", "verify", "exact", "--profile", "metadata", "--max-duration", "1m"},
+		{"backup", "remote", "verify", "latest", "--profile", "archive_data"},
+		{"backup", "remote", "verify", "exact", "--profile", "archive_data", "--max-duration", "1m"},
+		{"backup", "remote", "verify", "exact", "--profile", "full"},
+		{"backup", "remote", "verify", "exact", "--profile", "archive_data", "--root-evidence"},
 	} {
 		if _, _, err := executeRootCommand(args...); err == nil {
 			t.Fatalf("invalid profile args were accepted: %v", args)
@@ -791,7 +817,7 @@ func TestCloudSnapshotVerifyProfilesAreExclusiveAndTyped(t *testing.T) {
 		}))
 	})
 	defer shutdown()
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "--json", "cloud", "snapshot", "verify", "--profile", "rolling_repository", "--max-duration", "10m")
+	stdout, stderr, err := executeRootCommand("--socket", socketPath, "--json", "backup", "remote", "verify", "--profile", "rolling_repository", "--max-duration", "10m")
 	if err != nil || strings.TrimSpace(stderr) != "" {
 		t.Fatalf("rolling verify failed: err=%v stderr=%s stdout=%s", err, stderr, stdout)
 	}
@@ -819,7 +845,7 @@ func TestCloudSnapshotVerifyRootEvidenceUsesExistingMetadataRoute(t *testing.T) 
 		response.WriteJSON(w, http.StatusOK, response.Success("exact", cloudstorage.SnapshotVerifyResult{Status: cloudstorage.SnapshotStatusSucceeded, Profile: input.Profile, SourceManifestSHA256: strings.Repeat("a", 64)}))
 	})
 	defer shutdown()
-	stdout, stderr, err := executeRootCommand("--socket", socket, "--json", "cloud", "snapshot", "verify", "history-exact", "--root-evidence")
+	stdout, stderr, err := executeRootCommand("--socket", socket, "--json", "backup", "remote", "verify", "history-exact", "--root-evidence")
 	if err != nil || stderr != "" || !strings.Contains(stdout, "source_manifest_sha256") {
 		t.Fatalf("root evidence route: %s %s %v", stdout, stderr, err)
 	}

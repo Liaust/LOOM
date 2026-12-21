@@ -24,9 +24,6 @@ facets:
   {{.}}: true
 {{- end}}
 
-provider_defaults:
-  scripts_provider: project
-  workflows_provider: project
 {{if or .HasSyncPolicy .HasBackupPolicy .HasWorkerPolicy .HasSecrets}}
 policies:
 {{- if .HasSyncPolicy}}
@@ -92,7 +89,7 @@ folders; portable LOOM metadata and guidance live under ` + "`" + `.loom/` + "`"
 - Preset: ` + "`{{.Preset}}`" + `
 - Enabled facets: ` + "`{{.FacetList}}`" + `
 
-Start with:
+For changes to LOOM declarations:
 
 ` + "```sh" + `
 loom project validate .
@@ -100,7 +97,8 @@ loom project plan .
 ` + "```" + `
 
 See ` + "`.loom/project.yaml`" + ` for project identity and ` + "`AGENTS.md`" + ` for the
-agent entry point. Registration and activation remain explicit operations.
+agent entry point. Use ` + "`loom project register .`" + ` if the owner wants LOOM to
+track this project. Run project code and native clients directly.
 `
 
 const conciseRootAgentsTemplate = `# Project Agent Entry Point
@@ -112,66 +110,54 @@ Your default working boundary is this project root.
 Resolve the work Box and its operating policy with ` + "`loom box context --json`" + `;
 ancestor instructions outside a member Git root may not have loaded. Actor,
 Box and service account are distinct. Every Company Basecamp write, including
-routine updates/completion and remote drafts, needs the operator's explicit approval.
+routine updates/completion and remote drafts, needs Operator's explicit approval.
 Prepare locally; never mirror Company work into Personal Basecamp/knowledge.
-Normal registration uses this surrounding project's ` + "`.loom`" + `; portable member
-repos/client deliverables need no LOOM SDK, runtime declaration or protocol pack
-for ordinary coding/builds/tests. Main test-host limits do not dictate client
-language or architecture. Declare only requested managed effects.
+Registration is optional. Ordinary code, builds and tests use native tools;
+portable member repos need no LOOM SDK, runtime declaration or protocol pack.
+Use the native owner for services and schedules, without a generic job or
+capability. Declare only requested managed effects.
+Treat older ORCA and Main Provenance instructions as historical only.
 
-Before creating a repository/project or designing an infrastructure-bearing
-feature, plan its fit with deployed LOOM first: owning node/paths, actual build
-support and relevant existing runtime/data owners. Keep this in the existing
-plan, not another approval document. Use ` + "`manage-loom-projects`" + ` for detail;
-small edits need no new ceremony. Keep ordinary application code portable.
+When changing infrastructure, verify the existing owner, real paths, data and
+deployment support in the existing plan. Use ` + "`manage-loom-projects`" + ` when
+you need LOOM-specific details; ordinary edits need no new ceremony.
 
 Report substantial LOOM friction or suspected unsupported features with evidence
 in the project and Basecamp; use ` + "`manage-loom-projects`" + ` for reporting detail.
 Apply the selected Box's write/approval rules to that reporting; Company changes
-are proposals until the operator approves the exact external effect.
+are proposals until Operator approves the exact external effect.
 Continue independent authorized work; do not silently bypass LOOM.
 
 Before changing LOOM declarations or managed resources, read ` + "`.loom/project.yaml`" + `,
 ` + "`.loom/agents/project.md`" + `, and the relevant files under
-` + "`.loom/agents/surfaces/`" + `. Use ` + "`manage-loom-projects`" + ` for project lifecycle work.
+` + "`.loom/agents/surfaces/`" + ` if present.
 
 For known files, use scoped ` + "`rg --files`, `rg`" + ` and direct reads on the owning
 machine, without LOOM search, registration or health preflight. Use Notes for
-discovery and Provenance for relevant durable history; get exact references
+discovery and owning project files for durable decisions; get exact references
 directly. Use local ` + "`--help`" + ` or ` + "`search-loom-docs`" + ` only when needed.
 
-When creating a durable knowledge note, add a supported primary ` + "`type`" + `, useful
-` + "`subject/`" + ` tags and links to existing relevant people/concepts/sources or project
-context. Keep the note with its project; preserve domain properties and tags.
-Use ` + "`people`" + ` for confirmed profiles and ` + "`related`" + ` for other useful links, following
-the shared Notes classification convention. No compulsory global search or
-invented link to fill a field. Code, scratch, generated indexes and imported
-originals do not need this treatment; bulk vault curation is a separate task.
-Links/tags do not equal current authority. Prefer owning-project context, note
-role and substantive chronology, not metadata/import mtimes. A later developed
-view can supersede an early exploration only with contextual evidence; preserve
-historical links, original dates and uncertainty without declaring newer facts true.
+File ordinary folders by moving them. Use Files for a registered folder so
+its location record follows. Filing does not change project status or stop
+services. Keep drafts on refusal; leave indexing and bulk transfers paused.
 
-Capture source-backed decisions, constraints, corrections and unresolved
-questions likely to matter again with ` + "`use-loom-provenance`" + ` and
-` + "`loom provenance candidate register`" + `; preserve actual producer/task identity,
-source posture and replay receipt. Skip routine edits and transient debugging.
-Pending candidates, Basecamp tasks and automatic project projections are not
-accepted semantic truth. Main agents use ` + "`loom provenance`" + `, not another host's
-standalone ledger; workers never adopt a named agent's identity.
+Keep notes, decisions and evidence with their original files. Preserve source
+dates and attribution. Tags, links and direct SQL curation in the dedicated
+Knowledge database are optional. Project workers use their own identity.
 
 Edit canonical project sources only. Never edit generated ` + "`loom-storage`" + `
-views. Validate with ` + "`loom project validate .`" + ` and review
-` + "`loom project plan .`" + ` before registration or activation. Escalate node,
+views. For changes to LOOM metadata, validate with ` + "`loom project validate .`" + `
+and review ` + "`loom project plan .`" + ` before optional project registration.
+Leave storage and backup changes to the responsible owner. Escalate node,
 storage, backup, credential, or LOOM-core defects with evidence instead of
 broadening the project boundary.
 
-Skills provide instructions; they do not grant authority. Proton Pass is the
-credential authority. Keep credential values out of project files. The current
-` + "`.loom/contracts/credentials.yaml`" + ` schema uses logical references bound to
-environment variables or absolute files; direct Proton bindings are deferred.
-Do not store host-specific absolute paths, private agent memory, or identity
-instructions here.
+Use your profile's native skills and CLI, MCP and SSH connections. They do
+not grant authority. New LOOM secrets are private to the creating OpenBao
+profile; another profile needs an explicit grant. Preserve existing logins and
+approved Proton Pass bindings. Project declarations use logical references,
+not secret values. Keep private agent memory and machine-local settings out
+of source.
 
 The optional repository-development pack lives at
 ` + "`.loom/agent-packs/repo-development/`" + `. It is reference and template material,
@@ -189,7 +175,6 @@ This project is identified by ` + "`.loom/project.yaml`" + ` as ` + "`{{.Slug}}`
 by the ` + "`{{.OwnerNode}}`" + ` node. Work with project-relative paths so the same tree
 can be used from a workspace node, main, or an agent-managed checkout.
 
-- Lifecycle state: ` + "`draft`" + `
 - Enabled facets: ` + "`{{.FacetList}}`" + `
 
 Use this loop for contract changes:
@@ -199,13 +184,13 @@ loom project validate .
 loom project plan .
 ` + "```" + `
 
-Registration, activation, watched-root application, and other runtime mutations
-are separate explicit operations. Package-local manifests such as
-` + "`scripts/<key>/loom.script.yaml`" + ` stay with their packages. Keep human content
-in the enabled visible work surfaces and portable LOOM control material under
-` + "`.loom/`" + `. Proton Pass owns credential values. The current credential
-contract accepts logical references with environment-variable or absolute-file
-sources; direct Proton bindings remain deferred.
+Run scripts, services and timers with their native owners. Keep human content
+in its ordinary files and any requested LOOM declarations under ` + "`.loom/`" + `.
+Optional registration is not a condition of file work. Search, offline access
+and verified protection are separate; keep indexing and bulk transfers paused.
+The credential contract still accepts logical references with environment
+or absolute-file sources. It never contains credential values or grants
+access to an OpenBao profile.
 
 This project carries an optional repository-development pack at
 ` + "`.loom/agent-packs/repo-development/`" + `. The pack is not installed into any
@@ -223,31 +208,8 @@ This guidance applies to the ` + "`{{.Facet}}`" + ` facet of {{.Project}}.
 
 - Keep authored paths project-relative.
 - Treat source files and contracts as authoritative over backend projections.
-- Preserve package-local manifests beside their code, fixtures, and examples.
 - Never store secret values in the project.
-- Run ` + "`loom project validate .`" + ` after contract changes.
-`
-
-const serviceRegistrationContractTemplate = `kind: service_registration
-schema_version: loom.service.v0.1
-
-service:
-  key: example
-  name: "Example service"
-  description: "An already-provisioned service registered for inspection."
-  target_node: {{.OwnerNode}}
-  class: project
-
-runtime:
-  manager: launchd
-  unit: com.example.service
-
-operations:
-  status: true
-  logs: true
-
-health:
-  kind: manager
+- Run ` + "`loom project validate .`" + ` after changing LOOM metadata.
 `
 
 const rootReadmeTemplate = `# {{.Name}}
@@ -291,22 +253,10 @@ loom project register .
 Nothing becomes active just because a file exists. Validation, registration,
 activation, and watched-root application are explicit lifecycle steps.
 
-## Capability URLs
+## Native execution
 
-Capabilities use this address form:
-
-` + "```text" + `
-node@provider.endpoint
-` + "```" + `
-
-The example project script capability is:
-
-` + "```text" + `
-{{.ExampleCapability}}
-` + "```" + `
-
-Project-owned scripts use the project provider by default. Connectors and
-modules declare their own provider namespaces.
+Run project programs directly and use each service through its own client.
+Historical capability addresses remain in the project declarations.
 
 ## Activation Order
 
@@ -314,19 +264,13 @@ Use this order when enabling runtime behavior:
 
 1. Validate and plan the project.
 2. Register the project.
-3. Activate capabilities first, usually ` + "`scripts`" + ` or ` + "`connectors`" + `.
-4. Activate automations that target those capabilities, such as ` + "`schedules`" + ` and
-   ` + "`direct-events`" + `.
-5. Apply watched-root policy only when the owner node should use the sync,
+3. Run project programs directly and configure triggers at their owners.
+4. Apply watched-root policy only when the owner node should use the sync,
    backup, and indexing plan.
 
 Example:
 
 ` + "```sh" + `
-loom project activate {{.Slug}} --facet scripts --project-root .
-loom project activate {{.Slug}} --facet connectors --project-root .
-loom project activate {{.Slug}} --facet schedules --project-root .
-loom project activate {{.Slug}} --facet direct-events --project-root .
 loom project apply-watch-policy {{.Slug}} --project-root .
 ` + "```" + `
 
@@ -334,11 +278,11 @@ loom project apply-watch-policy {{.Slug}} --project-root .
 
 - ` + "`notes/`" + `: markdown project knowledge that can be synced and indexed
 - ` + "`repos/`" + `: project-associated code and repository references
-- ` + "`scripts/`" + `: executable packages that can expose project capabilities
+- ` + "`scripts/`" + `: native scripts and their retained declarations
 - ` + "`workflows/`" + `: executable workflow packages and design-only workflow intent
-- ` + "`connectors/`" + `: provider namespaces and grouped capability endpoints
-- ` + "`schedules/`" + `: timer-based automations that call one capability
-- ` + "`direct_events/`" + `: external notifications mapped into one capability call
+- ` + "`connectors/`" + `: historical connector declarations
+- ` + "`schedules/`" + `: historical schedule declarations
+- ` + "`direct_events/`" + `: historical event declarations
 - ` + "`modules/`" + `: larger LOOM expansion packages
 - ` + "`datasets/`" + `: datasets, samples, fixtures, or external data references
 - ` + "`docs/`" + `: operational documentation for humans and agents
@@ -354,10 +298,8 @@ const rootAgentsTemplate = `# AGENTS
 
 This folder is a LOOM project source tree.
 
-LOOM is a local/distributed automation substrate. It lets a user describe work
-as a project folder, then turns the folder's declarative contracts into
-backend-visible project state, capabilities, schedules, direct-event endpoints,
-connectors, module registrations, and watched-root policies.
+LOOM records project identity, declared resources and watched-root policies.
+Run programs directly and configure triggers at the service that owns them.
 
 From an agent or developer perspective, this project folder is the source of
 truth. The backend is derived from it through explicit lifecycle commands.
@@ -387,62 +329,23 @@ Use this loop when developing the project:
 loom project validate .
 loom project plan .
 loom project register .
-loom project activate {{.Slug}} --facet scripts --project-root .
 loom project doctor {{.Slug}} --project-root .
 loom project diff . --project {{.Slug}}
 ` + "`" + `` + "`" + `` + "`" + `
 
-Registration records declared intent in the backend. Activation creates or
-updates supported runtime surfaces from that intent.
-
-For example:
-
-- registering records that this project declares a script capability
-- activating ` + "`" + `scripts` + "`" + ` creates the provider, capability endpoint, endpoint
-  version, and runtime binding
-- activating ` + "`" + `schedules` + "`" + ` registers paused schedule automation targeting one
-  capability
-- activating ` + "`" + `direct-events` + "`" + ` registers a private direct-event endpoint and
-  automation mapping targeting one capability
-- applying watch policy records desired watched roots for sync, backup, and
-  indexing, but the owner node-agent still applies local filesystem watchers
-
-Deactivation disables project-owned runtime surfaces while preserving history.
-It does not delete jobs, events, invocations, object metadata, or project rows.
-
-## Capability URLs
-
-LOOM capabilities use this address form:
-
-` + "`" + `` + "`" + `` + "`" + `text
-node@provider.capability
-` + "`" + `` + "`" + `` + "`" + `
-
-In this template:
-
-` + "`" + `` + "`" + `` + "`" + `text
-{{.ExampleCapability}}
-` + "`" + `` + "`" + `` + "`" + `
-
-means the capability runs from the ` + "`" + `{{.OwnerNode}}` + "`" + ` node, belongs to the project provider
-` + "`" + `{{.Slug}}` + "`" + `, and exposes the capability endpoint ` + "`" + `hello_world` + "`" + `.
-
-Project-owned scripts and executable workflows use ` + "`" + `{{.ProjectProvider}}` + "`" + `
-by default. Connectors and modules declare their own provider namespaces in
-their own contracts.
-
-Do not change capability URLs casually. Schedules, direct events, workflows,
-docs, tests, and user habits can depend on them.
+Registration records the project and its declarations. Historical script,
+workflow, connector and event declarations remain available for inspection.
+Apply watched-root policy explicitly when the owner node should use it.
 
 ## Facet Map
 
 - ` + "`" + `notes/` + "`" + `: durable markdown knowledge; can be synced, indexed, and backed up
 - ` + "`" + `repos/` + "`" + `: project-associated repository or code references
-- ` + "`" + `scripts/` + "`" + `: executable script packages; can expose project capabilities
+- ` + "`" + `scripts/` + "`" + `: native scripts and their retained declarations
 - ` + "`" + `workflows/` + "`" + `: executable workflow packages and design-only workflow intent
-- ` + "`" + `connectors/` + "`" + `: grouped provider namespaces and capability endpoints
-- ` + "`" + `schedules/` + "`" + `: time-based automations that call one capability
-- ` + "`" + `direct_events/` + "`" + `: external notifications mapped into one capability call
+- ` + "`" + `connectors/` + "`" + `: historical connector declarations
+- ` + "`" + `schedules/` + "`" + `: historical schedule declarations
+- ` + "`" + `direct_events/` + "`" + `: historical event declarations
 - ` + "`" + `modules/` + "`" + `: larger LOOM expansion packages and module registration contracts
 - ` + "`" + `datasets/` + "`" + `: project datasets or dataset references
 - ` + "`" + `docs/` + "`" + `: project documentation for humans and agents
@@ -469,26 +372,9 @@ Read the facet-specific ` + "`" + `AGENTS.md` + "`" + ` file before editing a fa
 
 ## Common Development Paths
 
-To expose a new script as a capability:
-
-1. Create ` + "`" + `scripts/<script_key>/loom.script.yaml` + "`" + `.
-2. Add an executable entrypoint inside the script package.
-3. Add ` + "`" + `scripts/<script_key>/loom.exposure.yaml` + "`" + `.
-4. Set ` + "`" + `expose.enabled: true` + "`" + `.
-5. Validate and plan.
-6. Register the project.
-7. Activate the ` + "`" + `scripts` + "`" + ` facet.
-
-To add an automation:
-
-1. Expose or identify the target capability.
-2. Add a schedule or direct-event contract.
-3. Set the target to exactly one capability URL.
-4. Add deterministic example input or payload fixtures.
-5. Validate and plan.
-6. Register the project.
-7. Activate the target capability facet first, then activate the automation
-   facet.
+Run a new script through its executable entrypoint. Configure schedules and
+webhooks with the program or service that handles them. Test with disposable
+inputs and document the expected output and side effects.
 
 To add sync or backup behavior:
 
@@ -677,339 +563,20 @@ notes:
 
 const scriptsReadmeTemplate = `# Scripts
 
-Scripts are project-owned executable packages. They are the simplest way to add
-new LOOM capabilities from a project folder.
-
-The basic path is:
-
-` + "```text" + `
-script package -> script manifest -> exposure contract -> capability URL -> runtime binding
-` + "```" + `
-
-This template includes ` + "`hello_world`" + ` as a minimal script-backed capability:
-
-` + "```text" + `
-{{.ExampleCapability}}
-` + "```" + `
-
-## Folder Shape
-
-Each script package should usually look like this:
-
-` + "```text" + `
-scripts/<script_key>/
-  loom.script.yaml
-  loom.exposure.yaml
-  run.sh
-  README.md
-  examples/input.example.json
-` + "```" + `
-
-` + "`loom.script.yaml`" + ` describes how to run the package. ` + "`loom.exposure.yaml`" + `
-describes whether LOOM should expose it as a capability during activation.
-
-## Creating A Script Capability
-
-1. Create ` + "`scripts/<script_key>/`" + `.
-2. Add ` + "`loom.script.yaml`" + ` with a stable ` + "`id`" + `, entrypoint, runtime, inputs,
-   outputs, and execution policy.
-3. Add an executable entrypoint such as ` + "`run.sh`" + `.
-4. Add deterministic examples.
-5. Add ` + "`loom.exposure.yaml`" + ` when the script should be callable through LOOM.
-6. Validate and plan.
-7. Register the project.
-8. Activate the ` + "`scripts`" + ` facet.
-
-## Capability URL Rules
-
-Project script capabilities use the project provider by default:
-
-` + "```text" + `
-{{.ProjectProvider}}
-` + "```" + `
-
-If ` + "`loom.exposure.yaml`" + ` sets:
-
-` + "```yaml" + `
-expose:
-  provider: project
-  endpoint: hello_world
-` + "```" + `
-
-then the capability URL is:
-
-` + "```text" + `
-{{.ExampleCapability}}
-` + "```" + `
-
-Do not change script IDs or exposure endpoints casually. Schedules, direct
-events, docs, tests, portal actions, and users can depend on them.
-
-## Lifecycle
-
-From the project root:
-
-` + "```sh" + `
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet scripts --project-root .
-loom capability inspect {{.ExampleCapability}}
-loom capability call {{.ExampleCapability}} --input '{}' --wait
-` + "```" + `
-
-Calling ` + "`run.sh`" + ` directly only tests the local script. Calling the capability
-tests LOOM's provider, policy, routing, job, and runtime-binding path.
-
-## Safety Rules
-
-- Prefer JSON input and JSON output.
-- Keep shell scripts executable.
-- Keep paths package-relative.
-- Do not store credentials or machine-local absolute paths.
-- Declare risk level and side effects honestly in ` + "`loom.exposure.yaml`" + `.
-- Keep examples small and deterministic.
+Run each script at its native entrypoint. Retain the package manifest and any
+older exposure declarations for inspection.
 `
 
-const scriptsAgentsTemplate = `# Scripts Agents
+const scriptsAgentsTemplate = `# Script guidance
 
-This folder contains executable script packages.
-
-Scripts are the simplest way for a project to expose new LOOM capabilities.
-Each script package describes how to run code. An optional exposure contract
-describes whether that script should become a callable project capability.
-
-Use this facet when the thing being built can be reduced to one executable entry
-point with structured input and structured output. More complex systems can still
-start here by wrapping their first useful operation as a script-backed
-capability.
-
-## Script Mental Model
-
-The flow is:
-
-` + "`" + `` + "`" + `` + "`" + `text
-script package -> script manifest -> exposure contract -> capability URL -> runtime binding
-` + "`" + `` + "`" + `` + "`" + `
-
-` + "`" + `loom.script.yaml` + "`" + ` defines the executable package. ` + "`" + `loom.exposure.yaml` + "`" + ` defines
-how LOOM should expose that package as a capability.
-
-In this template, the example exposure creates:
-
-` + "`" + `` + "`" + `` + "`" + `text
-{{.ExampleCapability}}
-` + "`" + `` + "`" + `` + "`" + `
-
-after the project is registered and the ` + "`" + `scripts` + "`" + ` facet is activated.
-
-The project name becomes the provider namespace for scripts. A script capability
-is therefore addressed as:
-
-` + "`" + `` + "`" + `` + "`" + `text
-<owner-node>@<project-slug>.<endpoint>
-` + "`" + `` + "`" + `` + "`" + `
-
-The owner node is the node that owns the project. The provider is the project
-slug. The endpoint comes from ` + "`" + `loom.exposure.yaml` + "`" + `.
-
-## Package Shape
-
-Each script package should usually look like this:
-
-` + "`" + `` + "`" + `` + "`" + `text
-scripts/<script_key>/
-  loom.script.yaml
-  loom.exposure.yaml
-  run.sh
-  README.md
-  examples/input.example.json
-` + "`" + `` + "`" + `` + "`" + `
-
-The manifest should define:
-
-- ` + "`" + `kind` + "`" + `
-- ` + "`" + `id` + "`" + `
-- ` + "`" + `name` + "`" + `
-- ` + "`" + `version` + "`" + `
-- ` + "`" + `entrypoint` + "`" + `
-- ` + "`" + `runtime` + "`" + `
-- ` + "`" + `inputs` + "`" + `
-- ` + "`" + `outputs` + "`" + `
-- ` + "`" + `execution` + "`" + `
-- optional usage docs and metadata
-
-Entrypoints must be package-relative. Shell entrypoints should be executable.
-
-Keep one script package focused on one callable behavior. If a package starts to
-grow multiple unrelated modes, split it into multiple script packages so each
-capability keeps a clear URL, schema, risk level, and test path.
-
-## Exposure Contract
-
-Add ` + "`" + `loom.exposure.yaml` + "`" + ` only when the script should become a LOOM capability.
-
-Important fields:
-
-- ` + "`" + `expose.enabled` + "`" + `: whether activation should create the capability surface
-- ` + "`" + `expose.provider` + "`" + `: usually ` + "`" + `project` + "`" + ` for project-owned scripts
-- ` + "`" + `expose.endpoint` + "`" + `: capability endpoint name
-- ` + "`" + `capability.form` + "`" + `: usually ` + "`" + `job` + "`" + ` for script-backed execution
-- ` + "`" + `capability.risk_level` + "`" + `: expected risk of the operation
-- ` + "`" + `capability.execution_authorization_level` + "`" + `: required authorization level
-- ` + "`" + `execution.default_mode` + "`" + `: whether calls wait for start or completion
-
-If ` + "`" + `expose.provider: project` + "`" + `, the provider resolves to the project provider:
-
-` + "`" + `` + "`" + `` + "`" + `text
-{{.ProjectProvider}}
-` + "`" + `` + "`" + `` + "`" + `
-
-Do not change provider or endpoint names casually. Schedules, direct events,
-workflows, docs, tests, and users may target the resulting URL.
-
-## Runtime Binding
-
-Registration records project intent. Activation creates the backend runtime
-binding that tells LOOM how to run the capability after normal policy, routing,
-authorization, audit, job, and event handling have accepted the call.
-
-That means a script should not bypass LOOM by assuming it will be called directly
-forever. The script's entrypoint is the inner execution shell. The outer shell is
-still LOOM: capability URL parsing, policy, invocation records, logs, jobs, and
-result capture.
-
-## Runtime Behavior
-
-Scripts should read structured input and write structured output when practical.
-For shell scripts, prefer JSON output on stdout.
-
-Keep examples deterministic. A script used in validation or smoke tests should
-not depend on network access, external credentials, or user-specific paths
-unless the contract clearly says so.
-
-Use credentials by reference only. Do not put secret values in scripts,
-examples, manifests, or docs.
-
-Good script behavior:
-
-- accepts JSON input from the mechanism declared by the manifest
-- validates required fields before doing side effects
-- prints machine-readable JSON output on success
-- returns a non-zero exit code on failure
-- writes diagnostic text clearly enough for job logs
-- keeps side effects within the declared capability intent
-
-Avoid hidden runtime dependencies. If the script needs a binary, environment
-variable, credential reference, working directory, or network service, document
-that in the package README and contract metadata.
-
-## Lifecycle
-
-From the project root:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet scripts --project-root .
-loom capability inspect {{.ExampleCapability}}
-` + "`" + `` + "`" + `` + "`" + `
-
-Validation checks local contract shape. Registration records declared intent.
-Activation creates the provider, capability endpoint, endpoint version, script
-registration, and runtime binding.
-
-After activation, smoke-test exposed scripts through LOOM rather than by calling
-the entrypoint directly:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom capability call {{.ExampleCapability}} --input '{}' --wait
-` + "`" + `` + "`" + `` + "`" + `
-
-Directly running ` + "`" + `./run.sh` + "`" + ` is still useful while developing the script, but it
-does not test the LOOM provider/capability/runtime-binding path.
-
-## Agent Workflow
-
-When adding a script:
-
-1. Create ` + "`" + `scripts/<script_key>/` + "`" + `.
-2. Add ` + "`" + `loom.script.yaml` + "`" + ` with a stable script id, version, entrypoint, runtime,
-   input contract, output contract, and execution settings.
-3. Add a minimal README explaining purpose, inputs, outputs, examples, and
-   side effects.
-4. Add deterministic example input under ` + "`" + `examples/` + "`" + `.
-5. Add ` + "`" + `loom.exposure.yaml` + "`" + ` only when the script should be callable through
-   LOOM.
-6. Validate the project, register it if needed, activate the ` + "`" + `scripts` + "`" + ` facet,
-   and call the resulting capability URL.
-
-## Common Mistakes
-
-- Do not create backend IDs by hand.
-- Do not expose a script before its input/output expectations are documented.
-- Do not use a capability URL in schedules or direct events until the exposure
-  contract declares that URL.
-- Do not assume ` + "`" + `loom project register .` + "`" + ` activates the script.
-- Do not store credentials in examples or shell files.
-- Do not let generated files, caches, or temporary outputs become part of the
-  script package unless the user explicitly wants them tracked.
-- Do not change ` + "`" + `expose.endpoint` + "`" + ` after other contracts have started depending
-  on the capability URL.
-- Do not make scripts depend on the current terminal directory; use package
-  relative paths and declared runtime configuration.
+Test the entrypoint directly with disposable inputs. Document the required
+working directory, dependencies, inputs, outputs and side effects. Keep
+credentials outside the project source tree.
 `
 
 const scriptPackageReadmeTemplate = `# Hello World Script
 
-This is the minimal project-owned script package in the template.
-
-It exists to show the full path from local executable code to a LOOM capability:
-
-` + "```text" + `
-loom.script.yaml -> loom.exposure.yaml -> {{.ExampleCapability}}
-` + "```" + `
-
-## Files
-
-- ` + "`loom.script.yaml`" + `: describes how to run the script package.
-- ` + "`loom.exposure.yaml`" + `: declares the LOOM capability surface.
-- ` + "`run.sh`" + `: executable entrypoint.
-- ` + "`examples/input.example.json`" + `: small example input fixture.
-
-## Capability Exposure
-
-This scaffold enables the example exposure:
-
-` + "```yaml" + `
-expose:
-  enabled: true
-  provider: project
-  endpoint: hello_world
-` + "```" + `
-
-Because ` + "`provider: project`" + `, the resulting capability URL is:
-
-` + "```text" + `
-{{.ExampleCapability}}
-` + "```" + `
-
-## Lifecycle
-
-From the project root:
-
-` + "```sh" + `
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet scripts --project-root .
-loom capability inspect {{.ExampleCapability}}
-loom capability call {{.ExampleCapability}} --input '{}' --wait
-` + "```" + `
-
-Keep the script id and exposure endpoint stable unless all references are
-updated.
+Run the example from this folder with ./run.sh.
 `
 
 const scriptManifestTemplate = `kind: loom.script
@@ -1079,207 +646,19 @@ credentials:
 
 const workflowsReadmeTemplate = `# Workflows
 
-Use this folder for executable workflow packages.
-
-A workflow is a larger executable package that owns its orchestration logic. It
-may call scripts, connectors, agents, or other LOOM capabilities, but those
-nested calls should still go through normal LOOM capability URLs.
-
-LOOM should not micro-manage workflow internals. LOOM validates the package,
-registers the callable surface, runs one workflow job, and captures logs,
-outputs, and artifacts.
-
-## Folder Shape
-
-Each workflow should live under:
-
-` + "```text" + `
-workflows/<workflow_key>/
-  loom.workflow.yaml
-  run.sh
-  README.md
-  examples/input.example.json
-` + "```" + `
-
-The scaffolded workflow exposes:
-
-` + "```text" + `
-{{.OwnerNode}}@{{.Slug}}.example_workflow
-` + "```" + `
-
-## Implementation Kinds
-
-- ` + "`workflow`" + `: executable workflow package. The entrypoint is run as one
-  workflow job.
-- ` + "`script`" + `: compatibility shim that points at an existing script package.
-- ` + "`placeholder`" + `: design-only intent. It validates with a warning and is
-  not callable.
-
-Use ` + "`workflow.contract.v0.3.1`" + ` for executable workflow packages.
-
-## Lifecycle
-
-From the project root:
-
-` + "```sh" + `
-loom project validate .
-loom project plan .
-loom project workflows list .
-loom project register .
-loom project activate {{.Slug}} --facet workflows --project-root .
-loom capability inspect {{.OwnerNode}}@{{.Slug}}.example_workflow
-` + "```" + `
-
-Runtime execution lands in a later v0.3.1 part. This first contract slice makes
-the executable workflow package validate, plan, and scaffold correctly.
-
-## Safety Rules
-
-- Keep the workflow entrypoint deterministic and package-relative.
-- Use full capability URLs for nested LOOM calls.
-- Document side effects, approval expectations, retries, and idempotency.
-- Do not call providers, scripts, or shell commands through hidden lanes when a
-  LOOM capability URL exists.
-- Keep placeholder workflows draft-only.
+Run workflows through their own program or service. The historical workflow
+contracts describe entrypoints, inputs and earlier usage.
 `
 
-const workflowsAgentsTemplate = `# Workflow Agents
+const workflowsAgentsTemplate = `# Workflow guidance
 
-This folder contains executable workflow packages.
-
-A workflow is a category of executable package, not a second hidden automation
-engine. The workflow process owns orchestration. LOOM owns the outer lifecycle:
-contract validation, package registration, capability exposure, routing, policy,
-job execution, logs, outputs, and artifacts.
-
-## Mental Model
-
-The intended path is:
-
-` + "`" + `` + "`" + `` + "`" + `text
-workflow package -> workflow contract -> capability URL -> workflow_run job
-` + "`" + `` + "`" + `` + "`" + `
-
-Inside the entrypoint, call other LOOM capabilities through normal CLI/API
-surfaces:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom capability call {{.ExampleCapability}} --input '{}' --wait
-` + "`" + `` + "`" + `` + "`" + `
-
-Those nested calls produce their own policy decisions, routes, capability call
-records, jobs, logs, and artifacts. Do not bypass that by hard-coding direct
-backend access unless the workflow contract explicitly owns that lower-level
-integration.
-
-## Contract Shape
-
-Each workflow should live under:
-
-` + "`" + `` + "`" + `` + "`" + `text
-workflows/<workflow_key>/
-  loom.workflow.yaml
-  run.sh
-  README.md
-  examples/input.example.json
-` + "`" + `` + "`" + `` + "`" + `
-
-` + "`" + `loom.workflow.yaml` + "`" + ` should describe:
-
-- workflow id, name, version, and status
-- implementation kind
-- entrypoint command
-- execution timeout and filesystem/network expectations
-- expose/provider/endpoint fields
-- capability risk, authorization, side effects, and schemas
-- optional usage documents and artifact declarations
-- optional ` + "`" + `steps` + "`" + ` as documentation metadata
-
-In v0.3.1, ` + "`" + `steps` + "`" + ` are not runtime instructions. They are a readable map
-of what the executable is expected to orchestrate.
-
-## Implementation Kinds
-
-- ` + "`" + `workflow` + "`" + `: executable package in this folder.
-- ` + "`" + `script` + "`" + `: compatibility shim to a script package.
-- ` + "`" + `placeholder` + "`" + `: design-only intent.
-
-Use ` + "`" + `workflow` + "`" + ` for new executable workflows. Use ` + "`" + `placeholder` + "`" + ` only
-when the user wants to document an intended workflow without exposing a
-capability yet.
-
-## Runtime Rules
-
-- The workflow entrypoint runs once per workflow capability call.
-- It should read JSON input and write a result file compatible with script jobs.
-- It may call other capabilities, including project scripts and connector
-  capabilities.
-- Nested capability calls must use stable URLs like
-  ` + "`" + `{{.ExampleCapability}}` + "`" + `.
-- The workflow should return non-zero on failure.
-- Secrets must be referenced by name or environment policy, never written into
-  contracts or examples.
-
-## Lifecycle
-
-From the project root:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom project validate .
-loom project plan .
-loom project workflows list .
-loom project register .
-loom project activate {{.Slug}} --facet workflows --project-root .
-loom project workflows list {{.Slug}}
-` + "`" + `` + "`" + `` + "`" + `
-
-Part 1 of v0.3.1 validates and plans executable workflow contracts. Runtime
-registration and execution arrive in the following implementation parts.
-
-## Common Mistakes
-
-- Do not build a workflow DSL inside ` + "`" + `steps` + "`" + `.
-- Do not assume LOOM executes each step individually in v0.3.1.
-- Do not make placeholder workflows active.
-- Do not hide nested LOOM actions behind direct database writes.
-- Do not change provider or endpoint names without updating schedules, direct
-  events, docs, tests, and portal references.
+Use the native entrypoint and disposable inputs for a smoke check. Document
+side effects and the workflow owner's retry and recovery behavior.
 `
 
 const workflowReadmeTemplate = `# Example Workflow
 
-This package is an executable LOOM workflow.
-
-It is intentionally small: the entrypoint writes a normal LOOM result file and
-can later be expanded to call other capabilities through ` + "`loom capability call`" + `.
-
-## Capability URL
-
-After the project is registered and the workflows facet is activated, this
-workflow is intended to expose:
-
-` + "```text" + `
-{{.OwnerNode}}@{{.Slug}}.example_workflow
-` + "```" + `
-
-## Direct Execution
-
-From this folder:
-
-` + "```sh" + `
-./run.sh
-` + "```" + `
-
-Direct execution only checks the local executable. LOOM execution adds provider
-registration, policy, routing, job records, logs, outputs, and artifacts.
-
-## Editing Rules
-
-- Keep ` + "`workflow.id`" + ` aligned with the folder name.
-- Keep ` + "`entrypoint.command`" + ` package-relative.
-- Keep the result file JSON-compatible.
-- Use stable capability URLs for nested LOOM calls.
-- Document side effects before raising risk or authorization level.
+Run the example from this folder with ./run.sh.
 `
 
 const workflowRunTemplate = `#!/usr/bin/env bash
@@ -1368,803 +747,37 @@ metadata:
   scaffolded_by: loom
 `
 
-const connectorsReadmeTemplate = `# Connectors
+const connectorsReadmeTemplate = `# Historical connectors
 
-Connectors define reusable provider namespaces and grouped capabilities.
-
-Use a connector when the project is wrapping an external service, local
-application, command surface, API, or larger subsystem. Unlike project scripts,
-connectors do not use the project provider by default. Each connector declares
-its own provider key.
-
-The example connector in this template exposes:
-
-` + "```text" + `
-{{.OwnerNode}}@example_connector.ping
-` + "```" + `
-
-## Folder Shape
-
-A connector package usually looks like this:
-
-` + "```text" + `
-connectors/<connector_key>/
-  loom.connector.yaml
-  README.md
-  AGENTS.md
-  capabilities/
-  examples/
-  scripts/
-` + "```" + `
-
-` + "`loom.connector.yaml`" + ` is authoritative. Smaller files under ` + "`capabilities/`" + ` can
-help with authoring, but they must not contradict the root connector contract.
-
-## Connector Contracts
-
-A connector contract declares:
-
-- provider key, display name, description, version, and status
-- connector runtime family
-- capability endpoints
-- input and output schemas
-- risk level and side effects
-- runtime binding for each endpoint
-- usage documents
-- credential references when needed
-
-For script-backed endpoints, keep runtime code under:
-
-` + "```text" + `
-connectors/<connector_key>/scripts/<endpoint>/
-` + "```" + `
-
-## Provider Namespace Rules
-
-Connector provider keys become part of capability URLs:
-
-` + "```text" + `
-{{.OwnerNode}}@provider_key.endpoint
-` + "```" + `
-
-Keep provider keys distinct from:
-
-- the project provider ` + "`{{.ProjectProvider}}`" + `
-- other connector providers
-- module providers
-- existing backend providers
-
-Treat provider keys and endpoint names as stable public interfaces.
-
-## Lifecycle
-
-From the project root:
-
-` + "```sh" + `
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet connectors --project-root .
-loom providers inspect {{.OwnerNode}}@example_connector
-loom capability inspect {{.OwnerNode}}@example_connector.ping
-loom capability call {{.OwnerNode}}@example_connector.ping --input '{}' --wait
-` + "```" + `
-
-## Safety Rules
-
-- Do not store API tokens, passwords, OAuth secrets, cookies, or private keys.
-- Use credential references and auth profiles.
-- Prefer specific endpoint names, such as ` + "`note.create`" + `, over vague names such
-  as ` + "`run`" + `.
-- Add deterministic smoke paths for safe endpoints.
-- Declare side effects and risk levels honestly.
+These declarations record earlier LOOM integration intent. Run the program
+with its own CLI or contact the service through its own client. Project
+registration preserves the declaration without publishing a runtime.
 `
 
-const connectorsAgentsTemplate = `# Connector Agents
+const connectorsAgentsTemplate = `# Historical connector guidance
 
-This folder contains connector packages.
-
-A connector is a grouped provider namespace. It is how a project declares a
-reusable set of related capabilities, usually wrapping an external tool,
-service, local application, API, or command surface.
-
-Use this facet when the project is creating a provider, not just one project
-script. A connector should feel like "LOOM can now talk to this system through a
-small set of named operations."
-
-## Connector Mental Model
-
-The flow is:
-
-` + "`" + `` + "`" + `` + "`" + `text
-connector contract -> provider namespace -> capability endpoints -> runtime bindings
-` + "`" + `` + "`" + `` + "`" + `
-
-Unlike project scripts, connectors do not use the project provider by default.
-Each connector declares its own provider key in ` + "`" + `loom.connector.yaml` + "`" + `.
-
-For example:
-
-` + "`" + `` + "`" + `` + "`" + `text
-{{.OwnerNode}}@example_connector.ping
-` + "`" + `` + "`" + `` + "`" + `
-
-means the capability runs from ` + "`" + `{{.OwnerNode}}` + "`" + `, belongs to provider
-` + "`" + `example_connector` + "`" + `, and exposes endpoint ` + "`" + `ping` + "`" + `.
-
-The provider key is part of the public capability URL. Treat it like a stable
-interface name. Users, schedules, direct events, workflows, tests, and agents may
-depend on it.
-
-## Package Shape
-
-A connector package usually looks like this:
-
-` + "`" + `` + "`" + `` + "`" + `text
-connectors/<connector_key>/
-  loom.connector.yaml
-  README.md
-  AGENTS.md
-  examples/
-  capabilities/
-  scripts/
-` + "`" + `` + "`" + `` + "`" + `
-
-` + "`" + `loom.connector.yaml` + "`" + ` is the authoritative connector contract. Smaller files
-under ` + "`" + `capabilities/` + "`" + ` can be used as authoring aids, but the root connector
-contract is what LOOM validates and activates.
-
-Keep connector-local runtime code inside the connector package unless there is a
-specific reason to share it through the project ` + "`" + `scripts/` + "`" + ` facet. For
-script-backed connector endpoints, the default shape is:
-
-` + "`" + `` + "`" + `` + "`" + `text
-connectors/<connector_key>/scripts/<endpoint>/loom.script.yaml
-` + "`" + `` + "`" + `` + "`" + `
-
-## Connector Contract
-
-The connector contract should declare:
-
-- provider key, display name, description, type, version, and status
-- connector runtime kind
-- capability endpoints
-- input and output schemas
-- risk level and side effects
-- runtime implementation for each endpoint
-- usage documents
-- credential references when needed
-
-Supported runtime declarations depend on the current LOOM runtime substrate.
-For v0.3, script-backed connectors are the scaffold default, and command/HTTP
-runtime connectors are also supported when declared with valid runtime config.
-
-Script-backed endpoint runtimes should point to normal LOOM script packages
-under:
-
-` + "`" + `` + "`" + `` + "`" + `text
-connectors/<connector_key>/scripts/<endpoint>/
-` + "`" + `` + "`" + `` + "`" + `
-
-Each capability endpoint should be understandable without reading the
-implementation. At minimum, the contract or README should make clear:
-
-- what external/local system is touched
-- what input fields are required
-- what output shape is returned
-- whether the operation is read-only or side-effecting
-- what credentials or local tools are required
-- how to smoke-test the endpoint after activation
-
-## Provider Namespace Rules
-
-Connector provider keys must be distinct from:
-
-- the project script provider
-- other connector providers in the project
-- module provider declarations
-- existing backend providers that are not owned by this project
-
-Provider and endpoint names become capability URLs. Treat them as stable public
-interfaces for users and agents.
-
-Do not use the project slug as a connector provider key. Project-owned scripts
-already occupy that namespace. For this template, ` + "`" + `{{.Slug}}` + "`" + ` is the
-project provider, while ` + "`" + `example_connector` + "`" + ` is a separate connector provider.
-
-## Runtime Binding
-
-Activation creates the backend records that connect a connector endpoint to its
-declared runtime implementation. The capability call still travels through the
-normal LOOM outer shell: URL parsing, policy, routing, audit, jobs, invocation
-records, and result capture. The connector runtime is only the inner execution
-step.
-
-This means connector code should not assume it is a standalone CLI forever. It
-should accept the declared input, produce the declared output, and let LOOM own
-authorization, observability, and lifecycle state.
-
-## Lifecycle
-
-From the project root:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet connectors --project-root .
-loom providers inspect {{.OwnerNode}}@example_connector
-loom capability inspect {{.OwnerNode}}@example_connector.ping
-` + "`" + `` + "`" + `` + "`" + `
-
-Registration records connector intent. Activation creates provider records,
-capability classes/endpoints, endpoint versions, runtime bindings, and usage
-documents where supported.
-
-After activation, smoke-test a safe endpoint through the capability path:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom capability call {{.OwnerNode}}@example_connector.ping --input '{}' --wait
-` + "`" + `` + "`" + `` + "`" + `
-
-## Agent Workflow
-
-When adding a connector:
-
-1. Create ` + "`" + `connectors/<connector_key>/` + "`" + `.
-2. Choose a stable provider key that does not collide with the project provider,
-   another connector, or a module.
-3. Add ` + "`" + `loom.connector.yaml` + "`" + ` with provider metadata, runtime config, endpoint
-   specs, schemas, risk, authorization level, and usage docs.
-4. Add connector-local scripts or runtime files referenced by the contract.
-5. Add a README with installation, credentials, examples, and smoke-test notes.
-6. Validate the project, register it if needed, activate the ` + "`" + `connectors` + "`" + ` facet,
-   inspect the provider, and call a safe endpoint.
-
-## Security And Credentials
-
-Keep credentials as references only. Do not store API tokens, passwords, OAuth
-secrets, private keys, or session cookies in connector folders.
-
-If a connector needs credentials, describe the required credential reference in
-the connector contract or policy docs. The actual secret must live outside the
-project source tree.
-
-## Common Mistakes
-
-- Do not use ` + "`" + `project` + "`" + ` as a connector provider key.
-- Do not duplicate provider keys or endpoint names.
-- Do not hide runtime behavior outside the declared runtime config.
-- Do not assume a connector exists in the backend before activation.
-- Do not change provider keys casually; doing so changes every capability URL
-  under that connector.
-- Do not claim an external integration works until the connector has a
-  deterministic local validation or smoke path.
-- Do not declare broad, vague endpoints such as ` + "`" + `run` + "`" + ` or ` + "`" + `do_action` + "`" + ` when the
-  connector can expose specific operations with clear schemas.
+Keep the original declarations and documentation for inspection. Run and test
+the program directly. Use the service's own credential and access controls.
 `
 
-const connectorReadmeTemplate = `# Example Connector
+const connectorAgentsTemplate = `# Connector package
 
-This connector demonstrates how a project can declare a provider namespace and
-one or more capability endpoints.
-
-The connector provider is:
-
-` + "```text" + `
-{{.OwnerNode}}@example_connector
-` + "```" + `
-
-The example endpoint is:
-
-` + "```text" + `
-{{.OwnerNode}}@example_connector.ping
-` + "```" + `
-
-## Files
-
-- ` + "`loom.connector.yaml`" + `: authoritative connector contract.
-- ` + "`capabilities/ping.yaml`" + `: lightweight authoring aid for the ` + "`ping`" + ` endpoint.
-- ` + "`scripts/ping/loom.script.yaml`" + `: script package backing the endpoint.
-- ` + "`scripts/ping/run.sh`" + `: endpoint entrypoint.
-- ` + "`examples/input.example.json`" + `: example input fixture.
-
-## How The Connector Works
-
-` + "`loom.connector.yaml`" + ` declares provider metadata, runtime defaults,
-endpoint contracts, and usage docs. The ` + "`ping`" + ` endpoint is script-backed:
-
-` + "```yaml" + `
-runtime:
-  kind: script
-  script: scripts/ping
-` + "```" + `
-
-After connector activation, LOOM owns provider lookup, capability URL parsing,
-policy, routing, jobs, audit, and result capture. The script is only the inner
-execution step.
-
-## Lifecycle
-
-From the project root:
-
-` + "```sh" + `
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet connectors --project-root .
-loom providers inspect {{.OwnerNode}}@example_connector
-loom capability inspect {{.OwnerNode}}@example_connector.ping
-loom capability call {{.OwnerNode}}@example_connector.ping --input '{}' --wait
-` + "```" + `
-
-Keep provider keys and endpoint names stable once other contracts reference
-them. Do not store API tokens or credentials in this folder.
+Use the package's native entrypoint to test the integration. Historical LOOM
+connector declarations are available for inspection.
 `
 
-const connectorAgentsTemplate = `# Example Connector Agents
+const schedulesReadmeTemplate = `# Historical schedules
 
-This folder is a concrete connector package.
-
-The parent ` + "`" + `connectors/AGENTS.md` + "`" + ` explains connector rules generally. This file
-applies those rules to ` + "`" + `example_connector` + "`" + `, the scaffolded connector provider
-included with the everything template.
-
-## Connector Mental Model
-
-This connector declares one provider:
-
-` + "`" + `` + "`" + `` + "`" + `text
-{{.OwnerNode}}@example_connector
-` + "`" + `` + "`" + `` + "`" + `
-
-and one endpoint:
-
-` + "`" + `` + "`" + `` + "`" + `text
-{{.OwnerNode}}@example_connector.ping
-` + "`" + `` + "`" + `` + "`" + `
-
-The endpoint is script-backed. LOOM owns the provider/capability records and
-runtime binding after connector activation. The local script under
-` + "`" + `scripts/ping/` + "`" + ` is only the inner execution step.
-
-## Package Shape
-
-This package uses:
-
-` + "`" + `` + "`" + `` + "`" + `text
-connectors/example_connector/
-  loom.connector.yaml
-  README.md
-  AGENTS.md
-  capabilities/ping.yaml
-  examples/input.example.json
-  scripts/ping/loom.script.yaml
-  scripts/ping/run.sh
-  scripts/ping/README.md
-` + "`" + `` + "`" + `` + "`" + `
-
-` + "`" + `loom.connector.yaml` + "`" + ` is authoritative. ` + "`" + `capabilities/ping.yaml` + "`" + ` is an authoring
-aid and should not contradict the root connector contract.
-
-## Editing Rules
-
-- Keep provider key ` + "`" + `example_connector` + "`" + ` stable unless every dependent URL is
-  updated.
-- Keep endpoint names lowercase and dot-separated.
-- Keep script-backed endpoint packages under ` + "`" + `scripts/<endpoint>/` + "`" + `.
-- Keep examples under ` + "`" + `examples/` + "`" + `.
-- Do not store API tokens, credentials, session cookies, or private payloads.
-- Prefer deterministic scripts that can be smoke-tested without network access.
-- Run ` + "`" + `loom project validate .` + "`" + ` from the project root after connector changes.
-
-## Adding An Endpoint
-
-When adding another endpoint to this connector:
-
-1. Add a new capability entry to ` + "`" + `loom.connector.yaml` + "`" + `.
-2. Choose a specific endpoint name such as ` + "`" + `note.create` + "`" + `, not a vague name such
-   as ` + "`" + `run` + "`" + `.
-3. Define input and output schemas.
-4. Declare risk level, side effects, authorization level if needed, and runtime.
-5. Add ` + "`" + `scripts/<endpoint>/loom.script.yaml` + "`" + ` and an entrypoint if the endpoint
-   is script-backed.
-6. Add example input.
-7. Update README usage docs.
-8. Validate the project and call the safe endpoint after activation.
-
-## Runtime Rules
-
-For script-backed endpoints:
-
-- entrypoints should be package-relative
-- shell scripts should be executable
-- stdout should contain structured JSON when practical
-- failures should exit non-zero
-- scripts should not depend on the current terminal directory
-- hidden tools, environment variables, or credentials must be documented
-
-This example ` + "`" + `ping` + "`" + ` endpoint is intentionally low-risk and returns:
-
-` + "`" + `` + "`" + `` + "`" + `json
-{"message":"pong"}
-` + "`" + `` + "`" + `` + "`" + `
-
-Use it as a shape example, not as proof that all connector operations should be
-this small.
-
-## Lifecycle
-
-From the project root:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet connectors --project-root .
-loom providers inspect {{.OwnerNode}}@example_connector
-loom capability inspect {{.OwnerNode}}@example_connector.ping
-loom capability call {{.OwnerNode}}@example_connector.ping --input '{}' --wait
-` + "`" + `` + "`" + `` + "`" + `
-
-Activation creates the backend provider, capability endpoint/version, runtime
-binding, and usage document records where supported.
-
-## Common Mistakes
-
-- Do not edit ` + "`" + `capabilities/ping.yaml` + "`" + ` and forget to update
-  ` + "`" + `loom.connector.yaml` + "`" + `.
-- Do not use ` + "`" + `project` + "`" + ` or the project slug as this connector provider key.
-- Do not change endpoint names casually; they are part of capability URLs.
-- Do not store real external-service tokens in examples.
-- Do not declare a connector endpoint without a smoke-test path.
-- Do not claim an endpoint is safe/read-only if it has external side effects.
+This folder preserves definitions from the retired LOOM scheduler. Use the
+service that runs the work to configure timing. Use the LOOM schedule inspect
+and fires commands to read retained schedule history.
 `
 
-const connectorContractTemplate = `kind: loom.connector
-schema_version: connector.contract.v0.3
-
-provider:
-  key: example_connector
-  display_name: Example Connector
-  description: Scaffolded connector provider.
-  type: connector
-  version: 0.1.0
-  status: draft
-
-runtime:
-  kind: script
-  base_dir: scripts
-
-capabilities:
-  - endpoint: ping
-    display_name: Ping
-    description: Minimal connector capability.
-    form: job
-    risk_level: low
-    side_effects: []
-    input_schema:
-      type: object
-    output_schema:
-      type: object
-    runtime:
-      kind: script
-      script: scripts/ping
-      default_mode: wait_for_completion
-      wait_timeout_seconds: 30
-
-usage_documents:
-  - path: README.md
-    target: provider
-`
-
-const connectorScriptManifestTemplate = `kind: loom.script
-id: ping
-name: Connector Ping
-version: 0.1.0
-description: Minimal script package backing the example connector ping endpoint.
-
-entrypoint:
-  command:
-    - ./run.sh
-
-runtime:
-  shell: bash
-
-inputs: {}
-outputs: {}
-
-execution:
-  timeout_seconds: 30
-  network: false
-  filesystem:
-    mode: read_only
-
-artifacts: []
-usage_documents:
-  - path: README.md
-metadata:
-  scaffolded_by: loom
-  connector_endpoint: ping
-`
-
-const connectorScriptReadmeTemplate = `# Connector Ping Script
-
-This script package backs the connector endpoint:
-
-` + "```text" + `
-{{.OwnerNode}}@example_connector.ping
-` + "```" + `
-
-It is intentionally minimal and low-risk. It returns a JSON ` + "`pong`" + ` response and
-does not require network access or credentials.
-
-## Files
-
-- ` + "`loom.script.yaml`" + `: script package manifest.
-- ` + "`run.sh`" + `: executable entrypoint.
-- ` + "`README.md`" + `: endpoint implementation notes.
-
-## Direct Execution
-
-From this folder:
-
-` + "```sh" + `
-./run.sh
-` + "```" + `
-
-Expected output:
-
-` + "```json" + `
-{"message":"pong"}
-` + "```" + `
-
-Direct execution only tests the local script. It does not test LOOM provider
-registration, capability routing, policy, jobs, or runtime binding.
-
-## LOOM Execution
-
-After activating the connector facet from the project root:
-
-` + "```sh" + `
-loom project activate {{.Slug}} --facet connectors --project-root .
-loom capability call {{.OwnerNode}}@example_connector.ping --input '{}' --wait
-` + "```" + `
-
-## Editing Rules
-
-- Keep output JSON-friendly.
-- Keep failures non-zero and clear.
-- Do not add hidden credentials.
-- Do not depend on the current terminal directory.
-- Document any runtime dependency before using it.
-`
-
-const connectorCapabilityTemplate = `endpoint: ping
-display_name: Ping
-description: Minimal connector capability declaration.
-`
-
-const connectorPingTemplate = `#!/usr/bin/env bash
-set -euo pipefail
-printf '{"message":"pong"}\n'
-`
-
-const schedulesReadmeTemplate = `# Schedules
-
-Schedules are time-based automations. A LOOM schedule calls exactly one
-capability on a timer.
-
-If an automation needs multiple steps, first wrap those steps behind one script,
-connector, or workflow capability. Then schedule that one
-capability.
-
-The scaffolded schedule targets:
-
-` + "```text" + `
-{{.ExampleCapability}}
-` + "```" + `
-
-## Folder Shape
-
-Each schedule should live under:
-
-` + "```text" + `
-schedules/<schedule_key>/
-  loom.schedule.yaml
-  input.example.json
-  README.md
-` + "```" + `
-
-` + "`loom.schedule.yaml`" + ` defines the schedule. The input file must be a JSON object
-that matches what the target capability expects.
-
-## Schedule Contract
-
-A schedule contract declares:
-
-- schedule key and display name
-- target capability URL
-- input file
-- run-as actor
-- timing kind, expression, and timezone
-- misfire behavior
-- concurrency behavior
-- approval policy
-- timeout and retry behavior
-
-The schedule owns when the call happens. The target capability owns what work is
-performed.
-
-## Activation Order
-
-Activate the target capability before activating the schedule:
-
-` + "```sh" + `
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet scripts --project-root .
-loom project activate {{.Slug}} --facet schedules --project-root .
-loom schedules list
-` + "```" + `
-
-After activation, inspect or manually fire only safe schedules:
-
-` + "```sh" + `
-loom schedules inspect <schedule-ref>
-loom schedules fire <schedule-ref>
-` + "```" + `
-
-## Policy Choices
-
-Choose schedule policy deliberately:
-
-- ` + "`misfire.policy`" + ` controls what happens when LOOM missed a fire time.
-- ` + "`concurrency.policy`" + ` controls overlapping runs of the same schedule.
-- ` + "`approval.policy`" + ` controls whether human approval is required.
-- ` + "`retry.max_attempts`" + ` controls repeated attempts after failure.
-
-The scaffold uses conservative defaults: mark missed runs, allow parallel runs,
-no approval, one attempt.
-
-## Safety Rules
-
-- Do not target placeholder workflows.
-- Do not schedule high-risk side effects without approval policy.
-- Do not use schedules as hidden multi-step workflows.
-- Do not set active runtime behavior before the target capability has been
-  smoke-tested.
-- Keep schedule keys stable once users or docs refer to them.
-`
-
-const schedulesAgentsTemplate = `# Schedule Agents
-
-This folder contains time-based automation contracts.
-
-A LOOM schedule is not an arbitrary script runner. It is a declarative trigger
-that calls exactly one capability at a configured time or interval. If a timed
-automation needs to do several things, reduce that behavior into one capability
-first, usually a script-backed project capability or connector capability, and
-make the schedule target that one URL.
-
-## Schedule Mental Model
-
-The flow is:
-
-` + "`" + `` + "`" + `` + "`" + `text
-schedule contract -> validated target capability -> backend schedule -> one capability call per fire
-` + "`" + `` + "`" + `` + "`" + `
-
-The schedule owns timing, misfire behavior, concurrency behavior, approval
-policy, timeout, retry, and static input. The target capability owns the actual
-work.
-
-In this template, the scaffolded schedule targets:
-
-` + "`" + `` + "`" + `` + "`" + `text
-{{.ExampleCapability}}
-` + "`" + `` + "`" + `` + "`" + `
-
-That capability must exist before the schedule can be useful at runtime. Usually
-that means activating the ` + "`" + `scripts` + "`" + ` facet before activating ` + "`" + `schedules` + "`" + `.
-
-## Package Shape
-
-Each schedule should live under:
-
-` + "`" + `` + "`" + `` + "`" + `text
-schedules/<schedule_key>/
-  loom.schedule.yaml
-  input.example.json
-  README.md
-` + "`" + `` + "`" + `` + "`" + `
-
-` + "`" + `loom.schedule.yaml` + "`" + ` is the schedule contract. The input file should be a JSON
-object and should match what the target capability expects.
-
-## Contract Responsibilities
-
-The schedule contract should define:
-
-- stable schedule key and display name
-- lifecycle status: ` + "`" + `draft` + "`" + `, ` + "`" + `active` + "`" + `, ` + "`" + `paused` + "`" + `, or ` + "`" + `disabled` + "`" + `
-- target capability URL
-- static input file, when needed
-- actor/run-as policy
-- timing kind, expression, and timezone
-- misfire behavior for missed runs
-- concurrency policy for overlapping fires
-- approval behavior
-- timeout and retry limits
-
-Keep scaffolded schedules in ` + "`" + `draft` + "`" + ` until the target capability has been
-activated and smoke-tested.
-
-## Timing And Runtime Rules
-
-Use supported schedule timing only. In the current project contract substrate,
-interval schedules are the practical scaffold path. Timezone names must be valid
-IANA timezone names such as ` + "`" + `UTC` + "`" + `, ` + "`" + `Europe/Amsterdam` + "`" + `, or ` + "`" + `America/New_York` + "`" + `.
-
-Choose misfire and concurrency policies deliberately:
-
-- ` + "`" + `mark_missed` + "`" + ` is safest when late work may be harmful or confusing.
-- limited late execution is appropriate only when the work remains useful after
-  delay.
-- ` + "`" + `allow_parallel` + "`" + ` is useful for independent runs but unsafe for shared mutable
-  resources.
-- queued or skipped overlap behavior should be preferred when repeated runs can
-  conflict with each other.
-
-Do not use schedules to bypass approval. If the target action should require
-human approval, express that in the schedule approval profile or capability
-policy rather than hiding it in script code.
-
-## Lifecycle
-
-From the project root:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet scripts --project-root .
-loom project activate {{.Slug}} --facet schedules --project-root .
-loom schedules list
-` + "`" + `` + "`" + `` + "`" + `
-
-Validation checks local contract shape and target URL syntax. Registration
-records project intent. Activation creates or updates backend schedule state.
-
-After activation, inspect the schedule and fire it manually only when the target
-capability is safe to run:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom schedules inspect <schedule-ref>
-loom schedules fire <schedule-ref>
-` + "`" + `` + "`" + `` + "`" + `
-
-## Agent Workflow
-
-When adding a schedule:
-
-1. Identify or create the one target capability.
-2. Smoke-test the target capability directly.
-3. Create ` + "`" + `schedules/<schedule_key>/loom.schedule.yaml` + "`" + `.
-4. Add an input example JSON object that matches the target capability schema.
-5. Choose timing, misfire, concurrency, approval, timeout, and retry policies.
-6. Validate and plan the project.
-7. Activate the target capability facet first, then activate schedules.
-
-## Common Mistakes
-
-- Do not point a schedule at a placeholder workflow.
-- Do not target a capability URL that is only planned but not exposed.
-- Do not use a JSON array or scalar as the input file; use a JSON object.
-- Do not use schedule keys as backend IDs. LOOM derives backend identities.
-- Do not set a schedule active before the target capability is safe to run.
-- Do not hide multi-step behavior in the schedule; wrap it as one capability.
+const schedulesAgentsTemplate = `# Historical schedule records
+
+Keep older definitions and operation evidence readable. Configure new or changed
+timing through the owning service. Check the owner and pending work before
+replacing any previously configured trigger.
 `
 
 const scheduleContractTemplate = `kind: loom.schedule
@@ -2203,256 +816,16 @@ retry:
   max_attempts: 1
 `
 
-const directEventsReadmeTemplate = `# Direct Events
+const directEventsReadmeTemplate = `# Historical direct events
 
-Direct events let external or adjacent systems notify LOOM that something
-happened. LOOM receives the payload, authenticates the endpoint, maps the
-payload into capability input, and calls exactly one target capability.
-
-If an event should perform multiple operations, wrap that behavior behind one
-script, connector, or workflow capability first.
-
-The scaffolded direct event targets:
-
-` + "```text" + `
-{{.ExampleCapability}}
-` + "```" + `
-
-## Folder Shape
-
-Each direct-event package should live under:
-
-` + "```text" + `
-direct_events/<event_key>/
-  loom.direct_event.yaml
-  README.md
-  examples/payload.json
-  examples/expected_mapped_input.json
-` + "```" + `
-
-The payload fixture should look like what the external system can actually send.
-The expected mapped input fixture should match what LOOM passes to the target
-capability.
-
-## Direct Event Contract
-
-` + "`loom.direct_event.yaml`" + ` declares:
-
-- event key and display name
-- integration key and auth level
-- endpoint slug, event type, and status
-- target capability URL
-- auth profile references
-- mapping from payload fields into capability input
-- required mapped fields
-- idempotency strategy
-- response behavior
-- raw payload storage policy
-- example fixture paths
-
-## Mapping
-
-The mapping layer adapts external payloads to LOOM capability input.
-
-Example:
-
-` + "```yaml" + `
-mapping:
-  fields:
-    message:
-      source: body
-      expr: $.message
-` + "```" + `
-
-This reads ` + "`message`" + ` from the JSON request body and creates a capability input
-field called ` + "`message`" + `.
-
-Validation compares the mapped result against
-` + "`examples/expected_mapped_input.json`" + `.
-
-## Activation Order
-
-Activate the target capability before activating direct events:
-
-` + "```sh" + `
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet scripts --project-root .
-loom project activate {{.Slug}} --facet direct-events --project-root .
-` + "```" + `
-
-Use preview/ingest commands for smoke testing when available:
-
-` + "```sh" + `
-loom direct-events preview <endpoint-ref> --body-file examples/payload.json
-loom direct-events ingest <endpoint-ref> --body-file examples/payload.json
-` + "```" + `
-
-## Safety Rules
-
-- Do not store webhook secrets or tokens in YAML.
-- Use private-network auth or existing auth profile references.
-- Use idempotency when the sender may retry delivery.
-- Do not target placeholder workflows.
-- Do not assume external systems send LOOM-shaped payloads.
-- Keep raw payload storage policy intentional.
+These declarations document earlier event inputs and mappings. The receiving
+service owns current event delivery, authentication and retries.
 `
 
-const directEventsAgentsTemplate = `# Direct Event Agents
+const directEventsAgentsTemplate = `# Historical event guidance
 
-This folder contains direct-event automation contracts.
-
-A direct event is how an external or adjacent system notifies LOOM that
-something happened. LOOM receives the event, authenticates it, stores the
-payload according to policy, maps the external payload into LOOM capability
-input, and calls exactly one target capability.
-
-If an event needs to perform several operations, reduce those operations into
-one script, connector, or workflow capability first. The direct
-event contract should still target one capability URL.
-
-## Direct Event Mental Model
-
-The flow is:
-
-` + "`" + `` + "`" + `` + "`" + `text
-external payload -> direct-event endpoint -> mapping -> one capability input -> one capability call -> response
-` + "`" + `` + "`" + `` + "`" + `
-
-The external system owns the incoming payload shape. The direct-event contract
-owns the translation from that payload shape into the target capability's input
-shape.
-
-In this template, the scaffolded event maps ` + "`" + `$.message` + "`" + ` from the incoming body
-and targets:
-
-` + "`" + `` + "`" + `` + "`" + `text
-{{.ExampleCapability}}
-` + "`" + `` + "`" + `` + "`" + `
-
-## Package Shape
-
-Each direct-event package should live under:
-
-` + "`" + `` + "`" + `` + "`" + `text
-direct_events/<event_key>/
-  loom.direct_event.yaml
-  README.md
-  examples/payload.json
-  examples/expected_mapped_input.json
-` + "`" + `` + "`" + `` + "`" + `
-
-The payload example should represent what the external system can actually
-send. The expected mapped input should represent exactly what LOOM should pass
-to the target capability after mapping.
-
-## Contract Responsibilities
-
-The direct-event contract should define:
-
-- stable event key and display name
-- integration key and integration auth level
-- endpoint slug, event type, and endpoint status
-- target capability URL
-- auth profiles or references
-- mapping rules from external payload to capability input
-- required mapped fields
-- idempotency strategy
-- response mode
-- storage policy for raw payloads
-- timeout and retry behavior when present
-- example payload and expected mapped input fixtures
-
-Keep scaffolded direct events in ` + "`" + `draft` + "`" + ` until the target capability and mapping
-fixtures have been tested.
-
-## Mapping Rules
-
-Mapping should be explicit and boring. Do not rely on undocumented behavior in
-the receiver script. If the external payload uses names that do not match the
-target capability, adapt them in ` + "`" + `mapping.fields` + "`" + `.
-
-Use examples as tests:
-
-- ` + "`" + `examples/payload.json` + "`" + ` is the external body fixture.
-- ` + "`" + `examples/expected_mapped_input.json` + "`" + ` is the capability input LOOM should
-  produce.
-
-Validation compares mapping output against the expected fixture. Keep these
-fixtures small, deterministic, and representative.
-
-## Auth And Secrets
-
-Do not store token values, shared secrets, API keys, OAuth credentials, private
-keys, or session cookies in this folder.
-
-Private-network auth can be scaffolded because it does not require storing a
-secret value. Token-based auth should reference an existing LOOM auth profile or
-credential created outside the project files.
-
-If an external system needs a webhook secret, document the required credential
-reference and setup steps, but keep the actual secret outside the project tree.
-
-## Idempotency And Responses
-
-Use idempotency whenever the external system may retry delivery. Prefer a stable
-payload path such as an external message id, event id, or delivery id.
-
-Choose response behavior based on the external system:
-
-- accepted/asynchronous response is safest when the sender should not wait for
-  capability completion.
-- synchronous wait is useful only when the sender can wait and expects an
-  immediate result.
-- failure response behavior should be designed around the sender's retry rules.
-
-## Lifecycle
-
-From the project root:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet scripts --project-root .
-loom project activate {{.Slug}} --facet direct-events --project-root .
-` + "`" + `` + "`" + `` + "`" + `
-
-Activation should happen only after the target capability exists. For this
-template, activate ` + "`" + `scripts` + "`" + ` first because the direct event targets a
-script-backed project capability.
-
-Use direct-event preview/ingest commands for smoke testing when available in the
-runtime environment:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom direct-events preview <endpoint-ref> --body-file examples/payload.json
-loom direct-events ingest <endpoint-ref> --body-file examples/payload.json
-` + "`" + `` + "`" + `` + "`" + `
-
-## Agent Workflow
-
-When adding a direct event:
-
-1. Identify the external system and the payload it can actually send.
-2. Identify or create the one target capability.
-3. Create a representative payload fixture.
-4. Define mapping fields and required mapped fields.
-5. Create the expected mapped input fixture.
-6. Choose auth, idempotency, response, storage, timeout, and retry policies.
-7. Validate and plan the project.
-8. Activate the target capability facet first, then activate direct events.
-
-## Common Mistakes
-
-- Do not target a placeholder workflow.
-- Do not store webhook secrets or tokens in YAML.
-- Do not assume external systems will send LOOM-shaped payloads.
-- Do not skip idempotency for systems that retry delivery.
-- Do not let mapping fixtures drift from the target capability schema.
-- Do not make one direct event secretly run several capabilities; wrap that
-  behavior behind one capability.
+Test the current receiver with a disposable payload. Keep secrets outside the
+project source and preserve earlier mappings and receipts for inspection.
 `
 
 const directEventContractTemplate = `kind: loom.direct_event
@@ -2511,229 +884,43 @@ examples:
 
 const modulesReadmeTemplate = `# Modules
 
-Use this folder for larger LOOM expansion packages.
+This folder holds native module packages owned or tracked by the project.
+Run a module through its owning application.
 
-Modules are heavier than scripts or connectors. They are intended for packages
-that can extend LOOM with object types, providers, capabilities, usage
-documents, storage requirements, and backup hooks.
+Each package contains a ` + "`module.json`" + ` manifest and a
+` + "`loom.module_project.yaml`" + ` wrapper. The manifest describes the version,
+requirements, storage, object types, and backup hooks. The wrapper describes
+ownership, registration, installation intent, and backup validation.
 
-## Current Model
-
-In v0.3, module project contracts support validation and registration intent.
-Installing, enabling, and exposing module runtime behavior remains explicit.
-
-The scaffolded module package is:
-
-` + "```text" + `
-modules/example_module/
-  module.json
-  loom.module_project.yaml
-  README.md
-` + "```" + `
-
-## Module Package Versus Project Wrapper
-
-` + "`module.json`" + ` describes the backend module package:
-
-- module id, name, version, kind
-- storage requirements
-- provided object types
-- provided providers and capabilities
-- usage documents
-- backup hooks
-
-` + "`loom.module_project.yaml`" + ` describes project intent:
-
-- whether the project owns the module
-- whether registration is desired
-- install policy
-- exposure policy
-- validation requirements
-
-## Use Something Smaller When Possible
-
-Use:
-
-- ` + "`scripts/`" + ` for one executable project capability
-- ` + "`connectors/`" + ` for a provider namespace wrapping an external/local system
-- ` + "`schedules/`" + ` for timed calls to one capability
-- ` + "`direct_events/`" + ` for external notifications mapped into one capability call
-
-Use ` + "`modules/`" + ` when the work is genuinely a LOOM platform extension.
-
-## Lifecycle
-
-From the project root:
+Run these commands from the project root.
 
 ` + "```sh" + `
 loom project validate .
 loom project plan .
 loom project register .
 loom project activate {{.Slug}} --facet modules --project-root .
-loom modules list
+loom modules list --project {{.Slug}}
 ` + "```" + `
 
-Activation can register supported module metadata. Later install/enable/expose
-steps should be treated as separate operational decisions.
+Module activation records the package and associates its version with the
+project. Install and enable are explicit operator actions.
 
-## Safety Rules
-
-- Do not use modules for simple shell commands.
-- Keep install and exposure explicit-only unless the user decides otherwise.
-- Do not declare stateful storage without backup hooks or a backup plan.
-- Keep module IDs and provider namespaces stable.
-- Do not store credentials in module packages.
+Keep module IDs stable. Provide backup hooks or an explicit backup plan for
+stateful storage. Keep credentials outside module packages.
 `
 
 const modulesAgentsTemplate = `# Module Agents
 
-This folder contains LOOM module packages owned or tracked by the project.
+Use the application's native development and smoke tests first. For a module
+owned by this project, keep the manifest and wrapper at the package root.
 
-A module is larger than a script or connector. It is a package that can extend
-LOOM itself with module metadata, providers, capabilities, object types, usage
-documents, storage requirements, and backup hooks. Modules are for deeper
-platform expansion, not for a simple one-off command.
-
-In v0.3, project module contracts support registration intent and validation,
-but install and exposure policies are explicit-only. Scaffolded module files do
-not automatically install code, enable runtime behavior, or expose capabilities.
-
-## Module Mental Model
-
-The flow is:
-
-` + "`" + `` + "`" + `` + "`" + `text
-module package -> module manifest -> project module wrapper -> registration intent -> explicit install/exposure later
-` + "`" + `` + "`" + `` + "`" + `
-
-` + "`" + `module.json` + "`" + ` is the backend module package manifest. It describes what the
-module is and what it provides.
-
-` + "`" + `loom.module_project.yaml` + "`" + ` is the project wrapper. It describes how this project
-wants LOOM to treat the module: registration, ownership, install plan, exposure
-plan, and validation expectations.
-
-## Package Shape
-
-Each module should live under:
-
-` + "`" + `` + "`" + `` + "`" + `text
-modules/<module_key>/
-  module.json
-  loom.module_project.yaml
-  README.md
-  AGENTS.md
-  docs/
-  examples/
-  tests/
-` + "`" + `` + "`" + `` + "`" + `
-
-The current substrate expects the manifest file to be named ` + "`" + `module.json` + "`" + ` at the
-module package root. Do not point ` + "`" + `loom.module_project.yaml` + "`" + ` at a different
-manifest path unless the backend explicitly supports it.
-
-## Manifest Responsibilities
-
-` + "`" + `module.json` + "`" + ` should declare:
-
-- module id, name, version, kind, and description
-- dependency requirements
-- storage requirements
-- object types provided by the module
-- providers provided by the module
-- capabilities provided by those providers
-- usage documents
-- backup hooks for stateful storage
-
-If a module requires database or filesystem state, it needs a credible backup
-story. The project wrapper defaults to requiring backup hooks for stateful
-storage.
-
-## Project Wrapper Responsibilities
-
-` + "`" + `loom.module_project.yaml` + "`" + ` should declare:
-
-- module manifest path, currently ` + "`" + `module.json` + "`" + `
-- project ownership and portal visibility
-- whether registration intent is enabled
-- install policy
-- exposure policy
-- validation policy
-
-For v0.3, keep these safety rules:
-
-- ` + "`" + `install.plan: explicit_only` + "`" + `
-- ` + "`" + `install.install_after_register: false` + "`" + `
-- ` + "`" + `install.enable_after_install: false` + "`" + `
-- ` + "`" + `exposure.plan: explicit_only` + "`" + `
-- ` + "`" + `exposure.expose_after_enable: false` + "`" + `
-
-This preserves a clean boundary between declaring a module and actually changing
-the running LOOM system.
-
-## Provider And Capability Namespaces
-
-Module providers and capabilities share the same backend namespace as other
-providers. They must not collide with:
-
-- project script provider URLs
-- project workflow shim URLs
-- connector provider URLs
-- other module provider URLs
-
-Treat module provider names and capability URLs as public interfaces. Changing
-them can break schedules, direct events, workflows, portal actions, tests, and
-agent tools.
-
-## Lifecycle
-
-From the project root:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet modules --project-root .
-loom modules list
-` + "`" + `` + "`" + `` + "`" + `
-
-Validation checks local contract shape and collision risks. Registration records
-module intent. Activation can register project-owned module package metadata, but
-installing, enabling, and exposing module runtime behavior remains explicit.
-
-Use module-specific validation and smoke tests before asking LOOM to install or
-enable a module:
-
-` + "`" + `` + "`" + `` + "`" + `sh
-loom modules inspect <module-ref>
-loom project doctor {{.Slug}} --project-root .
-` + "`" + `` + "`" + `` + "`" + `
-
-## Agent Workflow
-
-When adding a module:
-
-1. Confirm that this really needs a module. Use ` + "`" + `scripts/` + "`" + ` or ` + "`" + `connectors/` + "`" + ` for
-   smaller capability surfaces.
-2. Create ` + "`" + `modules/<module_key>/module.json` + "`" + `.
-3. Add ` + "`" + `loom.module_project.yaml` + "`" + ` with explicit-only install and exposure plans.
-4. Document what the module provides and what runtime dependencies it needs.
-5. Add usage docs and examples for every provider/capability the module will
-   eventually expose.
-6. Add backup hooks or a backup plan for any stateful storage requirement.
-7. Validate and plan the project.
-8. Register module intent before considering explicit install/enable/exposure.
-
-## Common Mistakes
-
-- Do not use modules for one simple shell command.
-- Do not assume project registration installs or enables a module.
-- Do not auto-expose module capabilities from scaffolded files.
-- Do not declare stateful storage without backup hooks or an explicit backup
-  plan.
-- Do not collide with project, connector, or existing backend provider names.
-- Do not store credentials in module files.
-- Do not change module ids or provider namespaces casually.
+- Set ` + "`module.manifest: module.json`" + ` and record whether registration is enabled.
+- Keep ` + "`install.plan: explicit_only`" + ` and provide backup hooks for stateful
+  storage when the project wrapper requires them.
+- Use ` + "`loom project validate .`" + ` and ` + "`loom project plan .`" + ` before
+  registering a changed package.
+- Inspect a registered package with ` + "`loom module inspect <module-ref>`" + `.
+  Use ` + "`loom module health <installation-ref>`" + ` for installation status.
 `
 
 const reposReadmeTemplate = `# Repositories
@@ -3257,14 +1444,7 @@ loom project plan .
 loom project register .
 ` + "```" + `
 
-Activation is facet-specific:
-
-` + "```sh" + `
-loom project activate {{.Slug}} --facet scripts --project-root .
-loom project activate {{.Slug}} --facet connectors --project-root .
-loom project activate {{.Slug}} --facet schedules --project-root .
-loom project activate {{.Slug}} --facet direct-events --project-root .
-` + "```" + `
+Run scripts and integrations through their native entrypoints.
 
 Watched-root policy is also explicit:
 
@@ -3288,46 +1468,28 @@ Treat these fields as public interfaces:
 - module ` + "`module.id`" + `
 - watched-root keys in policy and facet contracts
 
-Changing them can break capability URLs, schedules, direct events, portal
-navigation, tests, docs, and user habits.
+Keep historical addresses and declaration keys stable so older receipts can be
+traced to their source.
 
-## Capability URLs
+## Native execution
 
-Capabilities use:
-
-` + "```text" + `
-node@provider.endpoint
-` + "```" + `
-
-Examples:
-
-` + "```text" + `
-{{.ExampleCapability}}
-{{.OwnerNode}}@example_connector.ping
-` + "```" + `
-
-The prefix before ` + "`@`" + ` is the owner/runtime node. The provider is usually the
-project slug for project-owned scripts, or a connector/module provider key for
-larger provider namespaces.
+Run project programs directly and use each service through its own client.
+Historical capability addresses remain in the project declarations.
 
 ## Main Contract Files
 
 - ` + "`loom.project.yaml`" + `: root project identity, enabled facets, policy refs, portal metadata
 - ` + "`scripts/<script>/loom.script.yaml`" + `: how to run a script package
-- ` + "`scripts/<script>/loom.exposure.yaml`" + `: whether that script becomes a capability
-- ` + "`connectors/<connector>/loom.connector.yaml`" + `: provider namespace and endpoints
-- ` + "`schedules/<schedule>/loom.schedule.yaml`" + `: timer that calls one capability
-- ` + "`direct_events/<event>/loom.direct_event.yaml`" + `: external payload mapped into one capability call
-- ` + "`workflows/<workflow>/loom.workflow.yaml`" + `: executable workflow package or design-only workflow intent
+- ` + "`scripts/<script>/loom.exposure.yaml`" + `: historical script address
+- ` + "`connectors/<connector>/loom.connector.yaml`" + `: historical provider and endpoint declarations
+- ` + "`schedules/<schedule>/loom.schedule.yaml`" + `: historical schedule declaration
+- ` + "`direct_events/<event>/loom.direct_event.yaml`" + `: historical event mapping
+- ` + "`workflows/<workflow>/loom.workflow.yaml`" + `: historical workflow declaration and entrypoint
 - ` + "`modules/<module>/module.json`" + `: module package manifest
-- ` + "`modules/<module>/loom.module_project.yaml`" + `: module registration/install/exposure intent
+- ` + "`modules/<module>/loom.module_project.yaml`" + `: module registration and installation intent
 - ` + "`policies/*.yaml`" + `: sync, backup, worker, and credential policy
 
-## One-Capability Rule
-
-Schedules and direct events call exactly one capability. If an automation needs
-several operations, wrap those operations behind one workflow, script, or
-connector capability and target that URL.
+Configure timers and event delivery in the service that runs the work.
 
 ## Secret Rule
 
@@ -3542,160 +1704,6 @@ repos:
 {{end}}
 {{end}}{{else}}  members: []
 {{end}}
-`
-
-const moduleReadmeTemplate = `# Example Module
-
-This is a minimal LOOM module package placeholder.
-
-Modules are for deeper LOOM expansion than a single script or connector. A
-module can eventually provide object types, provider namespaces, capabilities,
-usage documents, storage requirements, and backup hooks.
-
-In v0.3, this package is intentionally conservative: it can be validated and
-registered as project intent, but install, enable, and exposure behavior remains
-explicit-only.
-
-## Files
-
-- ` + "`module.json`" + `: backend module package manifest.
-- ` + "`loom.module_project.yaml`" + `: project wrapper that declares registration,
-  install, exposure, and validation intent.
-- ` + "`README.md`" + `: package-level context.
-
-## Module Manifest
-
-` + "`module.json`" + ` declares what the module is:
-
-` + "```json" + `
-{
-  "module": {
-    "id": "loom.{{.Slug}}",
-    "name": {{printf "%q" .Name}},
-    "version": "0.1.0",
-    "kind": "native"
-  }
-}
-` + "```" + `
-
-It also declares what the module requires and provides. The scaffolded module
-does not provide runtime providers or capabilities yet.
-
-## Project Wrapper
-
-` + "`loom.module_project.yaml`" + ` declares how this project wants LOOM to treat the
-module package.
-
-The important safety defaults are:
-
-` + "```yaml" + `
-install:
-  plan: explicit_only
-  install_after_register: false
-  enable_after_install: false
-
-exposure:
-  plan: explicit_only
-  expose_after_enable: false
-` + "```" + `
-
-Registration intent is not the same thing as installing or enabling module
-runtime behavior.
-
-## Lifecycle
-
-From the project root:
-
-` + "```sh" + `
-loom project validate .
-loom project plan .
-loom project register .
-loom project activate {{.Slug}} --facet modules --project-root .
-loom modules list
-` + "```" + `
-
-Activation records supported module package metadata. A later explicit install
-or enable step should be treated as a separate operational decision.
-
-## When To Use A Module
-
-Use a module when the project needs to extend LOOM itself with a durable package
-surface.
-
-Use something smaller when possible:
-
-- use ` + "`scripts/`" + ` for one project-owned executable capability
-- use ` + "`connectors/`" + ` for a provider namespace wrapping an external/local system
-- use ` + "`schedules/`" + ` or ` + "`direct_events/`" + ` only to trigger one existing capability
-
-## Safety Rules
-
-- Do not use a module for a simple shell command.
-- Do not declare stateful storage without a backup plan or backup hooks.
-- Do not expose module capabilities from scaffolded placeholders.
-- Keep module IDs, provider keys, and capability names stable.
-- Do not store credentials in module files.
-`
-
-const moduleManifestTemplate = `{
-  "module": {
-    "id": "loom.{{.Slug}}",
-    "name": {{printf "%q" .Name}},
-    "version": "0.1.0",
-    "kind": "native",
-    "description": "Scaffolded LOOM module."
-  },
-  "requires": {},
-  "storage": {
-    "database": {
-      "required": false
-    },
-    "filesystem": {
-      "required": false
-    }
-  },
-  "provides": {
-    "object_types": [],
-    "providers": [],
-    "capabilities": [],
-    "usage_documents": [],
-    "backup_hooks": []
-  }
-}
-`
-
-const moduleProjectContractTemplate = `kind: loom.module_project
-schema_version: module_project.contract.v0.3
-
-module:
-  manifest: module.json
-  status: draft
-
-project:
-  owned_by_project: true
-  expose_in_project_portal: true
-
-registration:
-  register: true
-
-install:
-  plan: explicit_only
-  target_node: main
-  scope: system
-  install_after_register: false
-  enable_after_install: false
-
-exposure:
-  plan: explicit_only
-  expose_after_enable: false
-  capabilities: []
-
-validation:
-  require_usage_docs: false
-  require_backup_hooks_for_stateful_storage: true
-
-metadata:
-  scaffolded_by: loom
 `
 
 const policiesReadmeTemplate = `# Policies
@@ -4040,21 +2048,10 @@ Use these layers as the project grows:
 Keep default tests at layers 1-3 unless the environment is explicitly prepared
 for runtime testing.
 
-## Runtime Smoke Examples
+## Runtime checks
 
-After activating scripts:
-
-` + "```sh" + `
-loom capability call {{.ExampleCapability}} --input '{}' --wait
-` + "```" + `
-
-After activating connectors:
-
-` + "```sh" + `
-loom capability call {{.OwnerNode}}@example_connector.ping --input '{}' --wait
-` + "```" + `
-
-Run these only when a LOOM node is available and the operation is safe.
+Run scripts directly and use each service's native client for a bounded smoke
+check with disposable inputs.
 
 ## Safety Rules
 
@@ -4110,11 +2107,10 @@ Use this folder for:
 
 - validation scripts
 - project plan checks
-- smoke scripts for safe capabilities
+- smoke scripts for native entrypoints
 - fixture comparison scripts
 - direct-event mapping preview tests
-- connector ping/read-only endpoint checks
-- docs explaining how to manually verify activation
+- read-only checks through the service's own client
 
 Facet-local tests may also live inside the facet package when that keeps
 fixtures closer to the contract they verify.
@@ -4122,7 +2118,7 @@ fixtures closer to the contract they verify.
 ## Test Rules
 
 - Keep tests deterministic.
-- Prefer read-only or low-risk capability calls for smoke tests.
+- Use disposable inputs and read-only service operations in smoke tests.
 - Do not require real credentials unless the test is explicitly marked manual.
 - Do not mutate user data in default tests.
 - Do not assume the main node is clean unless the test says so.

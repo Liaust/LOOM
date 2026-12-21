@@ -81,9 +81,6 @@ func TestDeclarationCurrentStatusWorkState(t *testing.T) {
 		x.Payloads[x.Plan.Basis.Actions[0].ID], _ = json.Marshal(payload)
 		status := s.resourceStatus(t.Context(), x)
 		want := ""
-		if pc.ValidProjectWorkState(state) {
-			want = state
-		}
 		if status.WorkState != want || status.Readiness != baseline.Readiness || status.Lifecycle != baseline.Lifecycle {
 			t.Fatalf("classification changed readiness/lifecycle: %+v", status)
 		}

@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# All containers share PostgreSQL's *empty* network namespace. The outer
+# unit is itself offline; there is no connection to a host DB or user.
+set -euo pipefail
+[[ $(cat /proc/self/cgroup) == 0::/system.slice/loom-buzz-v2.service ]]
+[[ $(ls /sys/class/net) == lo ]]
+source ./runtime
+for key in relay postgres redis silo mc; do
+  check_image "$(image "$key")"
+done
+
+# These secrets belong only to the preview. Neither an existing user's
+# credentials nor the owner signing key is passed to the relay.
+keys=$STATE_DIRECTORY/keys
+mkdir -p "$keys"
+[[ $(stat -c '%u:%a:%F' "$keys") == "$EUID:700:directory" ]]
+secret() {
+  local file=$keys/$1
+  if [[ ! -e $file ]]; then
+    openssl rand -hex -out "$file" 32
+  fi
+  [[ $(stat -c '%u:%a:%F' "$file") == "$EUID:600:regular file" ]]
+  local value
+  read -r value < "$file"
+  [[ $value =~ ^[0-9a-f]{64}$ ]]
+  printf -v "$1" '%s' "$value"
+  export "$1"
+}
+for key in POSTGRES_PASSWORD REDISCLI_AUTH BUZZ_RELAY_PRIVATE_KEY BUZZ_GIT_HOOK_HMAC_SECRET \
+           BUZZ_S3_ACCESS_KEY BUZZ_S3_SECRET_KEY; do
+  secret "$key"
+done
+if [[ ! -e $keys/owner.pem ]]; then
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp256k1 -out "$keys/owner.pem"
+fi
+[[ $(stat -c '%u:%a:%F' "$keys/owner.pem") == "$EUID:600:regular file" ]]
+RELAY_OWNER_PUBKEY=$(openssl pkey -in "$keys/owner.pem" -pubout -outform DER |
+  tail -c 64 | od -An -v -tx1 | tr -d '[:space:]' | cut -c1-64)
+[[ $RELAY_OWNER_PUBKEY =~ ^[a-f0-9]{64}$ ]]
+export RELAY_OWNER_PUBKEY
+export MINIO_ROOT_USER="$BUZZ_S3_ACCESS_KEY" MINIO_ROOT_PASSWORD="$BUZZ_S3_SECRET_KEY"
+printf -v DATABASE_URL 'postgres://buzz:%s@127.0.0.1:5432/buzz' "$POSTGRES_PASSWORD"
+printf -v REDIS_URL 'redis://:%s@127.0.0.1:6379' "$REDISCLI_AUTH"
+export DATABASE_URL REDIS_URL
+
+common=(--pull=never --cgroups=disabled --cap-drop=ALL --security-opt=no-new-privileges
+        --log-driver=k8s-file --log-opt=max-size=1mb --no-healthcheck --stop-timeout=8
+        --label loom.preview=buzz)
+join=(--network=container:bz-pg)
+cleanup() {
+  trap - EXIT INT TERM
+  set +e
+  for container in bz-relay bz-bucket bz-silo bz-redis bz-pg; do
+    if [[ $(pod inspect --type container --format '{{index .Config.Labels "loom.preview"}}' "$container" 2>/dev/null) == buzz ]]; then
+      pod stop --time=6 "$container" >/dev/null && pod rm "$container" >/dev/null
+    fi
+  done
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+ready() {
+  local name=$1
+  shift
+  for ((i=0; i<35; i++)); do
+    if [[ $(pod inspect --type container --format '{{.State.Running}}' "$name") != true ]]; then
+      echo "$name exited before readiness" >&2
+      return 1
+    fi
+    if "$@" >/dev/null 2>&1; then
+      echo "$name ready"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "$name readiness timed out" >&2
+  return 1
+}
+
+pod run -d --name bz-pg "${common[@]}" --network=none --user=postgres \
+  -v bz-pg-data:/var/lib/postgresql/data:U -e PGDATA=/var/lib/postgresql/data/pgdata \
+  -e POSTGRES_DB=buzz -e POSTGRES_USER=buzz -e POSTGRES_PASSWORD "$(image postgres)" \
+  postgres -c listen_addresses=127.0.0.1 -c shared_buffers=32MB -c max_connections=35 >/dev/null
+ready bz-pg pod exec bz-pg pg_isready -t 2 -h 127.0.0.1 -U buzz -d buzz
+pod run -d --name bz-redis "${common[@]}" "${join[@]}" --user=redis -v bz-redis-data:/data:U \
+  -e REDISCLI_AUTH --entrypoint=/bin/sh "$(image redis)" -ec \
+  'exec redis-server - <<CONF
+bind 127.0.0.1
+requirepass $REDISCLI_AUTH
+appendonly yes
+CONF' >/dev/null
+redis_check() { pod exec bz-redis redis-cli ping | grep -Fxq PONG; }
+ready bz-redis redis_check
+pod run -d --name bz-silo "${common[@]}" "${join[@]}" --user=1000:1000 -v bz-media-data:/data:U \
+  -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$(image silo)" server /data \
+  --address 127.0.0.1:9000 --console-address 127.0.0.1:9001 >/dev/null
+ready bz-silo pod exec bz-silo curl -q --max-time 2 -fsS http://127.0.0.1:9000/minio/health/live
+# Supply client credentials on stdin only. Credentials and error bodies
+# stay in the disposable client, never the outer journal or arguments.
+if pod run --rm --name bz-bucket "${common[@]}" "${join[@]}" --timeout=30 \
+    -e BUZZ_S3_ACCESS_KEY -e BUZZ_S3_SECRET_KEY -e MC_CONFIG_DIR=/tmp/config \
+    --tmpfs /tmp:rw,nosuid,nodev,noexec,size=8m --entrypoint=/bin/sh "$(image mc)" -ec '
+  printf "{\"url\":\"http://127.0.0.1:9000\",\"accessKey\":\"%s\",\"secretKey\":\"%s\",\"api\":\"S3v4\",\"path\":\"on\"}\n" \
+    "$BUZZ_S3_ACCESS_KEY" "$BUZZ_S3_SECRET_KEY" | mc alias import preview >/dev/null 2>&1 || exit 21
+  mc mb --ignore-existing preview/buzz-media >/dev/null 2>&1 || exit 22
+  mc anonymous set none preview/buzz-media >/dev/null 2>&1 || exit 23
+  mc stat preview/buzz-media >/dev/null 2>&1 || exit 24
+'; then
+  echo 'Private media bucket verified'
+else
+  echo "Bucket client failed at step $?" >&2
+  exit 1
+fi
+pod run -d --name bz-relay "${common[@]}" "${join[@]}" \
+  -v bz-git-data:/data/git:U -v bz-state:/var/lib/buzz:U \
+  -e DATABASE_URL -e REDIS_URL -e BUZZ_RELAY_PRIVATE_KEY -e RELAY_OWNER_PUBKEY \
+  -e BUZZ_GIT_HOOK_HMAC_SECRET -e BUZZ_S3_ACCESS_KEY -e BUZZ_S3_SECRET_KEY \
+  -e BUZZ_BIND_ADDR=127.0.0.1:3000 -e BUZZ_HEALTH_PORT=8080 -e BUZZ_METRICS_PORT=9102 \
+  -e BUZZ_DOMAIN=buzz.invalid -e RELAY_URL=wss://buzz.invalid -e BUZZ_CORS_ORIGINS=https://buzz.invalid \
+  -e BUZZ_REQUIRE_AUTH_TOKEN=true -e BUZZ_REQUIRE_RELAY_MEMBERSHIP=true \
+  -e BUZZ_ALLOW_NIP_OA_AUTH=true -e BUZZ_PUSH_ENABLED=false \
+  -e BUZZ_DB_POOL_SIZE=6 -e BUZZ_MAX_CONNECTIONS=32 -e BUZZ_MAX_CONCURRENT_HANDLERS=8 \
+  -e BUZZ_S3_ENDPOINT=http://127.0.0.1:9000 -e BUZZ_S3_ADDRESSING_STYLE=path \
+  -e BUZZ_S3_BUCKET=buzz-media -e BUZZ_MEDIA_BASE_URL=https://buzz.invalid/media \
+  -e BUZZ_MEDIA_SERVER_DOMAIN=buzz.invalid -e BUZZ_GIT_REPO_PATH=/data/git \
+  -e BUZZ_AUTO_MIGRATE=true -e BUZZ_GIT_CONFORMANCE_PROBE=true -e RUST_LOG=warn \
+  "$(image relay)" >/dev/null
+ready bz-relay pod exec bz-relay bash -ec '
+  exec 3<>/dev/tcp/127.0.0.1/8080
+  printf "GET /_readiness HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" >&3
+  read -rt 3 proto status rest <&3
+  [[ $status == 200 ]]
+'
+pod inspect --type container --format '{{.State.Pid}}' bz-relay > "$RUNTIME_DIRECTORY/relay.pid"
+echo 'Buzz relay ready'
+# Stop the isolated group if any required dependency exits. No host checks
+# or automatic restart loop. systemd sends TERM to the shell first.
+for name in bz-pg bz-redis bz-silo bz-relay; do
+  pod wait --interval=10s "$name" >/dev/null &
+done
+wait -n
+echo 'Buzz preview component stopped' >&2
+exit 1

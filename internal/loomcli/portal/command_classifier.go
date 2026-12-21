@@ -54,6 +54,35 @@ func ClassifyCommand(tokens []string) (CommandClassification, string) {
 	if lower[0] == "completion" {
 		return CommandClassBlocked, "Shell completion generation cannot be run from inside the portal."
 	}
+	if len(lower) >= 3 && lower[0] == "storage" && lower[1] == "workspace" {
+		switch lower[2] {
+		case "plan", "apply", "restore-plan", "restore-apply":
+			return CommandClassBlocked, "Use Files for ordinary moves and inspect saved workspace archive operations for recovery."
+		}
+	}
+	if len(lower) >= 2 && lower[0] == "project" {
+		switch lower[1] {
+		case "create", "create-scope", "scaffold", "register", "facet", "migrate-layout", "activate", "deactivate", "apply-watch-policy", "credential":
+			return CommandClassBlocked, "Use Files for folders, Git for repositories, and native service configuration."
+		}
+	}
+	if len(lower) >= 3 && lower[0] == "project" && lower[1] == "archive" {
+		switch lower[2] {
+		case "inspect", "migrate-runtime", "--help", "-h":
+		case "recover", "reactivate":
+			return CommandClassSensitive, ""
+		case "restore":
+			if len(lower) == 3 || lower[3] == "--help" || lower[3] == "-h" {
+				break
+			}
+			if lower[3] == "recover" {
+				return CommandClassSensitive, ""
+			}
+			fallthrough
+		default:
+			return CommandClassBlocked, "Use Files for ordinary moves and inspect saved project archive operations for recovery."
+		}
+	}
 	if isDangerousCommand(lower) {
 		return CommandClassDangerous, "Dangerous commands are blocked in portal command mode for this slice."
 	}
@@ -107,14 +136,6 @@ func isSafeRunCommand(tokens []string) bool {
 	if len(tokens) >= 4 && tokens[0] == "maintenance" && tokens[1] == "object-store" && tokens[2] == "scan" && hasFlag(tokens, "--sample") {
 		return true
 	}
-	if len(tokens) >= 4 && tokens[0] == "project" && tokens[1] == "archive" && hasFlag(tokens, "--dry-run") {
-		switch tokens[2] {
-		case "inspect", "restore", "migrate-runtime":
-			return false
-		default:
-			return true
-		}
-	}
 	if len(tokens) >= 4 && tokens[0] == "project" && tokens[1] == "facet" && tokens[2] == "add" && hasFlag(tokens, "--dry-run") {
 		return true
 	}
@@ -142,9 +163,12 @@ func isSafeRunCommand(tokens []string) bool {
 }
 
 func isSensitiveCommand(tokens []string) bool {
+	if len(tokens) >= 3 && strings.Join(tokens[:3], " ") == "storage workspace recover" {
+		return true
+	}
 	if len(tokens) >= 2 {
 		switch strings.Join(tokens[:2], " ") {
-		case "backup create", "backup restore-drill", "capability call", "script run", "object ingest", "direct-event ingest", "job cancel", "job retry", "job acknowledge", "job archive", "lane send", "lane publish", "lane repair", "project scaffold", "project register":
+		case "backup create", "backup restore-drill", "script run", "object ingest", "direct-event ingest", "job acknowledge", "job archive", "lane send", "lane publish", "lane repair", "project scaffold", "project register":
 			return true
 		}
 	}
@@ -178,7 +202,7 @@ func isSensitiveCommand(tokens []string) bool {
 func isDangerousCommand(tokens []string) bool {
 	if len(tokens) >= 2 {
 		switch strings.Join(tokens[:2], " ") {
-		case "backup restore", "bootstrap ssh", "integration disable", "integration revoke", "schedule disable", "module disable", "grant revoke", "provider-advertisement approve", "provider-advertisement reject", "setup apply", "update apply", "update rollback", "storage restore", "storage safe-delete":
+		case "backup restore", "bootstrap ssh", "integration disable", "integration revoke", "schedule disable", "module disable", "grant revoke", "setup apply", "update apply", "update rollback", "storage restore", "storage safe-delete":
 			return true
 		}
 		if tokens[0] == "database" && tokens[1] == "compact" {
@@ -196,17 +220,6 @@ func isDangerousCommand(tokens []string) bool {
 		if len(tokens) >= 4 && strings.Join(tokens[:4], " ") == "cloud snapshot backend init" {
 			return true
 		}
-		if tokens[0] == "project" && tokens[1] == "archive" {
-			if hasFlag(tokens, "--dry-run") {
-				return false
-			}
-			switch tokens[2] {
-			case "inspect", "restore", "migrate-runtime":
-				return false
-			default:
-				return true
-			}
-		}
 	}
 	return false
 }
@@ -223,18 +236,21 @@ func commandTarget(tokens []string) (string, string) {
 		switch strings.Join(lower[:2], " ") {
 		case "worker run", "worker inspect":
 			return "worker", tokens[2]
-		case "object inspect", "capability inspect", "provider inspect", "schedule inspect", "schedule fire", "job inspect", "job logs", "job outputs", "job cancel", "job retry", "job acknowledge", "job archive", "node inspect":
+		case "object inspect", "schedule inspect", "schedule fire", "job inspect", "job logs", "job outputs", "job acknowledge", "job archive", "node inspect":
 			return lower[0], tokens[2]
 		case "project validate", "project plan", "project register":
 			return "project", tokens[2]
 		case "project archive":
 			if len(lower) >= 4 {
 				switch lower[2] {
-				case "inspect", "restore", "migrate-runtime":
+				case "inspect", "recover", "reactivate", "migrate-runtime":
 					return "project", tokens[3]
+				case "restore":
+					if len(lower) >= 5 && lower[3] == "recover" {
+						return "project", tokens[4]
+					}
 				}
 			}
-			return "project", tokens[2]
 		case "indexes retry":
 			return "index", tokens[2]
 		case "backup contracts":
@@ -282,6 +298,8 @@ func commandEffectSummary(tokens []string, class CommandClassification) string {
 			return "Shows a deprecated read-only diagnostic; the generated export is retired and no files are changed."
 		case "storage mount-policy":
 			return "Changes the local LOOM Main storage mount desired state."
+		case "storage workspace":
+			return "Recovers the exact saved workspace archive operation."
 		case "project scaffold":
 			if hasFlag(lower, "--backend") {
 				return "Creates a project scaffold on the configured backend."
@@ -307,16 +325,14 @@ func commandEffectSummary(tokens []string, class CommandClassification) string {
 				switch lower[2] {
 				case "inspect":
 					return "Reads project archive state and retained runtime manifest details."
-				case "restore":
-					return "Plans project archive restore without applying file or runtime changes."
+				case "recover", "restore":
+					return "Recovers the exact saved project operation."
+				case "reactivate":
+					return "Releases the fences of a completed restore without starting runtime resources."
 				case "migrate-runtime":
 					return "Plans successor runtime ownership without rewriting archived runtime URLs."
 				}
 			}
-			if hasFlag(lower, "--dry-run") {
-				return "Plans project archive without changing backend state."
-			}
-			return "Archives project storage and disables project-owned runtime surfaces."
 		case "cloud status":
 			return "Reads cloud backup status."
 		case "worker run":
@@ -327,14 +343,8 @@ func commandEffectSummary(tokens []string, class CommandClassification) string {
 			return "Requeues failed indexing work."
 		case "schedule fire":
 			return "Requests a manual schedule fire."
-		case "capability call":
-			return "Calls a capability through the router."
 		case "script run":
 			return "Queues or runs a registered script."
-		case "job cancel":
-			return "Requests cancellation for a job."
-		case "job retry":
-			return "Requests a job retry."
 		case "support bundle":
 			if len(lower) >= 3 && lower[2] == "create" {
 				if hasFlag(lower, "--dry-run") {

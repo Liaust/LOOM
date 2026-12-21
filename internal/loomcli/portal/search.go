@@ -128,13 +128,12 @@ func portalSearchScopes() []portalSearchScope {
 		{ID: "doctor", Title: "#doctor", Description: "Active LOOM issues, grouped findings, safe next actions, and repair routing.", Keywords: []string{"doctor", "health", "repair", "attention", "problems", "fix", "issues"}, Screen: ScreenDoctor},
 		{ID: "box", Title: "#box", Description: "LOOM Box folders, profile-local workspace intake, watch policy, and current actions.", Keywords: []string{"box", "loom box", "documents", "notes", "projects", "folder"}, Screen: ScreenBox},
 		{ID: "notes", Title: "#notes", Description: "LOOM Notes source roots, file types, projection, and search context.", Keywords: []string{"notes", "loom notes", "knowledge notes", "markdown", "pdf", "images", "projection", "knowledge"}, Screen: ScreenNotes},
-		{ID: "projects", Title: "#projects", Description: "Projects, facets, exposed capabilities, automations, and data policy.", Keywords: []string{"project", "projects", "facet", "contract", "registration", "project status", "project capability"}, Screen: ScreenProjects},
-		{ID: "capabilities", Title: "#capabilities", Description: "Providers and callable capability addresses.", Keywords: []string{"cap", "caps", "capability", "capabilities", "provider", "providers", "tools", "main@system"}, Screen: ScreenCapabilities},
+		{ID: "projects", Title: "#projects", Description: "Projects, facets, automations, and data policy.", Keywords: []string{"project", "projects", "facet", "contract", "registration", "project status"}, Screen: ScreenProjects},
 		{ID: "storage", Title: "#storage", Description: "LOOM Main storage tree, node backups, main documents, and retrieval actions.", Keywords: []string{"storage", "main storage", "loom main", "documents", "archive", "backup", "fetch", "safe delete"}, Screen: ScreenStorage},
 		{ID: "database", Title: "#database", Description: "Object store diagnostics, text-index state, sync records, and repair context.", Keywords: []string{"object", "objects", "database", "db", "diagnostics", "sync", "index", "indexes", "search"}, Screen: ScreenDatabase},
 		{ID: "workers", Title: "#workers", Description: "Workers, maintenance, backups, cloud upload workers, and worker actions.", Keywords: []string{"worker", "workers", "background", "selfcheck", "indexer", "cloud", "snapshot", "hetzner"}, Screen: ScreenBackground},
 		{ID: "automation", Title: "#automation", Description: "Schedules, automations, direct events, integrations, and invocations.", Keywords: []string{"schedule", "schedules", "automation", "automations", "direct event", "events", "integration", "invocation"}, Screen: ScreenAutomations},
-		{ID: "jobs", Title: "#jobs", Description: "Jobs, queued work, failed work, and job actions.", Keywords: []string{"job", "jobs", "queue", "failed", "runner"}, Screen: ScreenJobs},
+		{ID: "jobs", Title: "#jobs", Description: "Job history, failure attention, and indexing.", Keywords: []string{"job", "jobs", "queue", "failed", "runner"}, Screen: ScreenJobs},
 		{ID: "nodes", Title: "#nodes", Description: "Nodes, watched roots, sync, and workspace backups.", Keywords: []string{"node", "nodes", "watched root", "workspace", "backup"}, Screen: ScreenNodes},
 	}
 }
@@ -285,8 +284,6 @@ func normalizeSearchScopeWithFilter(scope string) (string, string) {
 		return "box", ""
 	case "project", "projects", "facet", "facets":
 		return "projects", ""
-	case "cap", "caps", "capability", "capabilities", "provider", "providers":
-		return "capabilities", ""
 	case "worker", "workers", "background":
 		return "workers", ""
 	case "database", "knowledge":
@@ -314,8 +311,6 @@ func searchScopeScreen(scope string) string {
 		return ScreenBox
 	case "projects":
 		return ScreenProjects
-	case "capabilities":
-		return ScreenCapabilities
 	case "workers":
 		return ScreenBackground
 	case "database":
@@ -506,8 +501,6 @@ func normalizeNavigationSearchEntry(action *PortalAction, candidate *ui.Candidat
 func scopedSearchEntries(registry actions.Registry, state ScreenState, scope string, filter string, query string) []portalSearchEntry {
 	scope = normalizeSearchScope(scope)
 	switch scope {
-	case "capabilities":
-		return capabilityAddressSearchEntries(state.Data.Capabilities, query)
 	case "storage":
 		return scopedStorageSearchEntries(state, filter, query)
 	case "database":
@@ -832,9 +825,6 @@ func portalSearchCategory(action PortalAction) string {
 	if strings.EqualFold(action.Domain, "automation") {
 		return "automation"
 	}
-	if strings.EqualFold(action.Domain, "capabilities") {
-		return "capability"
-	}
 	if strings.EqualFold(action.Domain, "database") {
 		return "database"
 	}
@@ -880,7 +870,7 @@ func selectableSearchCategory(item SelectableItem, action PortalAction) string {
 		return "archive"
 	case "storage_transfer":
 		return "transfer"
-	case "project", "project_facet", "project_capability", "project_capability_call", "project_provider", "project_runtime_binding", "project_schedule", "project_direct_event_endpoint", "project_direct_event", "project_invocation", "project_job", "project_watched_root", "project_watched_root_finding", "project_sync_status", "project_backup_status", "project_workflow", "project_inline_action":
+	case "project", "project_facet", "project_schedule", "project_direct_event_endpoint", "project_direct_event", "project_invocation", "project_job", "project_watched_root", "project_watched_root_finding", "project_sync_status", "project_backup_status", "project_workflow", "project_inline_action":
 		return "project"
 	case "notes_root", "notes_search_result":
 		return "notes"
@@ -890,12 +880,6 @@ func selectableSearchCategory(item SelectableItem, action PortalAction) string {
 		return "direct event"
 	case "invocation", "invocation_failure":
 		return "invocation"
-	case "provider":
-		return "provider"
-	case "capability":
-		return "capability"
-	case "provider_advertisement":
-		return "provider"
 	case "job", "queued_job", "failed_job":
 		return "job"
 	case "runner":
@@ -943,7 +927,12 @@ func notesSearchCmd(client Client, correlationID, raw string) tea.Cmd {
 			}
 			set := knowledge.NotesSearchResultSet{Query: envelope.Data.Query, Mode: envelope.Data.Mode, ResultCount: len(envelope.Data.Results), SourceLifecycle: input.SourceLifecycle, Results: []knowledge.NotesSearchResult{}}
 			for _, f := range envelope.Data.Results {
-				set.Results = append(set.Results, knowledge.NotesSearchResult{FileID: f.FileID, Title: f.Title, SourcePath: f.Path, SourceNodeKey: f.Node, ProjectName: f.Project, Snippet: f.Excerpt, MetadataOnly: f.Content == "metadata_only", SourceContext: knowledge.SourceContext{SourceCategory: f.Category}, NotesCustodyContext: knowledge.NotesCustodyContext{SourceLifecycle: knowledge.SourceLifecycle(f.Lifecycle), CanonicalPath: f.Path}})
+				set.Results = append(set.Results, knowledge.NotesSearchResult{
+					FileID: f.FileID, Title: f.Title, SourcePath: f.Path, SourceNodeKey: f.Node, ProjectName: f.Project,
+					Snippet: f.Excerpt, StructuralPath: f.Location, MetadataOnly: f.Content == "metadata_only",
+					SourceContext:       knowledge.SourceContext{SourceCategory: f.Category},
+					NotesCustodyContext: knowledge.NotesCustodyContext{SourceLifecycle: knowledge.SourceLifecycle(f.Lifecycle), CanonicalPath: f.Path},
+				})
 			}
 			return notesSearchLoadedMsg{Query: strings.TrimSpace(raw), Input: input, ResultSet: set, LoadedAt: time.Now().UTC()}
 		}

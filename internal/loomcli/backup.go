@@ -3,9 +3,11 @@ package loomcli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -33,8 +35,9 @@ type backupCreatePlan struct {
 
 func newBackupCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "backup",
-		Short: "Create, verify, and drill LOOM main-node backups",
+		Use:     "backup",
+		Short:   "Check protection, inspect copies and drill recovery",
+		Example: "  loom backup status\n  loom backup coverage --source notes --json\n  loom backup remote list --json",
 	}
 
 	cmd.AddCommand(newBackupStatusCommand(opts))
@@ -47,6 +50,13 @@ func newBackupCommand(opts *options) *cobra.Command {
 	cmd.AddCommand(newBackupContractsCommand(opts))
 	cmd.AddCommand(newBackupContractCommand(opts))
 	cmd.AddCommand(newBackupRetentionCommand(opts))
+	remote := &cobra.Command{Use: "remote", Short: "Inspect, fetch and verify remote snapshots"}
+	snapshot := newCloudSnapshotCommand(opts)
+	for _, action := range []string{"status", "list", "fetch", "verify"} {
+		takeCLIChild(snapshot, action, "", remote)
+	}
+	cmd.AddCommand(remote)
+	hideCLIChildren(cmd, "status", "coverage", "list", "create", "verify", "restore-drill", "remote", "retention")
 	return cmd
 }
 
@@ -55,21 +65,29 @@ func newNotesRecoveryInventoryCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "notes-inventory", Short: "Resolve current Notes backup membership without running sync", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			commandCtx, err := resolveCommandContext(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
-			}
-			ctx, cancel := context.WithTimeout(cmd.Context(), 60*time.Second)
-			defer cancel()
-			envelope, err := commandCtx.Client.NotesRecoveryInventory(ctx, commandCtx.CorrelationID, refresh)
-			if err != nil {
-				return renderError(cmd, opts, commandCtx.CorrelationID, err)
-			}
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
+			return renderNotesRecoveryInventory(cmd, opts, refresh)
 		},
 	}
 	cmd.Flags().BoolVar(&refresh, "refresh", false, "refresh derived registration metadata only; never scan, index or deliver files")
 	return cmd
+}
+
+func renderNotesRecoveryInventory(cmd *cobra.Command, opts *options, refresh bool) error {
+	cc, err := resolveCommandContext(opts)
+	if err != nil {
+		return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
+	}
+	ctx, cancel := context.WithTimeout(cmd.Context(), 60*time.Second)
+	defer cancel()
+	envelope, err := cc.Client.NotesRecoveryInventory(ctx, cc.CorrelationID, refresh)
+	if err != nil {
+		return renderError(cmd, opts, cc.CorrelationID, err)
+	}
+	if opts.jsonOutput || cmd.Name() == "notes-inventory" {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "Notes recovery inventory: %s (%d collections)\n", envelope.Data.Replica, len(envelope.Data.Collections))
+	return nil
 }
 
 func newBackupContractCommand(opts *options) *cobra.Command {
@@ -131,9 +149,10 @@ func newBackupContractMigrateIgnorePolicyCommand(opts *options) *cobra.Command {
 }
 
 func newBackupStatusCommand(opts *options) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show main backup status",
+		Short: "Show current backup verification and outstanding findings",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			commandCtx, err := resolveCommandContext(opts)
 			if err != nil {
@@ -157,6 +176,8 @@ func newBackupStatusCommand(opts *options) *cobra.Command {
 			return nil
 		},
 	}
+	describeCLIOperation[maintenance.BackupStatus](cmd, false, "safe", "transport.unavailable")
+	return cmd
 }
 
 func newBackupListCommand(opts *options) *cobra.Command {
@@ -208,6 +229,7 @@ func newBackupCreateCommand(opts *options) *cobra.Command {
 	var dryRun bool
 	var reason string
 	var idempotencyKey string
+	var notesNight, notesCaptureID, notesSourceSHA string
 	createCmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create a bounded operational recovery package",
@@ -269,6 +291,9 @@ func newBackupCreateCommand(opts *options) *cobra.Command {
 				Reason:         firstNonEmptyString(reason, "manual backup requested by loom backup create"),
 				IdempotencyKey: resolvedIdempotencyKey,
 				Metadata:       metadata,
+				NotesNight:     notesNight,
+				NotesCaptureID: notesCaptureID,
+				NotesSourceSHA: notesSourceSHA,
 			})
 			if err != nil {
 				return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("transport.unavailable", "runtime", commandCtx.Config.SocketPath, "Could not create backup.", err))
@@ -294,6 +319,9 @@ func newBackupCreateCommand(opts *options) *cobra.Command {
 	createCmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be captured without creating a backup")
 	createCmd.Flags().StringVar(&reason, "reason", "", "reason recorded on the backup run")
 	createCmd.Flags().StringVar(&idempotencyKey, "idempotency-key", "", "explicit idempotency key for the backup run")
+	createCmd.Flags().StringVar(&notesNight, "notes-night", "", "night of the scheduled Notes capture (Amsterdam date)")
+	createCmd.Flags().StringVar(&notesCaptureID, "notes-capture", "", "exact scheduled Notes capture ID")
+	createCmd.Flags().StringVar(&notesSourceSHA, "notes-source-sha256", "", "fingerprint of the fenced Notes inputs")
 	return createCmd
 }
 
@@ -311,12 +339,29 @@ func newBackupCoverageCommand(opts *options) *cobra.Command {
 	var mainBoxPolicy string
 	var backupRoot string
 	var manifestPath string
-	var localOnly bool
+	var localOnly, protection, preflight, previewWholeRoots, refresh bool
+	var source string
 	coverageCmd := &cobra.Command{
 		Use:   "coverage",
-		Short: "Check main-backed backup coverage for cloud readiness",
+		Short: "Check backup coverage or resolve Notes recovery inventory",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			localInspection := localOnly || backupCoverageHasLocalOverrides(dataDir, objectStoreRoot, privateBackupsRoot, mainDocumentsRoot, storageRetentionRoot, storageArchiveRoot, storageExportRoot, mainBoxPath, boxNotesRoot, notesProjectionRoot, mainBoxPolicy, backupRoot, manifestPath)
+			if source != "" {
+				if source != "notes" || localInspection || protection || preflight || previewWholeRoots {
+					return &cliUsageError{errors.New("use --source notes without local or protection overrides")}
+				}
+				return renderNotesRecoveryInventory(cmd, opts, refresh)
+			}
+			if refresh {
+				return &cliUsageError{errors.New("--refresh requires --source notes")}
+			}
+			if protection || preflight || previewWholeRoots {
+				if localInspection {
+					return fmt.Errorf("protection and preflight require the daemon's configured backup owner")
+				}
+				return runBackupProtection(cmd, opts, preflight, previewWholeRoots)
+			}
 			if !localInspection {
 				commandCtx, err := resolveCommandContext(opts)
 				if err != nil {
@@ -429,6 +474,8 @@ func newBackupCoverageCommand(opts *options) *cobra.Command {
 			return nil
 		},
 	}
+	coverageCmd.Flags().StringVar(&source, "source", "", "select the existing Notes recovery inventory (notes)")
+	coverageCmd.Flags().BoolVar(&refresh, "refresh", false, "refresh derived Notes metadata without scanning or indexing")
 	coverageCmd.Flags().StringVar(&dataDir, "data-dir", "", "LOOM data directory")
 	coverageCmd.Flags().StringVar(&objectStoreRoot, "object-store-root", "", "object-store root")
 	coverageCmd.Flags().StringVar(&privateBackupsRoot, "private-backups-root", "", "private-backups root")
@@ -443,7 +490,79 @@ func newBackupCoverageCommand(opts *options) *cobra.Command {
 	coverageCmd.Flags().StringVar(&backupRoot, "backup-root", "", "main backup root")
 	coverageCmd.Flags().StringVar(&manifestPath, "manifest", "", "specific manifest.json to compare")
 	coverageCmd.Flags().BoolVar(&localOnly, "local", false, "check local filesystem coverage instead of querying the main daemon")
+	coverageCmd.Flags().BoolVar(&protection, "protection", false, "show dated Box and Storage evidence individually")
+	coverageCmd.Flags().BoolVar(&preflight, "preflight", false, "check the daemon's active scheduled Borg selection without copying data")
+	coverageCmd.Flags().BoolVar(&previewWholeRoots, "preview-whole-roots", false, "check the proposed whole-root Borg selection without changing the worker")
+	coverageCmd.MarkFlagsMutuallyExclusive("preflight", "preview-whole-roots")
+	coverageCmd.MarkFlagsMutuallyExclusive("protection", "preview-whole-roots")
 	return coverageCmd
+}
+
+func runBackupProtection(cmd *cobra.Command, opts *options, preflight, preview bool) error {
+	commandCtx, err := resolveCommandContext(opts)
+	if err != nil {
+		return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
+	}
+	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	defer cancel()
+	var envelope response.Envelope[backupcoverage.ProtectionReport]
+	if preview {
+		envelope, err = commandCtx.Client.PreviewWholeRootProtection(ctx, commandCtx.CorrelationID)
+	} else {
+		envelope, err = commandCtx.Client.BackupProtection(ctx, commandCtx.CorrelationID, preflight)
+	}
+	if err != nil {
+		return renderError(cmd, opts, commandCtx.CorrelationID, err)
+	}
+	if opts.jsonOutput {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
+	}
+	report := envelope.Data
+	if opts.plainOutput {
+		fmt.Fprintln(cmd.OutOrStdout(), report.Status)
+		return nil
+	}
+	out := cmd.OutOrStdout()
+	selectionLabel := "Scheduled selection"
+	if report.Preview {
+		selectionLabel = "Proposed whole-root selection"
+	}
+	fmt.Fprintf(out, "%s %s\nMain capture %s\nLatest cloud upload %s\n", selectionLabel, report.Selection, report.MainCapture, report.LatestUpload)
+	if report.LatestUploadCode != "" {
+		fmt.Fprintf(out, "Latest upload error %s\n", report.LatestUploadCode)
+	}
+	if report.LatestSuccessAt != nil {
+		fmt.Fprintf(out, "Last two-disk upload %s\n", timePtrOrDash(report.LatestSuccessAt))
+		if report.DiskPackedBytes != nil && report.DiskNewBytes != nil {
+			fmt.Fprintf(out, "Packed %d bytes, %d new deduplicated bytes\n", *report.DiskPackedBytes, *report.DiskNewBytes)
+		}
+		if report.DiskDurationMS != nil {
+			fmt.Fprintf(out, "Upload duration %d ms\n", *report.DiskDurationMS)
+		}
+	}
+	if report.SelectionIssue != "" {
+		fmt.Fprintln(out, report.SelectionIssue)
+	}
+	if report.OpenBackupFindings != nil || report.OpenCloudFindings != nil {
+		fmt.Fprintf(out, "Open worker findings (host-wide) — local %s, cloud %s\n", protectionFindingCount(report.OpenBackupFindings), protectionFindingCount(report.OpenCloudFindings))
+	}
+	writer := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(writer, "BOX\tROOT\tSOURCE\tOFF-SITE\tARCHIVE DATE\tARCHIVE REF\tRESTORE\tFILING")
+	for _, root := range report.Roots {
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", root.BoxKey, root.Kind, root.LocalSource, root.Offsite, timePtrOrDash(root.CapturedAt), root.ArchiveRef, root.Restore, root.Filing)
+	}
+	if err := writer.Flush(); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "Application state requires owner-specific recovery evidence. Mac-only originals and unsent mobile edits remain device-local.")
+	return nil
+}
+
+func protectionFindingCount(count *int) string {
+	if count == nil {
+		return "unknown"
+	}
+	return strconv.Itoa(*count)
 }
 
 func backupCoverageHasLocalOverrides(values ...string) bool {
@@ -913,12 +1032,28 @@ func newBackupRestoreDrillCommand(opts *options) *cobra.Command {
 	var activeDatabase string
 	var owner string
 	var keep bool
-	var dryRun bool
+	var dryRun, remote bool
+	remoteDrill := newCloudSnapshotRestoreDrillCommand(opts)
 	restoreCmd := &cobra.Command{
-		Use:   "restore-drill <backup-ref-or-path>",
-		Short: "Restore a backup into a temporary drill database",
-		Args:  cobra.ExactArgs(1),
+		Use:     "restore-drill <backup-ref-or-path>",
+		Short:   "Restore a local or remote backup into a temporary drill database",
+		Example: "  loom backup restore-drill <package-id> --dry-run\n  loom backup restore-drill <snapshot-id> --remote --dry-run",
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if remote {
+				if cmd.Flags().Changed("active-database") || cmd.Flags().Changed("owner") {
+					return &cliUsageError{errors.New("remote restore drills use the configured recovery owner")}
+				}
+				for _, flag := range []string{"target-database", "keep", "dry-run"} {
+					if err := remoteDrill.Flags().Set(flag, cmd.Flags().Lookup(flag).Value.String()); err != nil {
+						return err
+					}
+				}
+				return remoteDrill.RunE(cmd, args)
+			}
+			if cmd.Flags().Changed("node-id") || cmd.Flags().Changed("provenance-target-database") {
+				return &cliUsageError{errors.New("remote snapshot options require --remote")}
+			}
 			correlationID := correlation.Normalize(opts.correlationID)
 			backupDir, err := resolveBackupDirectoryForDrill(cmd, opts, args[0])
 			if err != nil {
@@ -968,6 +1103,11 @@ func newBackupRestoreDrillCommand(opts *options) *cobra.Command {
 	restoreCmd.Flags().StringVar(&owner, "owner", "loom", "database owner used for pg_restore and psql")
 	restoreCmd.Flags().BoolVar(&keep, "keep", false, "keep temporary drill database after verification")
 	restoreCmd.Flags().BoolVar(&dryRun, "dry-run", false, "verify the backup and show the drill target without restoring")
+	restoreCmd.Flags().BoolVar(&remote, "remote", false, "select a remote snapshot and use the owning recovery service")
+	for _, flag := range []string{"node-id", "provenance-target-database"} {
+		restoreCmd.Flags().AddFlag(remoteDrill.Flags().Lookup(flag))
+	}
+	describeCLIOperation[backup.RestoreDrillResult](restoreCmd, true, "use the recorded drill outcome before retrying", "transport.unavailable")
 	return restoreCmd
 }
 
@@ -1048,7 +1188,11 @@ func renderRestoreDrillResult(cmd *cobra.Command, result backup.RestoreDrillResu
 func renderBackupCoverage(cmd *cobra.Command, report backupcoverage.Report) {
 	fmt.Fprintf(cmd.OutOrStdout(), "LOOM backup coverage: %s\n", report.Status)
 	fmt.Fprintf(cmd.OutOrStdout(), "Coverage mode: %s\n", firstNonEmpty(report.Mode, backupcoverage.ModeLocal))
-	fmt.Fprintf(cmd.OutOrStdout(), "Observed: %s; current-file protection: unknown (coverage is not current-generation assurance)\n", report.GeneratedAt.UTC().Format(time.RFC3339Nano))
+	fmt.Fprintf(cmd.OutOrStdout(), "Report generated: %s | current-file protection: unknown (coverage is not current-generation assurance)\n", report.GeneratedAt.UTC().Format(time.RFC3339Nano))
+	if !report.ObservedAt.IsZero() {
+		fmt.Fprintf(cmd.OutOrStdout(), "Observed: %s\n", report.ObservedAt.UTC().Format(time.RFC3339Nano))
+	}
+	renderBackupRecoveryEvidenceSummary(cmd, backupcoverage.SummarizeRecoveryEvidence(report))
 	if report.BackupRoot != "" {
 		fmt.Fprintf(cmd.OutOrStdout(), "Backup root: %s\n", report.BackupRoot)
 	}
@@ -1076,6 +1220,50 @@ func renderBackupCoverage(cmd *cobra.Command, report backupcoverage.Report) {
 	if len(report.CriticalMissing) > 0 {
 		fmt.Fprintf(cmd.OutOrStdout(), "Critical missing: %s\n", strings.Join(report.CriticalMissing, ", "))
 	}
+}
+
+func renderBackupRecoveryEvidenceSummary(cmd *cobra.Command, summary []backupcoverage.RecoveryEvidenceSummary) {
+	out := cmd.OutOrStdout()
+	fmt.Fprintln(out, "Recovery evidence by Box (counts are coverage entries)")
+	if len(summary) == 0 {
+		fmt.Fprintln(out, "  No coverage entries.")
+	}
+	for _, group := range summary {
+		var scope string
+		switch {
+		case group.InvalidScope:
+			scope = "Invalid Box scope"
+		case group.BoxKey != "" && group.BoxID != "":
+			scope = fmt.Sprintf("Box %s (%s)", group.BoxKey, group.BoxID)
+		case group.BoxKey != "":
+			scope = fmt.Sprintf("Box %s (ID unavailable)", group.BoxKey)
+		case group.BoxID != "":
+			scope = "Box " + group.BoxID
+		default:
+			scope = "Unscoped entries"
+		}
+		fmt.Fprintf(out, "  %s — %d dated inclusion", scope, group.DatedInclusion)
+		if !group.LatestCapture.IsZero() {
+			fmt.Fprintf(out, " (latest capture %s)", group.LatestCapture.Format(time.RFC3339Nano))
+		}
+		fmt.Fprintf(out, ", %d critical missing, %d source only, %d unknown or contradictory", group.CriticalMissing, group.SourceOnly, group.Unknown)
+		for _, other := range []struct {
+			count int
+			label string
+		}{
+			{group.NoncriticalMissing, "noncritical missing"},
+			{group.CriticalDecisions, "critical requiring decision"},
+			{group.RequiresDecision, "noncritical requiring decision"},
+			{group.PolicyOnly, "policy only"},
+			{group.ExplicitlyExcluded, "explicitly excluded"},
+		} {
+			if other.count > 0 {
+				fmt.Fprintf(out, ", %d %s", other.count, other.label)
+			}
+		}
+		fmt.Fprintln(out)
+	}
+	fmt.Fprintln(out, "Readback, client-consistent recovery and tested restore are unverified by this report.")
 }
 
 func renderBackupContractList(cmd *cobra.Command, result backupcontracts.ListResult) {

@@ -24,12 +24,13 @@ type Envelope[T any] struct {
 }
 
 type ErrorBody struct {
-	Code          string `json:"code"`
-	Summary       string `json:"summary"`
-	Domain        string `json:"domain,omitempty"`
-	Target        string `json:"target,omitempty"`
-	Hint          string `json:"hint,omitempty"`
-	CorrelationID string `json:"correlation_id"`
+	Code          string           `json:"code"`
+	Summary       string           `json:"summary"`
+	Domain        string           `json:"domain,omitempty"`
+	Target        string           `json:"target,omitempty"`
+	Hint          string           `json:"hint,omitempty"`
+	Details       *json.RawMessage `json:"details,omitempty"`
+	CorrelationID string           `json:"correlation_id"`
 }
 
 type ErrorEnvelope struct {

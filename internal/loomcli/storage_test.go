@@ -598,7 +598,7 @@ func TestStorageExportCommands(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "storage", "export", "status")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newStorageCommand), "--socket", socketPath, "storage", "export", "status")
 	if err != nil {
 		t.Fatalf("storage export status returned error: %v stderr=%s", err, stderr)
 	}
@@ -612,7 +612,7 @@ func TestStorageExportCommands(t *testing.T) {
 		{"storage", "export", "rebuild", "--dry-run"},
 	} {
 		allArgs := append([]string{"--socket", socketPath}, args...)
-		stdout, stderr, err = executeRootCommand(allArgs...)
+		stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newStorageCommand), allArgs...)
 		if err != nil {
 			t.Fatalf("deprecated diagnostic %v returned error: %v stderr=%s", args, err, stderr)
 		}
@@ -704,7 +704,7 @@ func TestStorageDoctorAndRepairCommands(t *testing.T) {
 }
 
 func TestStorageMountStatusCommand(t *testing.T) {
-	stdout, stderr, err := executeRootCommand("storage", "mount-status", "--doctor", "--mount-path", t.TempDir(), "--smb-host", "127.0.0.1")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newStorageCommand), "storage", "mount-status", "--doctor", "--mount-path", t.TempDir(), "--smb-host", "127.0.0.1")
 	if err != nil {
 		t.Fatalf("storage mount-status returned error: %v stderr=%s", err, stderr)
 	}
@@ -714,7 +714,7 @@ func TestStorageMountStatusCommand(t *testing.T) {
 		}
 	}
 
-	stdout, stderr, err = executeRootCommand("storage", "mount-status", "--protocol", "rclone", "--mount-path", t.TempDir(), "--rclone-config", filepath.Join(t.TempDir(), "rclone.conf"))
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newStorageCommand), "storage", "mount-status", "--protocol", "rclone", "--mount-path", t.TempDir(), "--rclone-config", filepath.Join(t.TempDir(), "rclone.conf"))
 	if err != nil {
 		t.Fatalf("storage mount-status --protocol rclone returned error: %v stderr=%s", err, stderr)
 	}
@@ -724,7 +724,7 @@ func TestStorageMountStatusCommand(t *testing.T) {
 		}
 	}
 
-	stdout, stderr, err = executeRootCommand("--json", "storage", "mount-status", "--mount-path", t.TempDir(), "--smb-host", "127.0.0.1", "--smb-share", "LOOM-Main", "--smb-user", "loomshare")
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newStorageCommand), "--json", "storage", "mount-status", "--mount-path", t.TempDir(), "--smb-host", "127.0.0.1", "--smb-share", "LOOM-Main", "--smb-user", "loomshare")
 	if err != nil {
 		t.Fatalf("storage mount-status --json returned error: %v stderr=%s", err, stderr)
 	}
@@ -741,7 +741,7 @@ func TestStorageMountStatusCommand(t *testing.T) {
 		t.Fatalf("unexpected JSON mount status: %#v", status)
 	}
 
-	stdout, stderr, err = executeRootCommand("storage", "mount-status", "--protocol", "nfs")
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newStorageCommand), "storage", "mount-status", "--protocol", "nfs")
 	if err == nil {
 		t.Fatalf("storage mount-status --protocol nfs succeeded unexpectedly stdout=%s", stdout)
 	}
@@ -1434,7 +1434,7 @@ func TestStorageRetentionCommands(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "storage", "retention", "status")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newStorageCommand), "--socket", socketPath, "storage", "retention", "status")
 	if err != nil {
 		t.Fatalf("storage retention status returned error: %v stderr=%s", err, stderr)
 	}
@@ -1442,7 +1442,7 @@ func TestStorageRetentionCommands(t *testing.T) {
 		t.Fatalf("retention output missing expected fields:\n%s", stdout)
 	}
 
-	stdout, stderr, err = executeRootCommand("--socket", socketPath, "storage", "safe-to-delete", "storage_entry_test")
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newStorageCommand), "--socket", socketPath, "storage", "safe-to-delete", "storage_entry_test")
 	if err != nil {
 		t.Fatalf("storage safe-to-delete returned error: %v stderr=%s", err, stderr)
 	}
@@ -1450,7 +1450,7 @@ func TestStorageRetentionCommands(t *testing.T) {
 		t.Fatalf("safe-to-delete output missing expected fields:\n%s", stdout)
 	}
 
-	stdout, stderr, err = executeRootCommand("--socket", socketPath, "storage", "fetch", "storage_entry_test", "--to", "/tmp/fetched.txt")
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newStorageCommand), "--socket", socketPath, "storage", "fetch", "storage_entry_test", "--to", "/tmp/fetched.txt")
 	if err != nil {
 		t.Fatalf("storage fetch returned error: %v stderr=%s", err, stderr)
 	}
@@ -1458,7 +1458,7 @@ func TestStorageRetentionCommands(t *testing.T) {
 		t.Fatalf("fetch output missing expected fields:\n%s", stdout)
 	}
 
-	stdout, stderr, err = executeRootCommand("--socket", socketPath, "storage", "restore", "storage_entry_test", "--to", "/tmp/fetched.txt")
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newStorageCommand), "--socket", socketPath, "storage", "restore", "storage_entry_test", "--to", "/tmp/fetched.txt")
 	if err != nil {
 		t.Fatalf("storage restore returned error: %v stderr=%s", err, stderr)
 	}
@@ -1506,7 +1506,7 @@ func TestStorageArchiveCommand(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "storage", "archive", "macbook/Backups/Documents/current/Taxes", "--to", "main/Archive/Documents/Taxes-2026", "--mark-source-archived")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newStorageCommand), "--socket", socketPath, "storage", "archive", "macbook/Backups/Documents/current/Taxes", "--to", "main/Archive/Documents/Taxes-2026", "--mark-source-archived")
 	if err != nil {
 		t.Fatalf("storage archive returned error: %v stderr=%s", err, stderr)
 	}

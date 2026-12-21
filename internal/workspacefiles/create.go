@@ -17,16 +17,24 @@ type CreateInput struct {
 	Text      string `json:"text,omitempty"`
 }
 
+const MaxCreateTextBytes = 64 << 10
+
 // Create never overwrites a destination and never mutates archive custody.
 // Existing watchers remain responsible for observing and processing the source.
 func (s *Service) Create(ctx context.Context, input CreateInput) (Entry, error) {
-	root, err := s.writableBoxRoot(ctx, input.Root)
+	root, err := s.root(input.Root)
 	if err != nil {
 		return Entry{}, err
 	}
 	relative, err := normalizePath(input.Path)
-	if err != nil || relative == "." || mandatoryExcluded(relative) || rebuildable(relative) || strings.HasPrefix(path.Base(relative), ".") || len(input.Text) > 65536 || !utf8.ValidString(input.Text) || strings.ContainsRune(input.Text, 0) {
+	if err != nil || strings.HasPrefix(path.Base(relative), ".") || len(input.Text) > MaxCreateTextBytes || !utf8.ValidString(input.Text) || strings.ContainsRune(input.Text, 0) {
 		return Entry{}, ErrInvalidPath
+	}
+	if _, err := s.RetainedTarget(input.Root, relative); err != nil {
+		return Entry{}, err
+	}
+	if err := s.checkWrite(ctx, root, relative); err != nil {
+		return Entry{}, err
 	}
 	if !input.Directory && !strings.HasSuffix(strings.ToLower(relative), ".md") && !strings.HasSuffix(strings.ToLower(relative), ".txt") {
 		return Entry{}, ErrInvalidPath
@@ -42,7 +50,7 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (Entry, error) 
 		return Entry{}, err
 	}
 	defer handle.Close()
-	parent, err := openNonblocking(handle, path.Dir(relative))
+	parent, err := openSourcePath(handle, path.Dir(relative), root.IsStorageRoot())
 	if err != nil {
 		return Entry{}, err
 	}

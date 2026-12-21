@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/nodes"
 	"loom.local/loom/internal/requestctx"
@@ -74,25 +73,6 @@ func (s Service) CreateTopic(ctx context.Context, req requestctx.Context, input 
 		objectOrDefault(input.Metadata),
 	))
 	if err != nil {
-		return Topic{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeRealtimeTopicCreated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    scopeID,
-		TargetKind: "topic",
-		TargetID:   topic.TopicID,
-		Status:     topic.Status,
-		Result:     "topic_created",
-		Payload: map[string]any{
-			"topic_id":       topic.TopicID,
-			"topic_path":     topic.TopicPath,
-			"retention_mode": topic.RetentionMode,
-			"delivery_class": topic.DeliveryClass,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
 		return Topic{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -173,27 +153,11 @@ func (s Service) CloseTopic(ctx context.Context, req requestctx.Context, ref str
 		UPDATE realtime.topics
 		SET status = $2,
 		    closed_at = now(),
+		    metadata = metadata || jsonb_build_object('terminal_actor_id', $3::text, 'terminal_origin_node_id', $4::text, 'terminal_correlation_id', $5::text),
 		    updated_at = now()
 		WHERE topic_id = $1
-	`), topic.TopicID, TopicStatusClosed))
+	`), topic.TopicID, TopicStatusClosed, req.ActorID, req.OriginNodeID, req.CorrelationID))
 	if err != nil {
-		return Topic{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeRealtimeTopicClosed,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    pointerValue(closed.ScopeID),
-		TargetKind: "topic",
-		TargetID:   closed.TopicID,
-		Status:     closed.Status,
-		Result:     "topic_closed",
-		Payload: map[string]any{
-			"topic_id":   closed.TopicID,
-			"topic_path": closed.TopicPath,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
 		return Topic{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -269,25 +233,6 @@ func (s Service) PublishTopic(ctx context.Context, req requestctx.Context, ref s
 		return TopicPublication{}, err
 	}
 	if input.MeaningfulEvent {
-		if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  events.TypeRealtimePublicationCreated,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    pointerValue(topic.ScopeID),
-			TargetKind: "topic_publication",
-			TargetID:   publication.TopicPublicationID,
-			Status:     "published",
-			Result:     "publication_created",
-			Payload: map[string]any{
-				"topic_id":             topic.TopicID,
-				"topic_publication_id": publication.TopicPublicationID,
-				"sequence":             publication.Sequence,
-				"message_type":         publication.MessageType,
-			},
-			VisibilityClass: "internal",
-		}); err != nil {
-			return TopicPublication{}, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return TopicPublication{}, err
@@ -370,25 +315,6 @@ func (s Service) CreateSubscription(ctx context.Context, req requestctx.Context,
 	if err != nil {
 		return Subscription{}, err
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeRealtimeSubscriptionCreated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    pointerValue(topic.ScopeID),
-		TargetKind: "subscription",
-		TargetID:   subscription.SubscriptionID,
-		Status:     subscription.Status,
-		Result:     "subscription_created",
-		Payload: map[string]any{
-			"subscription_id": subscription.SubscriptionID,
-			"topic_id":        topic.TopicID,
-			"cursor_sequence": cursor,
-			"cursor_mode":     input.CursorMode,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
-		return Subscription{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return Subscription{}, err
 	}
@@ -454,7 +380,7 @@ func (s Service) PollSubscription(ctx context.Context, ref string, input PollSub
 	if subscription.Status != SubscriptionStatusActive {
 		return SubscriptionPollResult{}, fmt.Errorf("subscription is not active: %s", subscription.Status)
 	}
-	if subscription.ExpiresAt != nil && time.Now().UTC().After(*subscription.ExpiresAt) {
+	if subscription.ExpiresAt != nil && !time.Now().UTC().Before(*subscription.ExpiresAt) {
 		return SubscriptionPollResult{}, fmt.Errorf("subscription is expired")
 	}
 	rows, err := s.DB.QueryContext(ctx, topicPublicationSelectSQL()+`
@@ -537,24 +463,6 @@ func (s Service) AcknowledgeSubscription(ctx context.Context, req requestctx.Con
 	if err != nil {
 		return Subscription{}, err
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeRealtimeSubscriptionAcked,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    pointerValue(updated.ScopeID),
-		TargetKind: "subscription",
-		TargetID:   updated.SubscriptionID,
-		Status:     updated.Status,
-		Result:     "subscription_acknowledged",
-		Payload: map[string]any{
-			"subscription_id": updated.SubscriptionID,
-			"topic_id":        updated.TopicID,
-			"sequence":        updated.CursorSequence,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
-		return Subscription{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return Subscription{}, err
 	}
@@ -578,27 +486,11 @@ func (s Service) CancelSubscription(ctx context.Context, req requestctx.Context,
 	updated, err := scanSubscription(tx.QueryRowContext(ctx, subscriptionSelectSQL(`
 		UPDATE realtime.subscriptions
 		SET status = $2,
+		    metadata = metadata || jsonb_build_object('terminal_actor_id', $3::text, 'terminal_origin_node_id', $4::text, 'terminal_correlation_id', $5::text),
 		    updated_at = now()
 		WHERE subscription_id = $1
-	`), subscription.SubscriptionID, SubscriptionStatusCancelled))
+	`), subscription.SubscriptionID, SubscriptionStatusCancelled, req.ActorID, req.OriginNodeID, req.CorrelationID))
 	if err != nil {
-		return Subscription{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeRealtimeSubscriptionCancel,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    pointerValue(updated.ScopeID),
-		TargetKind: "subscription",
-		TargetID:   updated.SubscriptionID,
-		Status:     updated.Status,
-		Result:     "subscription_cancelled",
-		Payload: map[string]any{
-			"subscription_id": updated.SubscriptionID,
-			"topic_id":        updated.TopicID,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
 		return Subscription{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -633,9 +525,7 @@ func (s Service) ProjectNodeHeartbeat(ctx context.Context, req requestctx.Contex
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Presence{}, err
 	}
-	previousState := ""
 	if err == nil {
-		previousState = existing.State
 		presence, err := scanPresence(tx.QueryRowContext(ctx, presenceSelectSQL(`
 			UPDATE realtime.presence
 			SET state = $2,
@@ -659,11 +549,6 @@ func (s Service) ProjectNodeHeartbeat(ctx context.Context, req requestctx.Contex
 		))
 		if err != nil {
 			return Presence{}, err
-		}
-		if previousState != presence.State {
-			if err := appendPresenceChangedEvent(ctx, tx, req, presence, previousState); err != nil {
-				return Presence{}, err
-			}
 		}
 		if err := tx.Commit(); err != nil {
 			return Presence{}, err
@@ -691,9 +576,6 @@ func (s Service) ProjectNodeHeartbeat(ctx context.Context, req requestctx.Contex
 		objectOrDefault(input.Metadata),
 	))
 	if err != nil {
-		return Presence{}, err
-	}
-	if err := appendPresenceChangedEvent(ctx, tx, req, presence, previousState); err != nil {
 		return Presence{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -971,11 +853,11 @@ func (s Service) GetNotification(ctx context.Context, ref string) (Notification,
 }
 
 func (s Service) AcknowledgeNotification(ctx context.Context, req requestctx.Context, ref string) (Notification, error) {
-	return s.transitionNotification(ctx, req, ref, NotificationStatusAcknowledged, events.TypeRealtimeNotificationAcked, "notification_acknowledged")
+	return s.transitionNotification(ctx, req, ref, NotificationStatusAcknowledged)
 }
 
 func (s Service) DismissNotification(ctx context.Context, req requestctx.Context, ref string) (Notification, error) {
-	return s.transitionNotification(ctx, req, ref, NotificationStatusDismissed, events.TypeRealtimeNotificationDismiss, "notification_dismissed")
+	return s.transitionNotification(ctx, req, ref, NotificationStatusDismissed)
 }
 
 func (s Service) ExpireNotifications(ctx context.Context, req requestctx.Context, now time.Time) (NotificationExpirationResult, error) {
@@ -988,54 +870,20 @@ func (s Service) ExpireNotifications(ctx context.Context, req requestctx.Context
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.QueryContext(ctx, notificationSelectSQL(`
+	expired, err := tx.ExecContext(ctx, `
 		UPDATE realtime.notifications
 		SET status = $2,
 		    updated_at = now()
 		WHERE expires_at IS NOT NULL
 		  AND expires_at <= $1
 		  AND status IN ('created', 'routed', 'delivered')
-	`), now, NotificationStatusExpired)
+	`, now, NotificationStatusExpired)
 	if err != nil {
 		return NotificationExpirationResult{}, err
 	}
-	defer rows.Close()
-
-	result := NotificationExpirationResult{}
-	expired := []Notification{}
-	for rows.Next() {
-		notification, err := scanNotification(rows)
-		if err != nil {
-			return NotificationExpirationResult{}, err
-		}
-		result.NotificationsExpired++
-		expired = append(expired, notification)
-	}
-	if err := rows.Err(); err != nil {
+	count, err := expired.RowsAffected()
+	if err != nil {
 		return NotificationExpirationResult{}, err
-	}
-	if err := rows.Close(); err != nil {
-		return NotificationExpirationResult{}, err
-	}
-	for _, notification := range expired {
-		if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  events.TypeRealtimeNotificationExpired,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    pointerValue(notification.ScopeID),
-			TargetKind: "notification",
-			TargetID:   notification.NotificationID,
-			Status:     notification.Status,
-			Result:     "notification_expired",
-			Payload: map[string]any{
-				"notification_id": notification.NotificationID,
-				"category":        notification.Category,
-				"approval_id":     pointerValue(notification.ApprovalID),
-			},
-			VisibilityClass: "internal",
-		}); err != nil {
-			return NotificationExpirationResult{}, err
-		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE realtime.notification_deliveries
@@ -1054,10 +902,10 @@ func (s Service) ExpireNotifications(ctx context.Context, req requestctx.Context
 	if err := tx.Commit(); err != nil {
 		return NotificationExpirationResult{}, err
 	}
-	return result, nil
+	return NotificationExpirationResult{NotificationsExpired: int(count)}, nil
 }
 
-func (s Service) transitionNotification(ctx context.Context, req requestctx.Context, ref, status, eventType, result string) (Notification, error) {
+func (s Service) transitionNotification(ctx context.Context, req requestctx.Context, ref, status string) (Notification, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Notification{}, err
@@ -1079,9 +927,10 @@ func (s Service) transitionNotification(ctx context.Context, req requestctx.Cont
 		UPDATE realtime.notifications
 		SET status = $2,
 		    %s = now(),
+		    metadata = metadata || jsonb_build_object('terminal_actor_id', $3::text, 'terminal_origin_node_id', $4::text, 'terminal_correlation_id', $5::text),
 		    updated_at = now()
 		WHERE notification_id = $1
-	`, timestampColumn)), notification.NotificationID, status))
+	`, timestampColumn)), notification.NotificationID, status, req.ActorID, req.OriginNodeID, req.CorrelationID))
 	if err != nil {
 		return Notification{}, err
 	}
@@ -1096,25 +945,6 @@ func (s Service) transitionNotification(ctx context.Context, req requestctx.Cont
 		WHERE notification_id = $1
 		  AND status IN ('pending', 'delivered')
 	`, updated.NotificationID, deliveryStatus); err != nil {
-		return Notification{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  eventType,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    pointerValue(updated.ScopeID),
-		TargetKind: "notification",
-		TargetID:   updated.NotificationID,
-		Status:     updated.Status,
-		Result:     result,
-		Payload: map[string]any{
-			"notification_id": updated.NotificationID,
-			"category":        updated.Category,
-			"target_kind":     updated.TargetKind,
-			"target_ref":      updated.TargetRef,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
 		return Notification{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1279,35 +1109,6 @@ func (s Service) UpdateProgress(ctx context.Context, req requestctx.Context, inp
 	if err != nil {
 		return ProgressUpdateResult{}, err
 	}
-	eventType := events.TypeRealtimeProgressUpdated
-	result := "progress_updated"
-	if isTerminalProgressStatus(input.Status) {
-		eventType = events.TypeRealtimeProgressClosed
-		result = "progress_closed"
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  eventType,
-		EventLevel: "node_activity",
-		Request:    req,
-		ScopeID:    pointerValue(updatedFeed.ScopeID),
-		TargetKind: "progress_feed",
-		TargetID:   updatedFeed.ProgressFeedID,
-		Status:     updatedFeed.CurrentStatus,
-		Result:     result,
-		Payload: map[string]any{
-			"progress_feed_id":   updatedFeed.ProgressFeedID,
-			"progress_update_id": update.ProgressUpdateID,
-			"source_kind":        updatedFeed.SourceKind,
-			"source_ref":         updatedFeed.SourceRef,
-			"sequence":           update.Sequence,
-			"stage":              update.Stage,
-			"status":             update.Status,
-			"message":            update.Message,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
-		return ProgressUpdateResult{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return ProgressUpdateResult{}, err
 	}
@@ -1390,28 +1191,11 @@ func (s Service) CloseProgressFeed(ctx context.Context, req requestctx.Context, 
 		UPDATE realtime.progress_feeds
 		SET current_status = $2,
 		    updated_at = now(),
-		    closed_at = now()
+		    closed_at = now(),
+		    metadata = metadata || jsonb_build_object('terminal_actor_id', $3::text, 'terminal_origin_node_id', $4::text, 'terminal_correlation_id', $5::text)
 		WHERE progress_feed_id = $1
-	`), feed.ProgressFeedID, ProgressStatusClosed))
+	`), feed.ProgressFeedID, ProgressStatusClosed, req.ActorID, req.OriginNodeID, req.CorrelationID))
 	if err != nil {
-		return ProgressFeed{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeRealtimeProgressClosed,
-		EventLevel: "node_activity",
-		Request:    req,
-		ScopeID:    pointerValue(closed.ScopeID),
-		TargetKind: "progress_feed",
-		TargetID:   closed.ProgressFeedID,
-		Status:     closed.CurrentStatus,
-		Result:     "progress_closed",
-		Payload: map[string]any{
-			"progress_feed_id": closed.ProgressFeedID,
-			"source_kind":      closed.SourceKind,
-			"source_ref":       closed.SourceRef,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
 		return ProgressFeed{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1494,30 +1278,18 @@ func (s Service) RequestLease(ctx context.Context, req requestctx.Context, input
 	if err != nil {
 		return Lease{}, err
 	}
+	status := LeaseStatusGranted
+	metadata := make(map[string]any)
+	if err := json.Unmarshal(objectOrDefault(input.Metadata), &metadata); err != nil {
+		return Lease{}, err
+	}
+	metadata["requested_by_actor_id"] = req.ActorID
+	metadata["request_origin_node_id"] = req.OriginNodeID
+	metadata["request_correlation_id"] = req.CorrelationID
 	if len(conflicts) > 0 {
-		if _, appendErr := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  events.TypeRealtimeLeaseConflict,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    scopeID,
-			TargetKind: "lease_resource",
-			TargetID:   input.ResourceKind + ":" + input.ResourceRef,
-			Status:     LeaseStatusFailed,
-			Result:     "lease_conflict",
-			Payload: map[string]any{
-				"resource_kind":      input.ResourceKind,
-				"resource_ref":       input.ResourceRef,
-				"requested_mode":     input.LeaseMode,
-				"conflicting_leases": conflicts,
-			},
-			VisibilityClass: "internal",
-		}); appendErr != nil {
-			return Lease{}, appendErr
-		}
-		if err := tx.Commit(); err != nil {
-			return Lease{}, err
-		}
-		return Lease{}, fmt.Errorf("lease conflict on %s:%s", input.ResourceKind, input.ResourceRef)
+		status = LeaseStatusFailed
+		metadata["failure_code"] = "lease_conflict"
+		metadata["conflicting_leases"] = conflicts
 	}
 
 	lease, err := scanLease(tx.QueryRowContext(ctx, leaseSelectSQL(`
@@ -1551,37 +1323,18 @@ func (s Service) RequestLease(ctx context.Context, req requestctx.Context, input
 		approvalID,
 		grantID,
 		input.LeaseMode,
-		LeaseStatusGranted,
+		status,
 		input.ExpiresAt,
-		objectOrDefault(input.Metadata),
+		mustJSON(metadata),
 	))
 	if err != nil {
 		return Lease{}, err
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeRealtimeLeaseGranted,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    pointerValue(lease.ScopeID),
-		TargetKind: "lease",
-		TargetID:   lease.LeaseID,
-		Status:     lease.Status,
-		Result:     "lease_granted",
-		Payload: map[string]any{
-			"lease_id":      lease.LeaseID,
-			"resource_kind": lease.ResourceKind,
-			"resource_ref":  lease.ResourceRef,
-			"lease_mode":    lease.LeaseMode,
-			"holder_kind":   lease.HolderKind,
-			"holder_ref":    lease.HolderRef,
-			"expires_at":    lease.ExpiresAt.UTC().Format(time.RFC3339),
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
-		return Lease{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return Lease{}, err
+	}
+	if status == LeaseStatusFailed {
+		return Lease{}, fmt.Errorf("lease conflict on %s:%s", input.ResourceKind, input.ResourceRef)
 	}
 	return lease, nil
 }
@@ -1658,29 +1411,11 @@ func (s Service) ReleaseLease(ctx context.Context, req requestctx.Context, ref s
 		SET status = $2,
 		    released_at = now(),
 		    release_reason = $3,
+		    metadata = metadata || jsonb_build_object('terminal_actor_id', $4::text, 'terminal_origin_node_id', $5::text, 'terminal_correlation_id', $6::text),
 		    updated_at = now()
 		WHERE lease_id = $1
-	`), lease.LeaseID, LeaseStatusReleased, reason))
+	`), lease.LeaseID, LeaseStatusReleased, reason, req.ActorID, req.OriginNodeID, req.CorrelationID))
 	if err != nil {
-		return Lease{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeRealtimeLeaseReleased,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    pointerValue(updated.ScopeID),
-		TargetKind: "lease",
-		TargetID:   updated.LeaseID,
-		Status:     updated.Status,
-		Result:     "lease_released",
-		Payload: map[string]any{
-			"lease_id":       updated.LeaseID,
-			"resource_kind":  updated.ResourceKind,
-			"resource_ref":   updated.ResourceRef,
-			"release_reason": updated.ReleaseReason,
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
 		return Lease{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1696,54 +1431,24 @@ func (s Service) ExpireLeases(ctx context.Context, req requestctx.Context, now t
 		return LeaseExpirationResult{}, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, leaseSelectSQL(`
+	updated, err := tx.ExecContext(ctx, `
 		UPDATE realtime.leases
 		SET status = $2,
 		    updated_at = now()
 		WHERE status = $3
 		  AND expires_at <= $1
-	`), now, LeaseStatusExpired, LeaseStatusGranted)
+	`, now, LeaseStatusExpired, LeaseStatusGranted)
 	if err != nil {
 		return LeaseExpirationResult{}, err
 	}
-	leases := []Lease{}
-	for rows.Next() {
-		lease, err := scanLease(rows)
-		if err != nil {
-			rows.Close()
-			return LeaseExpirationResult{}, err
-		}
-		leases = append(leases, lease)
-	}
-	if err := rows.Close(); err != nil {
+	count, err := updated.RowsAffected()
+	if err != nil {
 		return LeaseExpirationResult{}, err
-	}
-	for _, lease := range leases {
-		if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  events.TypeRealtimeLeaseExpired,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    pointerValue(lease.ScopeID),
-			TargetKind: "lease",
-			TargetID:   lease.LeaseID,
-			Status:     lease.Status,
-			Result:     "lease_expired",
-			Payload: map[string]any{
-				"lease_id":      lease.LeaseID,
-				"resource_kind": lease.ResourceKind,
-				"resource_ref":  lease.ResourceRef,
-				"lease_mode":    lease.LeaseMode,
-				"expires_at":    lease.ExpiresAt.UTC().Format(time.RFC3339),
-			},
-			VisibilityClass: "internal",
-		}); err != nil {
-			return LeaseExpirationResult{}, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return LeaseExpirationResult{}, err
 	}
-	return LeaseExpirationResult{LeasesExpired: len(leases)}, nil
+	return LeaseExpirationResult{LeasesExpired: int(count)}, nil
 }
 
 func (s Service) ExpireSubscriptions(ctx context.Context, now time.Time) (SubscriptionExpirationResult, error) {
@@ -1801,7 +1506,7 @@ func (s Service) MarkStalePresence(ctx context.Context, req requestctx.Context, 
 		if err := expireNodePresenceTx(ctx, tx, req, presence); err != nil {
 			return PresenceExpirationResult{}, err
 		}
-		expired, err := scanPresence(tx.QueryRowContext(ctx, presenceSelectSQL(`
+		_, err := scanPresence(tx.QueryRowContext(ctx, presenceSelectSQL(`
 			UPDATE realtime.presence
 			SET state = $2,
 			    source_kind = $3,
@@ -1811,9 +1516,6 @@ func (s Service) MarkStalePresence(ctx context.Context, req requestctx.Context, 
 			WHERE presence_id = $1
 		`), presence.PresenceID, PresenceStateStale, PresenceSourceKindExpiryWorker, "expiry_worker"))
 		if err != nil {
-			return PresenceExpirationResult{}, err
-		}
-		if err := appendPresenceChangedEvent(ctx, tx, req, expired, "expired"); err != nil {
 			return PresenceExpirationResult{}, err
 		}
 	}
@@ -1869,22 +1571,13 @@ func expireNodePresenceTx(ctx context.Context, tx *sql.Tx, req requestctx.Contex
 		INSERT INTO nodes.node_status_history (
 			node_status_history_id, node_id, previous_presence_state, next_presence_state,
 			reason_code, heartbeat_id, metadata
-		) VALUES ($1, $2, $3, $4, 'heartbeat_expired', $5, jsonb_build_object('presence_id', $6::text))
-	`, "node_status_history_"+ids.NewEventID(), *presence.NodeID, previous, nodes.PresenceOffline, presence.SourceRef, presence.PresenceID); err != nil {
+		) VALUES ($1, $2, $3, $4, 'heartbeat_expired', $5,
+		    jsonb_build_object('presence_id', $6::text, 'actor_id', $7::text, 'origin_node_id', $8::text,
+		        'scope_id', $9::text, 'correlation_id', $10::text))
+	`, "node_status_history_"+ids.NewEventID(), *presence.NodeID, previous, nodes.PresenceOffline, presence.SourceRef, presence.PresenceID, req.ActorID, req.OriginNodeID, req.ScopeID, req.CorrelationID); err != nil {
 		return err
 	}
-	_, err = events.AppendTx(ctx, tx, events.AppendInput{
-		EventType: events.TypeNodePresenceChanged, EventLevel: "audit", Request: req,
-		ScopeID: req.ScopeID, TargetKind: "node", TargetID: *presence.NodeID,
-		Status: nodes.PresenceOffline, Result: "presence_changed",
-		Payload: map[string]any{
-			"node_id": *presence.NodeID, "previous_presence_state": previous,
-			"next_presence_state": nodes.PresenceOffline, "heartbeat_id": presence.SourceRef,
-			"presence_id": presence.PresenceID, "reason_code": "heartbeat_expired",
-		},
-		VisibilityClass: "internal",
-	})
-	return err
+	return nil
 }
 
 func (s Service) CloseTerminalProgressFeeds(ctx context.Context, req requestctx.Context) (ProgressCloseResult, error) {
@@ -1893,52 +1586,24 @@ func (s Service) CloseTerminalProgressFeeds(ctx context.Context, req requestctx.
 		return ProgressCloseResult{}, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, progressFeedSelectSQL(`
+	updated, err := tx.ExecContext(ctx, `
 		UPDATE realtime.progress_feeds
 		SET closed_at = now(),
 		    updated_at = now()
 		WHERE closed_at IS NULL
 		  AND current_status IN ('succeeded', 'failed', 'cancelled', 'closed')
-	`))
+	`)
 	if err != nil {
 		return ProgressCloseResult{}, err
 	}
-	feeds := []ProgressFeed{}
-	for rows.Next() {
-		feed, err := scanProgressFeed(rows)
-		if err != nil {
-			rows.Close()
-			return ProgressCloseResult{}, err
-		}
-		feeds = append(feeds, feed)
-	}
-	if err := rows.Close(); err != nil {
+	count, err := updated.RowsAffected()
+	if err != nil {
 		return ProgressCloseResult{}, err
-	}
-	for _, feed := range feeds {
-		if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  events.TypeRealtimeProgressClosed,
-			EventLevel: "node_activity",
-			Request:    req,
-			ScopeID:    pointerValue(feed.ScopeID),
-			TargetKind: "progress_feed",
-			TargetID:   feed.ProgressFeedID,
-			Status:     feed.CurrentStatus,
-			Result:     "progress_closed",
-			Payload: map[string]any{
-				"progress_feed_id": feed.ProgressFeedID,
-				"source_kind":      feed.SourceKind,
-				"source_ref":       feed.SourceRef,
-			},
-			VisibilityClass: "internal",
-		}); err != nil {
-			return ProgressCloseResult{}, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return ProgressCloseResult{}, err
 	}
-	return ProgressCloseResult{ProgressFeedsClosed: len(feeds)}, nil
+	return ProgressCloseResult{ProgressFeedsClosed: int(count)}, nil
 }
 
 func normalizeEnsureProgressFeedInput(input EnsureProgressFeedInput) EnsureProgressFeedInput {
@@ -2294,53 +1959,7 @@ func insertNotificationTx(ctx context.Context, tx *sql.Tx, req requestctx.Contex
 	`, ids.NewNotificationDeliveryID(), notification.NotificationID, deliveryTargetKind, input.TargetRef, input.DeliveryMode, NotificationDeliveryStatusPending, objectOrDefault(input.Metadata)); err != nil {
 		return Notification{}, err
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeRealtimeNotificationCreated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    scopeID,
-		TargetKind: "notification",
-		TargetID:   notification.NotificationID,
-		Status:     notification.Status,
-		Result:     "notification_created",
-		Payload: map[string]any{
-			"notification_id": notification.NotificationID,
-			"category":        notification.Category,
-			"priority":        notification.Priority,
-			"target_kind":     notification.TargetKind,
-			"target_ref":      notification.TargetRef,
-			"approval_id":     pointerValue(notification.ApprovalID),
-		},
-		VisibilityClass: "internal",
-	}); err != nil {
-		return Notification{}, err
-	}
 	return notification, nil
-}
-
-func appendPresenceChangedEvent(ctx context.Context, tx *sql.Tx, req requestctx.Context, presence Presence, previousState string) error {
-	_, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeRealtimePresenceChanged,
-		EventLevel: "node_activity",
-		Request:    req,
-		ScopeID:    req.ScopeID,
-		TargetKind: "presence",
-		TargetID:   presence.PresenceID,
-		Status:     presence.State,
-		Result:     "presence_changed",
-		Payload: map[string]any{
-			"presence_id":    presence.PresenceID,
-			"subject_kind":   presence.SubjectKind,
-			"subject_ref":    presence.SubjectRef,
-			"node_id":        pointerValue(presence.NodeID),
-			"previous_state": previousState,
-			"next_state":     presence.State,
-			"source_ref":     presence.SourceRef,
-			"expires_at":     presence.ExpiresAt.UTC().Format(time.RFC3339),
-		},
-		VisibilityClass: "internal",
-	})
-	return err
 }
 
 func lookupApprovalForNotification(ctx context.Context, q queryer, ref string) (approvalNotificationRecord, error) {

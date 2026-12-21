@@ -42,7 +42,7 @@ class LocalRetentionTest(unittest.TestCase):
             cfg, request = self.fixture(Path(name))
             with patch.object(retention.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as process:
                 self.assertEqual(retention.execute(cfg)["status"], "deferred")
-                self.assertEqual(process.call_count, 1)
+                self.assertEqual(process.call_count, 2)
                 self.assertFalse((request.parent / "local-retention-ack.json").exists())
             def run(command, **kwargs):
                 payload = json.loads(request.read_text())
@@ -74,3 +74,23 @@ class LocalRetentionTest(unittest.TestCase):
             with patch.object(retention.subprocess, "run", side_effect=run):
                 self.assertEqual(retention.execute(cfg)["status"], "applied")
             self.assertEqual(calls, [("plan", "notes"), ("apply", "notes"), ("plan", "operational"), ("apply", "operational")])
+
+    def test_notes_deferral_does_not_starve_pinned_operational_retention(self):
+        with tempfile.TemporaryDirectory() as name:
+            cfg, request = self.fixture(Path(name), "apply")
+            cfg["policy_revision"] = "approved"
+            calls = []
+            def run(command, **kwargs):
+                scope, action = command[command.index("--scope") + 1], command[5]
+                calls.append((action, scope))
+                if scope == "notes":
+                    return SimpleNamespace(returncode=1, stdout=b'{"error":{"code":"backup.retention_refused"}}')
+                return SimpleNamespace(returncode=0, stdout=b'{"plan_hash":"exact","status":"applied"}')
+            with patch.object(retention.subprocess, "run", side_effect=run):
+                result = retention.execute(cfg)
+            self.assertEqual(result["status"], "deferred")
+            self.assertEqual(result["code"], "backup.retention_refused")
+            self.assertEqual(calls, [("plan", "notes"), ("plan", "operational"), ("apply", "operational")])
+            self.assertFalse((request.parent / "local-retention-ack.json").exists())
+            receipt = json.loads(Path(result["receipt_path"]).read_text())
+            self.assertEqual(receipt["scopes"]["operational"]["result"]["status"], "applied")

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# No inbound route is installed until the loaded tenant is serving locally.
+set -euo pipefail
+export LC_ALL=C
+dir=/var/lib/loom-buzz-edge
+[[ $EUID == 0 && $# == 0 ]]
+[[ $(stat -c '%u:%a:%F' "$dir") == 0:755:directory ]]
+for name in tenant.json client.env ready; do
+  [[ $(stat -c '%u:%a:%h:%F' "$dir/$name") == '0:644:1:regular file' ]]
+done
+[[ $LOOM_BUZZ_HOST =~ ^[a-z0-9][a-z0-9.-]{1,251}[a-z0-9]$ ]]
+jq -e --arg host "$LOOM_BUZZ_HOST" '.host==$host and (has("from")|not)' "$dir/tenant.json" >/dev/null
+[[ $(< /var/lib/loom-buzz-inbox/relay-host) == "$LOOM_BUZZ_HOST" ]]
+[[ $LOOM_BUZZ_MAIN =~ ^10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+prefix=${LOOM_BUZZ_MAIN%.*}
+for peer in "$LOOM_BUZZ_MAC" "$LOOM_BUZZ_PHONE"; do
+  [[ $peer == "$prefix".* && ${peer##*.} =~ ^[1-9][0-9]{0,2}$ &&
+     ${peer##*.} -gt 1 && ${peer##*.} -lt 255 && $peer != "$LOOM_BUZZ_MAIN" ]]
+done
+[[ $LOOM_BUZZ_MAC != "$LOOM_BUZZ_PHONE" ]]
+# The verifier attests the PID/netns and the two enrolled roles, not just HTTP.
+for _ in {1..45}; do
+  if [[ -s /run/loom-buzz-v2/relay.pid ]] &&
+      /var/lib/loom-buzz-inbox/bin/operate verify >/dev/null 2>&1; then
+    [[ -S /run/loom-buzz-upstream.sock && ! -L /run/loom-buzz-upstream.sock ]]
+    chown --no-dereference --reference=/run/loom-buzz-edge /run/loom-buzz-upstream.sock
+    exit 0
+  fi
+  sleep 1
+done
+echo 'The enrolled private relay is not ready.' >&2
+exit 1

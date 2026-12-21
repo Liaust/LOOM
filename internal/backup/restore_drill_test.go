@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"loom.local/loom/internal/backupstrategy"
+	loomerrors "loom.local/loom/internal/errors"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/maintenance"
 	"loom.local/loom/internal/provenance"
@@ -25,6 +27,17 @@ type restoreAuthorityStub struct {
 	restore func(context.Context, restoreauthority.RestoreRequest) (restoreauthority.Result, error)
 	drop    func(context.Context, restoreauthority.DropRequest) (restoreauthority.Result, error)
 }
+
+func operationalRestoreMigrations(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"00004_fixture.sql", "00060_fixture.sql", "00061_fixture.sql", "00078_fixture.sql"} {
+		writeFile(t, filepath.Join(dir, name), []byte("-- +goose Up\nSELECT 1;\n"))
+	}
+	return dir
+}
+
+const operationalRestoreEvidence = `[[[4,61,true],[3,60,true],[2,4,true],[1,0,true]],1,1,0,0]`
 
 func (stub restoreAuthorityStub) Restore(ctx context.Context, request restoreauthority.RestoreRequest) (restoreauthority.Result, error) {
 	if stub.restore != nil {
@@ -93,14 +106,19 @@ func TestOperationalRestoreDrillVerifiesExactPackageAndUsesDisposableDatabase(t 
 	runner := func(_ context.Context, name string, args []string, stdin io.Reader) ([]byte, error) {
 		commands = append(commands, name+" "+strings.Join(args, " "))
 		if name == "psql" {
-			return []byte(`{"migration":61,"nodes":1}`), nil
+			query, err := io.ReadAll(stdin)
+			if err != nil || !strings.HasPrefix(string(query), "BEGIN READ ONLY;\n") || strings.Count(string(query), "FROM public.goose_db_version") != 1 {
+				t.Fatalf("verification must read the ledger once in a read-only transaction: %v", err)
+			}
+			return []byte(operationalRestoreEvidence), nil
 		}
 		return nil, nil
 	}
 	result, err := RunOperationalRestoreDrill(context.Background(), OperationalRestoreDrillInput{
 		PackageDir: created.PackageDir, ExpectedManifestSHA256: created.ManifestSHA256, ExpectedPackageID: "operational-restore",
 		TargetDatabase: "loom_restore_drill_operational", ActiveDatabase: "loom_main", Runner: runner, Authority: authority,
-		Now: func() time.Time { return time.Date(2026, 8, 30, 10, 0, 0, 0, time.UTC) },
+		MigrationsDir: operationalRestoreMigrations(t),
+		Now:           func() time.Time { return time.Date(2026, 8, 30, 10, 0, 0, 0, time.UTC) },
 	})
 	if err != nil || result.Status != "succeeded" || result.ManifestSHA256 != created.ManifestSHA256 || len(commands) != 3 || commands[2] != "authority drop operational loom_restore_drill_operational" {
 		t.Fatalf("operational restore result=%#v commands=%#v err=%v", result, commands, err)
@@ -114,19 +132,19 @@ func TestOperationalRestoreDrillVerifiesExactPackageAndUsesDisposableDatabase(t 
 
 func TestOperationalRestoreDrillBindsRestoredSchemaToManifest(t *testing.T) {
 	created, _, _ := createOperationalRestoreFixture(t)
+	inventory := operationalRestoreMigrations(t)
 	for _, tc := range []struct {
 		name    string
 		output  string
 		success bool
 	}{
-		{"historical_matching_head", `{"migration":61,"nodes":1}`, true},
-		{"older_head", `{"migration":60,"nodes":1}`, false},
-		{"newer_head", `{"migration":78,"nodes":1}`, false},
-		{"missing_head", `{"nodes":1}`, false},
-		{"null_head", `{"migration":null}`, false},
-		{"string_head", `{"migration":"61"}`, false},
-		{"fractional_head", `{"migration":61.5}`, false},
-		{"malformed_summary", `not JSON`, false},
+		{"historical_matching_head", operationalRestoreEvidence, true},
+		{"older_head", `[[[3,60,true],[2,4,true],[1,0,true]],1,1,0,0]`, false},
+		{"newer_head", `[[[5,78,true],[4,61,true],[3,60,true],[2,4,true],[1,0,true]],1,1,0,0]`, false},
+		{"matching_head_with_hole", `[[[3,61,true],[2,4,true],[1,0,true]],1,1,0,0]`, false},
+		{"matching_max_rolled_back", `[[[5,61,false],[4,61,true],[3,60,true],[2,4,true],[1,0,true]],1,1,0,0]`, false},
+		{"legacy_scalar_summary", `{"migration":61,"nodes":1}`, false},
+		{"malformed_summary", `untrusted command output`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			drops := 0
@@ -141,6 +159,7 @@ func TestOperationalRestoreDrillBindsRestoredSchemaToManifest(t *testing.T) {
 			result, err := RunOperationalRestoreDrill(context.Background(), OperationalRestoreDrillInput{
 				PackageDir: created.PackageDir, ExpectedManifestSHA256: created.ManifestSHA256,
 				ExpectedPackageID: created.Verification.PackageID, TargetDatabase: target, Authority: authority,
+				MigrationsDir: inventory,
 				Runner: func(_ context.Context, _ string, _ []string, _ io.Reader) ([]byte, error) {
 					return []byte(tc.output), nil
 				},
@@ -149,16 +168,68 @@ func TestOperationalRestoreDrillBindsRestoredSchemaToManifest(t *testing.T) {
 				t.Fatalf("cleanup calls = %d, want 1", drops)
 			}
 			if tc.success {
-				if err != nil || result.Status != "succeeded" || result.DatabaseSummary["migration"] != float64(61) {
+				if err != nil || result.Status != "succeeded" || result.DatabaseSummary["migration"] != int64(61) || len(result.DatabaseSummary) != 5 {
 					t.Fatalf("matching historical schema: result=%#v err=%v", result, err)
 				}
 				return
 			}
 			var failure *RestoreDatabaseFailure
-			if !errors.As(err, &failure) || !failure.CleanupAttempted || !failure.CleanupSucceeded || result.Status == "succeeded" || !strings.Contains(err.Error(), "schema head") {
+			var typed *loomerrors.Error
+			if !errors.As(err, &failure) || !failure.CleanupAttempted || !failure.CleanupSucceeded || result.Status == "succeeded" ||
+				!errors.As(err, &typed) || typed.Code != "backup.restore_core_ledger_unverified" {
 				t.Fatalf("unbound schema accepted or cleanup lost: result=%#v err=%v", result, err)
 			}
+			if result.DatabaseSummary != nil || strings.Contains(err.Error(), tc.output) {
+				t.Fatal("untrusted verification output escaped the strict restore")
+			}
 		})
+	}
+}
+
+func TestOperationalRestoreDrillRedactsVerificationCommandFailure(t *testing.T) {
+	created, _, _ := createOperationalRestoreFixture(t)
+	const diagnostic = "private psql verification diagnostic"
+	result, err := RunOperationalRestoreDrill(t.Context(), OperationalRestoreDrillInput{
+		PackageDir: created.PackageDir, ExpectedManifestSHA256: created.ManifestSHA256,
+		MigrationsDir: operationalRestoreMigrations(t), Authority: restoreAuthorityStub{},
+		Runner: func(context.Context, string, []string, io.Reader) ([]byte, error) {
+			return []byte(operationalRestoreEvidence), errors.New(diagnostic)
+		},
+	})
+	var failure *RestoreDatabaseFailure
+	var typed *loomerrors.Error
+	if !errors.As(err, &failure) || !failure.CleanupSucceeded || !errors.As(err, &typed) || typed.Code != "backup.restore_core_ledger_unreadable" {
+		t.Fatalf("verification failure lost the typed refusal or cleanup: %v", err)
+	}
+	if result.DatabaseSummary != nil || strings.Contains(err.Error(), diagnostic) || strings.Contains(err.Error(), operationalRestoreEvidence) {
+		t.Fatal("verification command failure exposed private output")
+	}
+}
+
+func TestOperationalRestoreDrillRefusesUnverifiedInventoryBeforeAuthority(t *testing.T) {
+	created, _, _ := createOperationalRestoreFixture(t)
+	missingHead := t.TempDir()
+	writeFile(t, filepath.Join(missingHead, "00004_fixture.sql"), []byte("-- +goose Up\nSELECT 1;\n"))
+	invalid := operationalRestoreMigrations(t)
+	writeFile(t, filepath.Join(invalid, "61_duplicate.sql"), []byte("-- +goose Up\nSELECT 1;\n"))
+	for _, dir := range []string{"", filepath.Join(t.TempDir(), "missing"), t.TempDir(), missingHead, invalid} {
+		_, err := RunOperationalRestoreDrill(t.Context(), OperationalRestoreDrillInput{
+			PackageDir: created.PackageDir, ExpectedManifestSHA256: created.ManifestSHA256, MigrationsDir: dir,
+			Authority: restoreAuthorityStub{
+				restore: func(context.Context, restoreauthority.RestoreRequest) (restoreauthority.Result, error) {
+					t.Fatal("unverified inventory reached restore authority")
+					return restoreauthority.Result{}, nil
+				},
+				drop: func(context.Context, restoreauthority.DropRequest) (restoreauthority.Result, error) {
+					t.Fatal("unverified inventory reached cleanup before creating a target")
+					return restoreauthority.Result{}, nil
+				},
+			},
+		})
+		var typed *loomerrors.Error
+		if !errors.As(err, &typed) || typed.Code != "backup.restore_core_inventory_unverified" || (dir != "" && strings.Contains(err.Error(), dir)) {
+			t.Fatalf("expected a path-free inventory refusal, got %v", err)
+		}
 	}
 }
 
@@ -183,6 +254,7 @@ func TestOperationalRestoreDrillPreservesTypedAuthorityFailureThroughWrappingAnd
 	_, err := RunOperationalRestoreDrill(context.Background(), OperationalRestoreDrillInput{
 		PackageDir: created.PackageDir, ExpectedManifestSHA256: created.ManifestSHA256,
 		ExpectedPackageID: created.Verification.PackageID, TargetDatabase: target, Authority: authority,
+		MigrationsDir: operationalRestoreMigrations(t),
 	})
 	var preserved *restoreauthority.AuthorityError
 	if err == nil || !errors.As(err, &preserved) || preserved != authorityFailure || preserved.Stage != restoreauthority.FailureStageDatabaseCreate || preserved.Code != restoreauthority.ErrorDatabaseCreateFailed {
@@ -222,6 +294,7 @@ func TestOperationalRestoreDrillRejectsSymlinkReplacementBeforePGRestore(t *test
 	_, err := RunOperationalRestoreDrill(context.Background(), OperationalRestoreDrillInput{
 		PackageDir: created.PackageDir, ExpectedManifestSHA256: created.ManifestSHA256, ExpectedPackageID: created.Verification.PackageID,
 		TargetDatabase: "loom_restore_drill_symlink", Authority: authority,
+		MigrationsDir: operationalRestoreMigrations(t),
 	})
 	if err == nil || !strings.Contains(err.Error(), "changed during pg_restore") || !strings.Contains(err.Error(), "injected cleanup failure") {
 		t.Fatalf("symlink replacement error = %v", err)
@@ -255,6 +328,7 @@ func TestOperationalRestoreDrillRejectsSameSizeReplacementBeforePGRestore(t *tes
 	_, err := RunOperationalRestoreDrill(context.Background(), OperationalRestoreDrillInput{
 		PackageDir: created.PackageDir, ExpectedManifestSHA256: created.ManifestSHA256, ExpectedPackageID: created.Verification.PackageID,
 		TargetDatabase: "loom_restore_drill_same_size", Authority: authority,
+		MigrationsDir: operationalRestoreMigrations(t),
 	})
 	if err == nil || !strings.Contains(err.Error(), "changed during pg_restore") {
 		t.Fatalf("same-size replacement error = %v", err)
@@ -288,6 +362,7 @@ func TestOperationalRestoreDrillUsesAuthenticatedBytesAndDetectsMutationDuringPG
 	_, err := RunOperationalRestoreDrill(context.Background(), OperationalRestoreDrillInput{
 		PackageDir: created.PackageDir, ExpectedManifestSHA256: created.ManifestSHA256, ExpectedPackageID: created.Verification.PackageID,
 		TargetDatabase: "loom_restore_drill_during_read", Authority: authority,
+		MigrationsDir: operationalRestoreMigrations(t),
 	})
 	if err == nil || !strings.Contains(err.Error(), "changed during pg_restore") {
 		t.Fatalf("during-read mutation error = %v", err)
@@ -339,7 +414,7 @@ func createOperationalRestoreFixture(t *testing.T, extensions ...restoreauthorit
 
 func TestOperationalRestoreDrillPGSearchAuthenticatedMetadataReachesAuthority(t *testing.T) {
 	created, _, _ := createOperationalRestoreFixture(t, restoreauthority.ExtensionRequirement{Name: "pg_search", Version: restoreauthority.PGSearchVersion})
-	input := OperationalRestoreDrillInput{PackageDir: created.PackageDir, ExpectedManifestSHA256: created.ManifestSHA256}
+	input := OperationalRestoreDrillInput{PackageDir: created.PackageDir, ExpectedManifestSHA256: created.ManifestSHA256, MigrationsDir: operationalRestoreMigrations(t)}
 	called, dropped := false, false
 	input.Authority = restoreAuthorityStub{
 		restore: func(_ context.Context, request restoreauthority.RestoreRequest) (restoreauthority.Result, error) {
@@ -355,7 +430,7 @@ func TestOperationalRestoreDrillPGSearchAuthenticatedMetadataReachesAuthority(t 
 		},
 	}
 	input.Runner = func(context.Context, string, []string, io.Reader) ([]byte, error) {
-		return []byte(`{"migration":61}`), nil
+		return []byte(operationalRestoreEvidence), nil
 	}
 	if _, err := RunOperationalRestoreDrill(context.Background(), input); err != nil || !called || !dropped {
 		t.Fatalf("restore called=%t dropped=%t err=%v", called, dropped, err)
@@ -444,7 +519,7 @@ func TestManagedProvenanceRecoveryUsesDisposableTargetAndJoinsCleanupFailureWith
 	}
 	step := NewProvenanceDirectArchiveRecoveryStep(ProvenanceDirectArchiveRecoveryConfig{
 		SourceDatabase: provenance.DatabaseName,
-		DatabaseURL:    "postgresql://loom_provenance:credential-MUST-NOT-LEAK@localhost/loom_provenance",
+		DatabaseURL:    (&url.URL{Scheme: "postgresql", User: url.UserPassword(provenance.DatabaseRole, "credential-MUST-NOT-LEAK"), Host: "localhost", Path: "/loom_provenance"}).String(),
 		Owner:          provenance.DatabaseRole,
 		Authority:      authority,
 		Now:            func() time.Time { return time.Date(2026, 9, 1, 4, 5, 6, 0, time.UTC) },

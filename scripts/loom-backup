@@ -284,7 +284,20 @@ BEGIN
   IF (SELECT count(*) FROM nodes.nodes) < 1 THEN
     RAISE EXCEPTION 'restored database has no nodes';
   END IF;
-  IF (SELECT count(*) FROM workers.worker_instances) < 1 THEN
+  IF EXISTS (SELECT 1 FROM pg_attribute
+    WHERE attrelid = 'maintenance.operations'::regclass AND attname = 'worker_instance_id'
+      AND NOT attisdropped AND NOT attnotnull) THEN
+    IF NOT EXISTS (SELECT 1 FROM nodes.nodes WHERE node_role = 'main' AND status = 'active') THEN
+      RAISE EXCEPTION 'restored database has no active Main owner';
+    END IF;
+    IF EXISTS (SELECT 1 FROM maintenance.operations mo
+      LEFT JOIN nodes.nodes owner ON owner.node_id = mo.subject_id
+      WHERE mo.worker_instance_id IS NULL AND mo.operation_kind IN ('main_backup', 'cloud_snapshot_upload')
+        AND (mo.worker_run_id IS NOT NULL OR mo.subject_kind <> 'node' OR owner.node_id IS NULL
+          OR (mo.status IN ('succeeded', 'failed', 'skipped') AND mo.finished_at IS NULL))) THEN
+      RAISE EXCEPTION 'restored database has invalid native protection receipts';
+    END IF;
+  ELSIF (SELECT count(*) FROM workers.worker_instances) < 1 THEN
     RAISE EXCEPTION 'restored database has no worker instances';
   END IF;
 END $$;

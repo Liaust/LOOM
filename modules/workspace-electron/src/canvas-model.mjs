@@ -56,6 +56,18 @@ export function canvasMoveIds(nodes, id) {
     n.y + n.height <= group.y + group.height).map(n => n.id));
 }
 
+export function canvasSelectionMoveIds(nodes, ids) {
+  const moved = new Set();
+  for (const id of ids) for (const member of canvasMoveIds(nodes,id)) moved.add(member);
+  return moved;
+}
+
+export function canvasFindNodes(nodes, query = '') {
+  const needle = query.trim().toLocaleLowerCase();
+  return nodes.filter(n => !needle || [n.id,n.text,n.file,n.subpath,n.url,n.label]
+    .some(value => typeof value === 'string' && value.toLocaleLowerCase().includes(needle)));
+}
+
 export function canvasEdgeGeometry(edge, a, b, origin = {x:0, y:0}) {
   const side = (node, target) => Math.abs(target.x + target.width/2 - node.x - node.width/2) >=
     Math.abs(target.y + target.height/2 - node.y - node.height/2)
@@ -104,10 +116,42 @@ export class CanvasModel {
     const dx = Math.round(x)-node.x, dy = Math.round(y)-node.y;
     return this.change(d => {for (const n of d.nodes) if (ids.has(n.id)) {n.x += dx; n.y += dy;}});
   }
+  moveMany(ids,dx,dy) {
+    const moved = canvasSelectionMoveIds(this.nodes,ids);
+    return this.change(d => {for (const n of d.nodes || []) if (moved.has(n.id)) {n.x += dx; n.y += dy;}});
+  }
+  align(ids,alignment) {
+    if (!['left','center','right','top','middle','bottom'].includes(alignment)) throw Error('Invalid Canvas alignment.');
+    const selected = new Set(ids), nodes = this.nodes.filter(n => selected.has(n.id));
+    const contains = (a,b) => a.type === 'group' && b.x >= a.x && b.y >= a.y &&
+      b.x+b.width <= a.x+a.width && b.y+b.height <= a.y+a.height;
+    // A selected group's contents travel with it, rather than aligning independently.
+    const roots = nodes.filter((n,i) => !nodes.some((parent,j) => i !== j && contains(parent,n) && (!contains(n,parent) || j < i)));
+    if (roots.length < 2) return false;
+    const bounds = canvasBounds(roots), moves = new Map();
+    for (const n of roots) {
+      const x = alignment === 'left' ? bounds.x : alignment === 'center' ? bounds.x+(bounds.width-n.width)/2 :
+        alignment === 'right' ? bounds.x+bounds.width-n.width : n.x;
+      const y = alignment === 'top' ? bounds.y : alignment === 'middle' ? bounds.y+(bounds.height-n.height)/2 :
+        alignment === 'bottom' ? bounds.y+bounds.height-n.height : n.y;
+      const move = {dx:x-n.x,dy:y-n.y};
+      for (const id of canvasMoveIds(this.nodes,n.id)) {
+        const previous = moves.get(id);
+        if (previous && (previous.dx !== move.dx || previous.dy !== move.dy))
+          throw Error('Selected groups overlap. Align them separately.');
+        moves.set(id,move);
+      }
+    }
+    return this.change(d => {for (const n of d.nodes) {const move = moves.get(n.id); if (move) {n.x += move.dx; n.y += move.dy;}}});
+  }
   remove(id) {
-    return this.change(d => {if (!d.nodes?.some(n => n.id === id)) return;
-      d.nodes = d.nodes.filter(n => n.id !== id);
-      if (d.edges) d.edges = d.edges.filter(e => e.fromNode !== id && e.toNode !== id);});
+    return this.removeMany([id]);
+  }
+  removeMany(ids) {
+    const removed = new Set(ids);
+    return this.change(d => {if (!d.nodes?.some(n => removed.has(n.id))) return;
+      d.nodes = d.nodes.filter(n => !removed.has(n.id));
+      if (d.edges) d.edges = d.edges.filter(e => !removed.has(e.fromNode) && !removed.has(e.toNode));});
   }
   updateEdge(id,values) {
     return this.change(d => {const edge = d.edges?.find(e => e.id === id);

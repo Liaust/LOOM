@@ -7,6 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/oklog/ulid/v2"
+
+	"loom.local/loom/internal/requestctx"
 	"loom.local/loom/internal/search"
 	"loom.local/loom/internal/workers"
 )
@@ -109,6 +112,29 @@ func (r IndexerTextRuntime) DefaultInstances() []workers.InstanceDescriptor {
 func (r IndexerTextRuntime) ValidateConfig(ctx context.Context, config json.RawMessage) error {
 	_, err := parseIndexerTextConfig(config)
 	return err
+}
+
+// RunManual claims one bounded turn using the search queue's own leases. The
+// receipt shape keeps existing index commands usable during the CLI transition.
+func (r IndexerTextRuntime) RunManual(ctx context.Context, req requestctx.Context, config json.RawMessage) (workers.RunOnceResult, error) {
+	if len(config) == 0 {
+		config = r.DefaultConfig()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	started := time.Now().UTC()
+	attempt := "text_index_" + ulid.Make().String()
+	result, err := r.RunOnce(ctx, workers.RunContext{
+		Request: req, Run: workers.WorkerRun{WorkerRunID: attempt},
+		Instance: workers.WorkerInstance{ConfigJSON: config},
+	})
+	if err != nil {
+		return workers.RunOnceResult{}, err
+	}
+	finished := time.Now().UTC()
+	return workers.RunOnceResult{Run: workers.WorkerRun{WorkerRunID: attempt, WorkerKind: workers.KindIndexerText,
+		RunStatus: result.Status, StartedAt: started, FinishedAt: &finished, TriggerKind: workers.TriggerManual,
+		ResultSummaryJSON: result.ResultSummary, CountersJSON: mustWorkerJSON(result.Counters)}}, nil
 }
 
 func (r IndexerTextRuntime) RunOnce(ctx context.Context, run workers.RunContext) (workers.RunResult, error) {

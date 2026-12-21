@@ -37,6 +37,19 @@ type cloudRestoreAuthorityStub struct {
 	drops    []restoreauthority.DropRequest
 }
 
+func cloudRestoreMigrations(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"00004_fixture.sql", "00061_fixture.sql", "00078_fixture.sql"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("-- +goose Up\nSELECT 1;\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+const cloudRestoreCoreEvidence = `[[[3,61,true],[2,4,true],[1,0,true]],1,1,0,0]`
+
 func (stub *cloudRestoreAuthorityStub) Restore(_ context.Context, request restoreauthority.RestoreRequest) (restoreauthority.Result, error) {
 	if _, err := io.Copy(io.Discard, request.Dump); err != nil {
 		return restoreauthority.Result{}, err
@@ -897,6 +910,28 @@ func TestBorgDirectArchiveSingleHashStreamRejectsContentAndMetadataDiscrepancies
 	}
 }
 
+func TestBorgCommittedOpenClawMember(t *testing.T) {
+	fixture := newDirectArchiveCloudFixture(t)
+	digest := strings.Repeat("a", 64)
+	name := "apps/openclaw-recovery/latest.tar.gz"
+	runner := NewBorgCommandRunner(fixture.cfg)
+	runner.DisableRemoteLock = true
+	item := directArchiveListItem{Type: "-", Path: name, Mode: "-rw-------", Healthy: true, Size: 42, SHA256: digest}
+	runner.Exec = func(_ context.Context, _ string, cmd BorgCommand, _ []string) ([]byte, error) {
+		if cmd.Name() != "list" || !slices.Equal(cmd.Args[len(cmd.Args)-2:], []string{"::saved", "pp:" + name}) {
+			t.Fatal("expected one exact committed member")
+		}
+		return json.Marshal(item)
+	}
+	if !archivedOpenClawMatches(t.Context(), runner, "saved", "/apps", digest) {
+		t.Fatal("correct member not credited")
+	}
+	item.SHA256 = strings.Repeat("b", 64)
+	if archivedOpenClawMatches(t.Context(), runner, "saved", "/apps", digest) {
+		t.Fatal("wrong export credited")
+	}
+}
+
 func TestBorgDirectArchiveV2IncrementalCreateUsesBoundedVerificationAndEvidence(t *testing.T) {
 	fixture := newDirectArchiveCloudFixture(t)
 	request := directArchiveV2Request(fixture)
@@ -926,9 +961,10 @@ func TestBorgDirectArchiveV2IncrementalCreateUsesBoundedVerificationAndEvidence(
 		t.Fatalf("v2 create did not pin Borg cache modes: %s", joinedArgs)
 	}
 	items := decodeDirectArchiveListItems(t, fake.listByArchive[result.Archive])
+	excluded := directArchiveTestPath(fixture.root) + "/.loom-acceptance"
 	var foundSymlink, foundHardlink bool
 	for _, item := range items {
-		if strings.Contains(item.Path, ".loom-acceptance") {
+		if item.Path == excluded || strings.HasPrefix(item.Path, excluded+"/") {
 			t.Fatalf("v2 archive captured excluded entry %q", item.Path)
 		}
 		if strings.HasSuffix(item.Path, "/payload-link") && item.Type == "l" && item.LinkTarget == "payload.txt" {
@@ -1321,12 +1357,13 @@ func TestBorgDirectArchiveV2DisposableRepositoryHistoricalAndCurrentStrictRestor
 				ExpectedRepository: fixture.cfg.Snapshots.Borg.Repository, ExpectedArchive: archived.Archive,
 				V2UserSymlinkTargets: fetched.V2UserSymlinkTargets,
 				OperationalTarget:    "loom_restore_drill_borg_acceptance", ActiveDatabase: "loom_main", Owner: "loom",
-				Authority: authority,
+				MigrationsDir: cloudRestoreMigrations(t),
+				Authority:     authority,
 				Runner: func(_ context.Context, name string, _ []string, _ io.Reader) ([]byte, error) {
 					if name != "psql" {
 						return nil, fmt.Errorf("unexpected operational verification command %q", name)
 					}
-					return []byte(`{"nodes":1,"worker_instances":1}`), nil
+					return []byte(cloudRestoreCoreEvidence), nil
 				},
 				ProvenanceRestore: exactRecoveryStep,
 				Now:               func() time.Time { return time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC) },
@@ -1924,17 +1961,18 @@ func TestBorgDirectArchiveV2RestoreRejectsTargetDriftAfterFetchAndRevalidatesFin
 
 func TestCloudRestoreDrillForwardsClonedPrivateV2SymlinkEvidence(t *testing.T) {
 	const target = "/outside/secret-target"
+	const migrationsDir = "/fixture/private-core-migrations"
 	fetch := SnapshotFetchResult{
 		Repository: "repository", Archive: "archive", DirectArchiveManifestSHA256: strings.Repeat("a", 64),
 		V2UserSymlinkTargets: map[string]string{"root/link": target},
 	}
 	authority := &cloudRestoreAuthorityStub{}
-	direct := directArchiveRestoreDrillInput(fetch, CloudRestoreDrillInput{TargetDatabase: "loom_restore_drill_forwarded", RestoreAuthority: authority}, "/tmp/disposable-staging")
+	direct := directArchiveRestoreDrillInput(fetch, CloudRestoreDrillInput{TargetDatabase: "loom_restore_drill_forwarded", RestoreAuthority: authority, MigrationsDir: migrationsDir}, "/tmp/disposable-staging")
 	if direct.V2UserSymlinkTargets["root/link"] != target {
 		t.Fatalf("forwarded v2 symlink evidence = %#v", direct.V2UserSymlinkTargets)
 	}
-	if direct.Authority != authority {
-		t.Fatal("cloud restore did not forward the typed restore authority")
+	if direct.Authority != authority || direct.MigrationsDir != migrationsDir {
+		t.Fatal("cloud restore did not forward restore authority and the trusted migration directory")
 	}
 	fetch.V2UserSymlinkTargets["root/link"] = "/caller/mutation"
 	if direct.V2UserSymlinkTargets["root/link"] != target {
@@ -1947,14 +1985,66 @@ func TestCloudRestoreDrillForwardsClonedPrivateV2SymlinkEvidence(t *testing.T) {
 	for label, value := range map[string]any{
 		"fetch":        fetch,
 		"cloud result": CloudRestoreDrillResult{Fetch: fetch},
+		"cloud input":  CloudRestoreDrillInput{MigrationsDir: migrationsDir},
 	} {
 		raw, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if bytes.Contains(raw, []byte(target)) || bytes.Contains(raw, []byte("/caller/mutation")) || bytes.Contains(raw, []byte("/direct/mutation")) {
-			t.Fatalf("%s JSON exposed v2 symlink target evidence: %s", label, raw)
+		if bytes.Contains(raw, []byte(target)) || bytes.Contains(raw, []byte("/caller/mutation")) || bytes.Contains(raw, []byte("/direct/mutation")) || bytes.Contains(raw, []byte(migrationsDir)) {
+			t.Fatalf("%s JSON exposed private restore inputs: %s", label, raw)
 		}
+	}
+}
+
+func TestCloudRestoreDrillRejectsMatchingHeadWithWrongHistory(t *testing.T) {
+	fixture := newDirectArchiveCloudFixture(t)
+	fake := newFakeDirectBorg(t)
+	backend := BorgSnapshotBackend{Runner: BorgCommandRunner{Config: fixture.cfg, Exec: fake.exec, StreamExec: fake.streamExec, DisableRemoteLock: true}}
+	ctx := t.Context()
+	request := directArchiveV2Request(fixture)
+	archived, err := backend.ArchiveCanonicalRoots(ctx, DirectArchiveInput{Config: fixture.cfg, RequestV2: &request})
+	if err != nil || !archived.Committed {
+		t.Fatalf("create synthetic archive: %v", err)
+	}
+	staging := filepath.Join(t.TempDir(), "strict-fetch")
+	fetched, err := backend.Fetch(ctx, SnapshotFetchInput{Config: fixture.cfg, NodeID: "loom-main", Ref: archived.Archive, To: staging})
+	if err != nil || fetched.Status != SnapshotStatusSucceeded {
+		t.Fatalf("fetch synthetic archive: %v", err)
+	}
+	authority := &cloudRestoreAuthorityStub{}
+	migrationsDir := cloudRestoreMigrations(t)
+	const wrongLedger = `[[[2,61,true],[1,0,true]],1,1,0,0]`
+	input := CloudRestoreDrillInput{
+		TargetDatabase: "loom_restore_drill_wrong_history", ActiveDatabase: "loom_main", MigrationsDir: migrationsDir,
+		RestoreAuthority: authority,
+		Runner:           func(context.Context, string, []string, io.Reader) ([]byte, error) { return []byte(wrongLedger), nil },
+		ProvenanceRestore: func(context.Context, backup.DirectArchiveRecoveryStepInput) (backup.DirectArchiveRecoveryStepResult, error) {
+			t.Fatal("incomplete Core restore reached Provenance verification")
+			return backup.DirectArchiveRecoveryStepResult{}, nil
+		},
+	}
+	direct, err := backup.RunDirectArchiveRestoreDrill(ctx, directArchiveRestoreDrillInput(fetched, input, staging))
+	if err == nil || direct.Status != "partial" || direct.OperationalRecovery.Summary != nil {
+		t.Fatalf("wrong history reached strict success: status=%q err=%v", direct.Status, err)
+	}
+	if len(authority.restores) != 1 || len(authority.drops) != 1 || authority.drops[0].Database != input.TargetDatabase {
+		t.Fatalf("expected cleanup of the one disposable Core target, got %d restores and %d drops", len(authority.restores), len(authority.drops))
+	}
+	receipt, typedErr := restoreFailureEvidence(fetched, direct, input, time.Now(), err)
+	if typedErr.Code != "backup.restore_core_ledger_unverified" || receipt.CleanupStatus != "succeeded" {
+		t.Fatalf("restore failure evidence lost ledger refusal or cleanup: code=%s cleanup=%s", typedErr.Code, receipt.CleanupStatus)
+	}
+	raw, err := json.Marshal(receipt)
+	if err != nil || bytes.Contains(raw, []byte(wrongLedger)) || bytes.Contains(raw, []byte(migrationsDir)) {
+		t.Fatal("failure receipt exposed verification inputs")
+	}
+	if _, err := backup.MigrationEvidenceFromDirectArchiveRestore(fake.repositoryID, direct, time.Now()); err == nil {
+		t.Fatal("incomplete migration history minted strict migration evidence")
+	}
+	result := CloudRestoreDrillResult{Status: SnapshotStatusFailed, Fetch: fetched, DirectResult: &direct}
+	if proof := SummarizeRestoreProof(result, archived.Archive); proof.Status == RestoreProofRestored {
+		t.Fatal("incomplete migration history minted restore proof")
 	}
 }
 
@@ -2571,6 +2661,14 @@ func createDirectOperationalPackage(t *testing.T) (backupstrategy.OperationalPac
 
 func createDirectOperationalPackageAt(t *testing.T, packages, id string) (backupstrategy.OperationalPackageCreateResult, int64) {
 	t.Helper()
+	const schemaHead int64 = 61
+	return createDirectOperationalPackageWithDump(t, packages, id, schemaHead, func(_ context.Context, destination string) error {
+		return os.WriteFile(destination, []byte("PGDMP\x01disposable"), 0o600)
+	}), schemaHead
+}
+
+func createDirectOperationalPackageWithDump(t *testing.T, packages, id string, schemaHead int64, dump func(context.Context, string) error, knowledge ...func(context.Context, string) error) backupstrategy.OperationalPackageCreateResult {
+	t.Helper()
 	root := t.TempDir()
 	sources := filepath.Join(root, "sources")
 	if err := os.MkdirAll(packages, 0o700); err != nil {
@@ -2586,7 +2684,6 @@ func createDirectOperationalPackageAt(t *testing.T, packages, id string) (backup
 		}
 		return path
 	}
-	schemaHead := int64(61)
 	migration, err := json.Marshal(backupstrategy.OperationalMigrationState{
 		Schema: backupstrategy.OperationalMigrationStateSchema, CurrentVersion: schemaHead,
 		LatestVersion: schemaHead, Status: "ok",
@@ -2596,9 +2693,7 @@ func createDirectOperationalPackageAt(t *testing.T, packages, id string) (backup
 	}
 	input := backupstrategy.OperationalPackageCreateInput{
 		PackagesRoot: packages, PackageID: id, CreatedAt: time.Date(2026, 8, 29, 8, 0, 0, 0, time.UTC), SchemaHead: schemaHead,
-		PostgresDump: func(_ context.Context, destination string) error {
-			return os.WriteFile(destination, []byte("PGDMP\x01disposable"), 0o600)
-		},
+		PostgresDump:   dump,
 		ServiceConfig:  write("service.env", "LOOM_ENV=test\n"),
 		InstallConfig:  write("install.json", `{"profile":"test"}`),
 		ReleaseConfig:  write("release.json", `{"release":"test"}`),
@@ -2606,11 +2701,14 @@ func createDirectOperationalPackageAt(t *testing.T, packages, id string) (backup
 		UpdateState:    write("update.json", `{"status":"idle"}`),
 		Health:         write("health.json", `{"status":"ok"}`),
 	}
+	if len(knowledge) > 0 {
+		input.KnowledgeDump = knowledge[0]
+	}
 	result, err := backupstrategy.CreateOperationalPackage(context.Background(), input)
 	if err != nil {
 		t.Fatalf("CreateOperationalPackage returned error: %v", err)
 	}
-	return result, schemaHead
+	return result
 }
 
 type fakeDirectBorg struct {

@@ -10,7 +10,75 @@ import (
 
 	"loom.local/loom/internal/backupstrategy"
 	"loom.local/loom/internal/boxregistry"
+	"loom.local/loom/internal/filesystemmeta"
 )
+
+func TestBoxCoverageUnusedRuntimeStateIsNotBackupEvidence(t *testing.T) {
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "boxes")
+	root := filepath.Join(dir, "work")
+	for _, path := range []string{parent, filepath.Join(root, ".loom")} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := boxregistry.Box{ID: "box_example", RootRef: "box:box_example", Node: "main", Available: true,
+		RootPath: root, StateRoot: filepath.Join(parent, "box_example")}
+	now := time.Now().UTC().Add(time.Second)
+	opts := Options{Mode: ModeMainBacked, DataDir: dir, Boxes: boxregistry.Catalog{Boxes: []boxregistry.Box{b}}}
+	check := func(local, remote string) {
+		t.Helper()
+		rows := boxCoverageEntries(context.Background(), opts, now)
+		if len(rows) != 4 || rows[2].Status != local || rows[3].Status != remote {
+			t.Fatalf("want state %s/%s; got %+v", local, remote, rows)
+		}
+		for _, row := range rows[2:] {
+			if row.Status == StatusUnknown && (!row.Critical || contractFromEntry(row).ContractStatus == "satisfied" || row.EvidenceCapturedAt != nil) {
+				t.Fatal("empty state reported as recovered")
+			}
+		}
+	}
+	check(StatusMissing, StatusMissing)
+	source := CloudRootEvidence{Name: b.ID + "_source", NodeID: b.Node, SnapshotAt: now,
+		PathSHA256: CloudRootPathSHA256(root), ManifestSHA256: strings.Repeat("a", 64)}
+	opts.CloudRoots = []CloudRootEvidence{source}
+	meta, err := filesystemmeta.DetectPath(parent, filesystemmeta.DetectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.SourceCreatedAt != nil && meta.SourceModifiedAt != nil && meta.SourceCreatedAt.Equal(*meta.SourceModifiedAt) {
+		check(StatusUnknown, StatusUnknown)
+	} else {
+		check(StatusMissing, StatusMissing)
+	}
+	if _, err := os.Lstat(b.StateRoot); !os.IsNotExist(err) {
+		t.Fatal("read-only coverage created runtime state")
+	}
+	state := source
+	state.Name, state.PathSHA256 = b.ID+"_state", CloudRootPathSHA256(b.StateRoot)
+	opts.CloudRoots = []CloudRootEvidence{source, state}
+	check(StatusMissing, StatusCovered)
+	opts.CloudRoots = []CloudRootEvidence{source}
+	legacy := filepath.Join(root, ".loom", "state")
+	if err := os.Mkdir(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(StatusMissing, StatusMissing)
+	if err := os.Remove(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(b.StateRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(StatusCovered, StatusMissing)
+	if err := os.Remove(b.StateRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(parent, now, now); err != nil {
+		t.Fatal(err)
+	}
+	check(StatusMissing, StatusMissing)
+}
 
 func TestBoxCoverageMissingActivationIsNotProtected(t *testing.T) {
 	catalog := boxregistry.Catalog{Boxes: []boxregistry.Box{

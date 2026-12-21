@@ -156,14 +156,6 @@ func TestJobScopedReferencesStopBeforePayloadAndMutations(t *testing.T) {
 		func(s Service) error { _, e := s.ListJobLogs(ctx, "other"); return e },
 		func(s Service) error { _, e := s.ListJobOutputs(ctx, "other"); return e },
 		func(s Service) error {
-			_, e := s.RetryJob(ctx, requestctx.Context{}, RetryJobInput{JobRef: "other"})
-			return e
-		},
-		func(s Service) error {
-			_, e := s.CancelJob(ctx, requestctx.Context{}, CancelJobInput{JobRef: "other"})
-			return e
-		},
-		func(s Service) error {
 			_, e := s.AcknowledgeJobAttention(ctx, requestctx.Context{}, JobAttentionInput{JobRef: "other"})
 			return e
 		},
@@ -180,28 +172,6 @@ func TestJobScopedReferencesStopBeforePayloadAndMutations(t *testing.T) {
 		}}}
 		if err := read(s); !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("cross-Box ref: %v", err)
-		}
-	}
-}
-
-func TestJobBoxOwnerSurvivesDetachedRouting(t *testing.T) {
-	for _, ctx := range []context.Context{t.Context(), selectedBox(t, "box_company"), selectedBox(t, "box_personal")} {
-		store, s := newOverviewTestService(t)
-		store.queries = []overviewTestQuery{{columns: 1, rows: [][]driver.Value{{"box_company"}}, check: func(query string, args []driver.NamedValue) {
-			if !strings.Contains(query, "routing.capability_calls") || args[0].Value != "call" {
-				t.Fatalf("not retained routing metadata: %s %v", query, args)
-			}
-		}}}
-		metadata, err := bindJobBoxMetadata(ctx, s.DB, "", "call", json.RawMessage(`{"routing":{"capability_call_id":"call"}}`))
-		selection, bound := boxregistry.FromContext(ctx)
-		if bound && selection.Contains("box_personal") {
-			if err == nil {
-				t.Fatal("current UI selection overrode retained routing owner")
-			}
-			continue
-		}
-		if err != nil || !strings.Contains(string(metadata), `"home_box_id":"box_company"`) || !strings.Contains(string(metadata), `"capability_call_id":"call"`) {
-			t.Fatalf("detached job lost ownership/metadata: %s %v", metadata, err)
 		}
 	}
 }

@@ -10,14 +10,26 @@ import (
 )
 
 func Load(root ResolvedRoot) (*Pack, error) {
-	manifestPath, err := secureJoin(root.Path, "manifest.yaml")
+	manifest, err := loadManifest(root)
 	if err != nil {
 		return nil, err
 	}
+	return loadCatalogue(root, manifest)
+}
+
+func loadManifest(root ResolvedRoot) (Manifest, error) {
+	manifestPath, err := secureJoin(root.Path, "manifest.yaml")
+	if err != nil {
+		return Manifest{}, err
+	}
 	var manifest Manifest
 	if err := decodeYAMLFile(manifestPath, &manifest); err != nil {
-		return nil, fmt.Errorf("load pack manifest: %w", err)
+		return Manifest{}, fmt.Errorf("load pack manifest: %w", err)
 	}
+	return manifest, nil
+}
+
+func loadCatalogue(root ResolvedRoot, manifest Manifest) (*Pack, error) {
 	if strings.TrimSpace(manifest.Catalogue) == "" {
 		return nil, fmt.Errorf("pack manifest catalogue path is required")
 	}

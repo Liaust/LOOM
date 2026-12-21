@@ -162,7 +162,7 @@ func TestProjectConnectorRegistrationStatuses(t *testing.T) {
 func TestProjectRegistrationMetadataPreservesContractState(t *testing.T) {
 	input := validRegisterProjectContractInput()
 	input.Project.Status = "draft"
-	existing := json.RawMessage(`{"keep":"value"}`)
+	existing := json.RawMessage(`{"keep":"value","v0_3_project_contract":{"contract_status":"paused"}}`)
 
 	raw, err := projectRegistrationMetadata(existing, input)
 	if err != nil {
@@ -179,8 +179,8 @@ func TestProjectRegistrationMetadataPreservesContractState(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing v0_3_project_contract metadata: %#v", metadata)
 	}
-	if registration["contract_status"] != "draft" {
-		t.Fatalf("contract_status = %#v, want draft", registration["contract_status"])
+	if registration["contract_status"] != "paused" {
+		t.Fatalf("contract_status = %#v, want prior paused", registration["contract_status"])
 	}
 	if registration["last_contract_hash"] != input.ContractHash {
 		t.Fatalf("last_contract_hash = %#v, want %s", registration["last_contract_hash"], input.ContractHash)
@@ -190,21 +190,21 @@ func TestProjectRegistrationMetadataPreservesContractState(t *testing.T) {
 	}
 }
 
-func TestProjectWorkStateMetadataReplay(t *testing.T) {
+func TestRetiredWorkStateRegistrationPreservesExistingMetadata(t *testing.T) {
 	input := validRegisterProjectContractInput()
 	input.Project.Status = "active"
-	metadata := json.RawMessage(`{"keep":"value"}`)
+	metadata := json.RawMessage(`{"keep":"value","work_state":"passive"}`)
 	for _, state := range []string{"", "passive", "passive", "working", "working", ""} {
 		input.Project.WorkState = state
 		before := Project{Slug: input.Project.Slug, Name: input.Project.Name, Description: input.Project.Description, Status: "active", Metadata: metadata}
 		previous := ProjectWorkState(metadata)
 		keys := changedProjectKeys(before, "", input)
-		if (len(keys) != 0) != (previous != state) || (len(keys) != 0 && keys[0] != "project.work_state") {
+		if len(keys) != 0 {
 			t.Fatalf("metadata-only change keys: %v", keys)
 		}
 		var err error
 		metadata, err = projectRegistrationMetadata(metadata, input)
-		if err != nil || ProjectWorkState(metadata) != state {
+		if err != nil || ProjectWorkState(metadata) != previous {
 			t.Fatalf("metadata=%s err=%v", metadata, err)
 		}
 		var fields map[string]any
@@ -212,14 +212,14 @@ func TestProjectWorkStateMetadataReplay(t *testing.T) {
 			t.Fatal("unrelated metadata changed", fields, err)
 		}
 		_, explicit := fields["work_state"]
-		if explicit != (state != "") || projectStatusFromContract(input.Project.Status) != "active" {
+		if !explicit || projectStatusFromContract(input.Project.Status) != "active" {
 			t.Fatal("injected default or lifecycle change", fields)
 		}
 	}
 	for _, state := range []string{"paused", "archived", "PASSIVE", " passive "} {
 		input.Project.WorkState = state
-		if _, err := normalizeRegisterProjectContractInput(input); err == nil || !strings.Contains(err.Error(), "project.work_state must be working or passive") {
-			t.Fatalf("invalid classification %q: %v", state, err)
+		if _, err := normalizeRegisterProjectContractInput(input); err != nil {
+			t.Fatalf("legacy classification must be ignored %q: %v", state, err)
 		}
 	}
 }

@@ -25,7 +25,7 @@ func TestNotesPipelineRetryPreservesBackendError(t *testing.T) {
 		}})
 	})
 	defer stop()
-	out, _, err := executeRootCommand("--json", "--socket", socket, "notes", "pipelines", "retry", "pipeline", "--stage", "embedding", "--yes")
+	out, _, err := executeOwnerCommand(ownerTestRoot(newNotesCommand), "--json", "--socket", socket, "notes", "pipelines", "retry", "pipeline", "--stage", "embedding", "--yes")
 	var got response.ErrorEnvelope
 	if err == nil || json.Unmarshal([]byte(out), &got) != nil || got.Error.Code != "knowledge.notes_pipeline_retry_failed" || got.Error.CorrelationID != "retry-correlation" {
 		t.Fatalf("lost typed backend failure: %s %v", out, err)

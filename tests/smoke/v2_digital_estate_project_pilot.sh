@@ -942,26 +942,6 @@ prepare_phase() {
   ' "$STATE_ROOT/multi-repo-status.json" >/dev/null || fail 'multi-repository membership or dirty state was not preserved'
   pass 'LOOM canonical registration, idempotent identity, membership, and Git posture passed'
 
-  log 'extracting only bounded repository provenance from the accepted projects'
-  loom provenance repo sync digital-estate-single \
-    --idempotency-key digital-estate-single-provenance >"$STATE_ROOT/single-provenance-sync.json"
-  loom provenance repo sync digital-estate-multi \
-    --idempotency-key digital-estate-multi-provenance >"$STATE_ROOT/multi-provenance-sync.json"
-  jq -e '.ok == true and .data.receipt.project_id == "project_01ARZ3NDEKTSV4RRFFQ69G6AAA" and (.data.receipt.repositories | length) == 1' \
-    "$STATE_ROOT/single-provenance-sync.json" >/dev/null || fail 'single-project provenance sync was not bounded to one member'
-  jq -e '.ok == true and .data.receipt.project_id == "project_01ARZ3NDEKTSV4RRFFQ69G6AAC" and (.data.receipt.repositories | length) == 2' \
-    "$STATE_ROOT/multi-provenance-sync.json" >/dev/null || fail 'multi-project provenance sync was not bounded to two members'
-  loom provenance repo get repo_01ARZ3NDEKTSV4RRFFQ69G6AAB >"$STATE_ROOT/single-provenance-get.json"
-  jq -e '
-    .ok == true and .data.repository_id == "repo_01ARZ3NDEKTSV4RRFFQ69G6AAB" and
-    .data.owning_project.project_id == "project_01ARZ3NDEKTSV4RRFFQ69G6AAA" and
-    .data.tracking_status == "valid" and (.data.accepted_context | length) == 0
-  ' "$STATE_ROOT/single-provenance-get.json" >/dev/null || fail 'bounded provenance projection overclaimed accepted context or changed identity'
-  loom provenance repo list --project digital-estate-multi --limit 2 >"$STATE_ROOT/multi-provenance-list.json"
-  jq -e '.ok == true and .data.returned == 2 and (.data.items | length) == 2 and .data.truncated == false' \
-    "$STATE_ROOT/multi-provenance-list.json" >/dev/null || fail 'bounded multi-project provenance listing failed'
-  pass 'bounded project/repository provenance extraction and exact reads passed'
-
   log 'proving backup coverage and isolated fetch/restore before ORCA registration'
   LOOM_DIGITAL_ESTATE_PILOT_ROOT="$STATE_ROOT" \
     go test -count=1 -run '^TestDigitalEstateProjectPilotBackupFetchRestore$' ./internal/cloudstorage

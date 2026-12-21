@@ -1,21 +1,26 @@
 ---
 name: agent-browser
-description: Browse and test websites using Main's local Chromium CLI. Use for CLI-only harnesses such as Codex, or an explicit fallback for a native Hermes browser limitation/failure. Native Hermes normally uses browser_exec. Not for inspecting the operator's existing Mac browser tabs.
+description: Browse and test websites in a task-owned Main Chromium CLI session. Use in CLI-only harnesses or as an explicit fallback for a native Hermes browser limitation. Select existing desktop tabs through their native desktop tools.
 ---
 
 # Main Browser
 
-Full Chromium runs headlessly on Main: it renders JavaScript and images and
-can take screenshots, but does not open a window on the operator's Mac. Its sessions
-do not inherit Safari/Chrome logins. Mac browser handoff remains separate.
+An independent CLI session starts headless on Main. Chromium renders
+JavaScript and images and can take screenshots. The session has its own browser
+state. Mac browser handoff uses the existing Mac connector.
 
-Codex sessions on Main use the installed `agent-browser` CLI directly, including
-named assistants and general coding agents. Native Hermes uses `browser_exec`
-by default. In Hermes, use this CLI only for a concrete native-browser
-limitation/failure or an explicitly requested CLI workflow, and state why you
-are switching. Do not use both interfaces by default or bypass authentication,
-permission or site restrictions. Choose a separate task session: the interfaces
-do not share tabs or logins. Native Hermes tool names are not Codex tools.
+In Codex, use the harness's native browser and desktop tools when exposed for
+the selected surface. CLI-only harnesses on Main can use `agent-browser` in a
+separate owned session. In Hermes, `computer_use` owns the existing Bot Desktop
+browser and `browser_exec` owns ordinary browsing outside Bot Desktop. Use this
+CLI only as an explicit fallback for a concrete native limitation or a requested
+CLI workflow. State the reason for switching.
+
+Keep the requested device and profile. Preserve human takeover, authentication
+and site restrictions. A separate CLI session starts with its own tabs and
+logins. Attach to a Bot Desktop browser only after Operator explicitly selects
+shared debugging mode. Never restart its browser with debug flags or copy its
+profile or cookies. Use the existing Mac connector for Operator's Mac tabs.
 
 ## CLI Workflow
 

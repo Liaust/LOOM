@@ -29,6 +29,7 @@ func ParseProjectDeclaration(raw []byte) (ProjectDeclaration, error) {
 	if invalidProjectWorkState(raw, d.Project.WorkState) {
 		return d, fmt.Errorf("project.work_state must be working or passive; omit the field for legacy working selection")
 	}
+
 	if code == "declaration.knowledge_policy" {
 		for _, key := range declarationKeys(d.Resources) {
 			if source := d.Resources[key].Knowledge; source != nil {
@@ -915,9 +916,7 @@ func cloneDeclarationCompilation(c *DeclarationCompilation) *DeclarationCompilat
 
 func declarationPlanActions(c *DeclarationCompilation) ([]PlanAction, []PlanUnsupportedFeature) {
 	actions := []PlanAction{{Action: "would_register_project", Status: "ready", TargetKind: "project", TargetRef: c.Document.Project.ID, Description: "Register the preserved declaration through the existing project registration path."}}
-	if c.Document.Project.WorkState != "" {
-		actions[0].Description += " Record project.work_state=" + c.Document.Project.WorkState + " as metadata only; runtime status and owners are unchanged."
-	}
+
 	unsupported := []PlanUnsupportedFeature{}
 	for _, key := range declarationKeys(c.Document.Resources) {
 		r := c.Document.Resources[key]
@@ -926,12 +925,8 @@ func declarationPlanActions(c *DeclarationCompilation) ([]PlanAction, []PlanUnsu
 		case DeclarationAgent:
 			action = "would_reconcile_agent"
 			reason = "Reconcile this project's optional native Hermes profile, preserving its memory/history and refusing configuration drift."
-		case DeclarationHermesSchedule:
-			action = "would_reconcile_hermes_schedule"
-			reason = "Reconcile only this project-owned native Hermes timer; default paused."
-		case DeclarationSchedule:
-			action = "would_reconcile_schedule"
-			reason = "Reconcile this project's native schedule; omitted status defaults disabled."
+		case DeclarationHermesSchedule, DeclarationSchedule:
+			continue
 		case DeclarationRepository:
 			action = "would_register_repository"
 			reason = "Explicit repository membership awaits the declaration apply adapter."

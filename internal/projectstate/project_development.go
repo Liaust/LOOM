@@ -401,14 +401,21 @@ func (r *projectDevelopmentReader) summarize(raw []byte, doc *ProjectDevelopment
 		r.malformed(doc, "summary_metadata_malformed")
 		return
 	}
+	boundedSummary := func(key, value string) string {
+		excerpt := projectDevelopmentExcerpt(value)
+		if len(excerpt) < len(value) {
+			r.state.TruncatedFields = append(r.state.TruncatedFields, key)
+		}
+		return excerpt
+	}
 	summary := func(key string, headings ...string) string {
-		return projectDevelopmentExcerpt(firstDevelopmentStateValue(projectMarkdownSection(body, headings...), projectMetadataValue(fields, key)))
+		return boundedSummary(key, firstDevelopmentStateValue(projectMarkdownSection(body, headings...), projectMetadataValue(fields, key)))
 	}
 	switch doc.Path {
 	case ".project/OVERVIEW.md", ".project/PROJECT.md":
 		r.state.Purpose = summary("purpose", "purpose", "overview", "purpose and scope", "project purpose")
 		if r.state.Purpose == "" {
-			r.state.Purpose = projectDevelopmentExcerpt(projectMarkdownIntroduction(body))
+			r.state.Purpose = boundedSummary("purpose", projectMarkdownIntroduction(body))
 		}
 	case ".project/STATE.md":
 		r.state.CurrentFocus = summary("current_focus", "current focus", "active focus", "focus", "current work")

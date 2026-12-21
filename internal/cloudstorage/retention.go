@@ -65,13 +65,14 @@ type SnapshotRetentionPolicy struct {
 }
 
 type SnapshotRetentionArchive struct {
-	Archive        string    `json:"archive"`
-	Ref            string    `json:"ref,omitempty"`
-	NodeID         string    `json:"node_id,omitempty"`
-	ArchiveClass   string    `json:"archive_class"`
-	CreatedAt      time.Time `json:"created_at"`
-	ManifestSHA256 string    `json:"manifest_sha256,omitempty"`
-	Authenticated  bool      `json:"authenticated"`
+	RecoveryProfile string    `json:"recovery_profile,omitempty"`
+	Archive         string    `json:"archive"`
+	Ref             string    `json:"ref,omitempty"`
+	NodeID          string    `json:"node_id,omitempty"`
+	ArchiveClass    string    `json:"archive_class"`
+	CreatedAt       time.Time `json:"created_at"`
+	ManifestSHA256  string    `json:"manifest_sha256,omitempty"`
+	Authenticated   bool      `json:"authenticated"`
 }
 
 type SnapshotRetentionPlan struct {
@@ -408,6 +409,7 @@ func PlanGFSRetention(nodeID, repository, repositoryID string, inventory []Snaps
 	policy := defaultGFSRetentionPolicy()
 	inventory = append([]SnapshotRetentionArchive(nil), inventory...)
 	seen := make(map[string]struct{}, len(inventory))
+	var latestCore SnapshotRetentionArchive
 	for index := range inventory {
 		item := &inventory[index]
 		item.Archive = strings.TrimSpace(item.Archive)
@@ -425,6 +427,13 @@ func PlanGFSRetention(nodeID, repository, repositoryID string, inventory []Snaps
 		if item.Authenticated && item.ManifestSHA256 == "" {
 			return SnapshotRetentionPlan{}, fmt.Errorf("authenticated archive %q lacks manifest identity", item.Archive)
 		}
+		if item.Authenticated && !backupstrategy.ValidArchiveRecoveryProfile(item.RecoveryProfile, item.Ref) {
+			return SnapshotRetentionPlan{}, fmt.Errorf("authenticated archive %q has an invalid recovery profile", item.Archive)
+		}
+		if item.Authenticated && item.RecoveryProfile == backupstrategy.RecoveryProfileCoreOnly && item.ArchiveClass == backupstrategy.DirectArchiveClassUserData && item.NodeID == nodeID &&
+			(item.CreatedAt.After(latestCore.CreatedAt) || item.CreatedAt.Equal(latestCore.CreatedAt) && item.Archive > latestCore.Archive) {
+			latestCore = *item
+		}
 	}
 	sort.Slice(inventory, func(i, j int) bool { return inventory[i].Archive < inventory[j].Archive })
 	inventoryDigest, err := snapshotRetentionInventoryDigest(repositoryID, inventory)
@@ -441,9 +450,23 @@ func PlanGFSRetention(nodeID, repository, repositoryID string, inventory []Snaps
 		Remove: []SnapshotRetentionDecision{}, Ignored: []SnapshotRetentionDecision{},
 	}
 
+	if latestCore.Archive != "" {
+		plan.ArchiveGlob = directArchiveCoreRetentionGlob(nodeID)
+		switch {
+		case strings.HasPrefix(latestCore.Ref, backupstrategy.DirectArchiveCategoryCoreRefPrefix):
+			plan.ArchiveGlob = directArchiveCategoryCoreRetentionGlob(nodeID)
+		case backupstrategy.IsFilesystemArchive(latestCore.Ref):
+			plan.ArchiveGlob = directArchiveFilesystemRetentionGlob(nodeID)
+		}
+	}
+	activePrefix := strings.TrimSuffix(plan.ArchiveGlob, "*")
 	eligible := make([]SnapshotRetentionArchive, 0, len(inventory))
 	for _, item := range inventory {
 		switch {
+		case item.Authenticated && item.ArchiveClass == backupstrategy.DirectArchiveClassUserData && item.NodeID == nodeID && latestCore.Archive != "" && item.RecoveryProfile == "":
+			plan.Kept = append(plan.Kept, retentionDecisionFromArchive(item, RetentionActionKeep, "protected paired recovery history during Core-only rotation"))
+		case item.Authenticated && item.ArchiveClass == backupstrategy.DirectArchiveClassUserData && item.NodeID == nodeID && latestCore.Archive != "" && !strings.HasPrefix(item.Archive, activePrefix):
+			plan.Kept = append(plan.Kept, retentionDecisionFromArchive(item, RetentionActionKeep, "protected Core-only history for the other root selection"))
 		case item.Authenticated && item.ArchiveClass == backupstrategy.DirectArchiveClassUserData && item.NodeID == nodeID:
 			eligible = append(eligible, item)
 		case item.Authenticated && (item.ArchiveClass == backupstrategy.DirectArchiveClassAcceptance || item.ArchiveClass == backupstrategy.DirectArchiveClassMilestone):
@@ -485,18 +508,32 @@ func PlanGFSRetention(nodeID, repository, repositoryID string, inventory []Snaps
 	return plan, nil
 }
 
+// Borg applies each period to the newest archive in each bucket and
+// counts only new selections toward that period's limit.
 func selectRetentionBuckets(inventory []SnapshotRetentionArchive, limit int, bucket func(time.Time) string, label string, reasons map[string][]string) {
-	seen := make(map[string]struct{}, limit)
+	selected := 0
+	last := ""
 	for _, item := range inventory {
 		key := bucket(item.CreatedAt)
-		if _, exists := seen[key]; exists {
+		if key == last {
 			continue
 		}
-		if len(seen) >= limit {
+		last = key
+		if len(reasons[item.Archive]) != 0 {
 			continue
 		}
-		seen[key] = struct{}{}
-		reasons[item.Archive] = append(reasons[item.Archive], label+":"+key)
+		reasons[item.Archive] = []string{label + ":" + key}
+		selected++
+		if selected == limit {
+			return
+		}
+	}
+	// Borg 1.4 keeps the oldest point when a rule cannot reach its count.
+	if len(inventory) != 0 {
+		oldest := inventory[len(inventory)-1]
+		if len(reasons[oldest.Archive]) == 0 {
+			reasons[oldest.Archive] = []string{label + ":oldest"}
+		}
 	}
 }
 
@@ -754,7 +791,7 @@ func applyBorgSnapshotRetentionLocked(ctx context.Context, runner BorgCommandRun
 		"--glob-archives", plan.ArchiveGlob,
 	}
 	result.Prune.Command = strings.Join(args, " ")
-	out, pruneErr := runner.Run(ctx, BorgCommand{Args: args})
+	out, pruneErr := runner.Run(ctx, BorgCommand{Args: args, utc: true})
 	result.Prune.Output = strings.TrimSpace(string(out))
 	if pruneErr != nil {
 		result.Status = RetentionStatusPartial
@@ -815,7 +852,8 @@ func validateSnapshotRetentionPlan(plan SnapshotRetentionPlan) error {
 	if plan.Schema != SnapshotRetentionPlanSchema || plan.Status != RetentionStatusPlanned || plan.Backend != SnapshotBackendBorg || plan.Policy != defaultGFSRetentionPolicy() || plan.RepositoryCheck != SnapshotStatusSucceeded {
 		return fmt.Errorf("unsupported or incomplete Borg retention plan")
 	}
-	if plan.Repository == "" || plan.RepositoryID == "" || plan.InventoryDigest == "" || plan.PlanDigest == "" || plan.ArchiveGlob != directArchiveRetentionGlob(plan.NodeID) {
+	if plan.Repository == "" || plan.RepositoryID == "" || plan.InventoryDigest == "" || plan.PlanDigest == "" || (plan.ArchiveGlob != directArchiveRetentionGlob(plan.NodeID) && plan.ArchiveGlob != directArchiveCoreRetentionGlob(plan.NodeID) &&
+		plan.ArchiveGlob != directArchiveCategoryCoreRetentionGlob(plan.NodeID) && plan.ArchiveGlob != directArchiveFilesystemRetentionGlob(plan.NodeID)) {
 		return fmt.Errorf("Borg retention plan identity is incomplete")
 	}
 	inventoryDigest, err := snapshotRetentionInventoryDigest(plan.RepositoryID, plan.Inventory)
@@ -869,9 +907,15 @@ func borgRepositoryIdentity(ctx context.Context, runner BorgCommandRunner) (stri
 }
 
 func borgRetentionInventory(ctx context.Context, runner BorgCommandRunner, cfg Config) ([]SnapshotRetentionArchive, error) {
-	archives, err := listBorgArchives(ctx, runner)
+	// Borg 1.4 emits zone-less list timestamps and applies native prune in
+	// local calendar time. Use UTC for both, matching the bound GFS plan.
+	raw, err := runner.Run(ctx, BorgCommand{Args: []string{"list", "--json"}, utc: true})
 	if err != nil {
 		return nil, err
+	}
+	archives := parseBorgArchiveList(raw)
+	if archives == nil {
+		return nil, fmt.Errorf("invalid Borg retention inventory JSON")
 	}
 	result := make([]SnapshotRetentionArchive, 0, len(archives))
 	for _, archive := range archives {
@@ -880,21 +924,35 @@ func borgRetentionInventory(ctx context.Context, runner BorgCommandRunner, cfg C
 		case isDirectPendingBorgArchive(archive.Name):
 			item.ArchiveClass = "pending"
 		case isDirectCanonicalBorgArchive(archive.Name):
-			prepared, verifyErr := readAndVerifyDirectArchive(ctx, runner, cfg, archive.Name)
-			if verifyErr != nil {
-				return nil, fmt.Errorf("authenticate direct archive %q for retention inventory: %w", archive.Name, verifyErr)
+			prepared, err := readAuthenticatedDirectArchiveManifest(ctx, runner, cfg, archive.Name)
+			if err == nil {
+				if prepared.ManifestV2 == nil {
+					err = verifyLegacyDirectArchive(ctx, runner, archive.Name, prepared)
+				} else {
+					_, err = verifyDirectArchiveV2BeforeFetch(ctx, runner, archive.Name, prepared)
+				}
 			}
-			manifest := prepared.Manifest
-			if !archive.Time.Equal(manifest.CreatedAt) {
+			if err != nil {
+				return nil, fmt.Errorf("authenticate direct archive %q for retention inventory: %w", archive.Name, err)
+			}
+			createdAt := preparedDirectArchiveCreatedAt(prepared)
+			if !archive.Time.Equal(createdAt.Truncate(time.Second)) && !archive.Time.Equal(createdAt) {
 				return nil, fmt.Errorf("direct archive %q timestamp does not match its authenticated manifest", archive.Name)
 			}
-			item.Ref = manifest.ArchiveRef
-			item.NodeID = manifest.NodeID
-			item.ArchiveClass = manifest.ArchiveClass
+			if prepared.ManifestV2 == nil {
+				item.Ref = prepared.Manifest.ArchiveRef
+				item.NodeID = prepared.Manifest.NodeID
+				item.ArchiveClass = prepared.Manifest.ArchiveClass
+			} else {
+				item.Ref = prepared.ManifestV2.ArchiveRef
+				item.NodeID = prepared.ManifestV2.NodeID
+				item.ArchiveClass = prepared.ManifestV2.ArchiveClass
+				item.RecoveryProfile = prepared.ManifestV2.RecoveryProfile
+			}
 			if item.ArchiveClass == "" {
 				item.ArchiveClass = "legacy_unclassified"
 			}
-			item.CreatedAt = manifest.CreatedAt
+			item.CreatedAt = createdAt
 			item.ManifestSHA256 = prepared.ManifestSHA256
 			item.Authenticated = true
 		}
@@ -921,23 +979,45 @@ func directArchiveRetentionGlob(nodeID string) string {
 	return "__loom-direct-user-data-" + safeRemoteSegment(nodeID) + "-*"
 }
 
+func directArchiveCoreRetentionGlob(nodeID string) string {
+	return strings.TrimSuffix(directArchiveRetentionGlob(nodeID), "*") + backupstrategy.DirectArchiveCoreRefPrefix + "*"
+}
+
+func directArchiveCategoryCoreRetentionGlob(nodeID string) string {
+	return strings.TrimSuffix(directArchiveRetentionGlob(nodeID), "*") + backupstrategy.DirectArchiveCategoryCoreRefPrefix + "*"
+}
+
+func directArchiveFilesystemRetentionGlob(nodeID string) string {
+	return strings.TrimSuffix(directArchiveRetentionGlob(nodeID), "*") + backupstrategy.DirectArchiveFilesystemRefPrefix + "*"
+}
+
 func validateBorgPruneGlobInventory(plan SnapshotRetentionPlan, inventory []SnapshotRetentionArchive) error {
 	prefix := strings.TrimSuffix(plan.ArchiveGlob, "*")
-	eligible := make(map[string]struct{}, len(plan.Kept)+len(plan.Remove))
+	coreOnly := plan.ArchiveGlob != directArchiveRetentionGlob(plan.NodeID)
+	actions := make(map[string]string, len(plan.Kept)+len(plan.Remove))
 	for _, decision := range append(append([]SnapshotRetentionDecision(nil), plan.Kept...), plan.Remove...) {
 		if decision.ArchiveClass == backupstrategy.DirectArchiveClassUserData {
-			eligible[decision.Archive] = struct{}{}
+			actions[decision.Archive] = decision.Action
 		}
 	}
+	actionsBySecond := make(map[time.Time]string)
 	for _, item := range inventory {
 		if !strings.HasPrefix(item.Archive, prefix) {
 			continue
 		}
 		exactArchive := directBorgArchiveName(item.NodeID, item.Ref, item.ArchiveClass)
-		_, planned := eligible[item.Archive]
-		if !item.Authenticated || item.NodeID != plan.NodeID || item.ArchiveClass != backupstrategy.DirectArchiveClassUserData || item.Ref == "" || item.ManifestSHA256 == "" || item.Archive != exactArchive || !planned {
+		action, planned := actions[item.Archive]
+		if !item.Authenticated || item.NodeID != plan.NodeID || item.ArchiveClass != backupstrategy.DirectArchiveClassUserData || item.Ref == "" || item.ManifestSHA256 == "" || item.Archive != exactArchive || !planned ||
+			!backupstrategy.ValidArchiveRecoveryProfile(item.RecoveryProfile, item.Ref) || coreOnly != (item.RecoveryProfile == backupstrategy.RecoveryProfileCoreOnly) {
 			return fmt.Errorf("refuse Borg retention: prune glob %q matches archive %q outside the authenticated exact same-node user-data plan", plan.ArchiveGlob, item.Archive)
 		}
+		// Borg stores these archives at second precision. Equal-time entries
+		// may be ordered differently by Borg and the manifest-based plan.
+		second := item.CreatedAt.Truncate(time.Second)
+		if prior := actionsBySecond[second]; prior != "" && prior != action {
+			return fmt.Errorf("refuse Borg retention: keep and prune decisions share a Borg archive timestamp")
+		}
+		actionsBySecond[second] = action
 	}
 	return nil
 }

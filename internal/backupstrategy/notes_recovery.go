@@ -48,21 +48,23 @@ type NotesRecoveryDirectory struct {
 // Publication is minted by the root capture publisher after verified capture
 // and atomic publication. It contains identities, never note or secret contents.
 type NotesRecoveryPublication struct {
-	Reference        *NotesRecoveryOperationalReference `json:"operational_reference,omitempty"`
-	Schema           string                             `json:"schema"`
-	ID               string                             `json:"id"`
-	Root             string                             `json:"root"`
-	CapturedAt       time.Time                          `json:"captured_at"`
-	RecordedAt       time.Time                          `json:"recorded_at"`
-	PackageID        string                             `json:"package_id"`
-	ManifestSHA256   string                             `json:"manifest_sha256"`
-	CohortSHA256     string                             `json:"cohort_sha256"`
-	EnrollmentSHA256 string                             `json:"enrollment_sha256,omitempty"`
-	Identity         string                             `json:"filesystem_identity"`
-	AllocatedBytes   int64                              `json:"allocated_bytes"`
-	OwnerUID         uint64                             `json:"owner_uid"`
-	Files            []NotesRecoveryFile                `json:"files"`
-	Directories      []NotesRecoveryDirectory           `json:"directories"`
+	Reference         *NotesRecoveryOperationalReference `json:"operational_reference,omitempty"`
+	Schema            string                             `json:"schema"`
+	ID                string                             `json:"id"`
+	Root              string                             `json:"root"`
+	CapturedAt        time.Time                          `json:"captured_at"`
+	RecordedAt        time.Time                          `json:"recorded_at"`
+	PackageID         string                             `json:"package_id"`
+	ManifestSHA256    string                             `json:"manifest_sha256"`
+	ProtectionNight   string                             `json:"protection_night,omitempty"`
+	BackupOperationID string                             `json:"backup_operation_id,omitempty"`
+	CohortSHA256      string                             `json:"cohort_sha256"`
+	EnrollmentSHA256  string                             `json:"enrollment_sha256,omitempty"`
+	Identity          string                             `json:"filesystem_identity"`
+	AllocatedBytes    int64                              `json:"allocated_bytes"`
+	OwnerUID          uint64                             `json:"owner_uid"`
+	Files             []NotesRecoveryFile                `json:"files"`
+	Directories       []NotesRecoveryDirectory           `json:"directories"`
 }
 
 type NotesRecoveryProtection struct {
@@ -136,6 +138,8 @@ func InspectNotesRecoveryPublication(ctx context.Context, root, id string) (Note
 		EnrollmentSHA256        string    `json:"enrollment_inventory_sha256"`
 		RecoveryInventorySHA256 string    `json:"recovery_inventory_sha256"`
 		ReferenceSHA256         string    `json:"operational_reference_sha256"`
+		ProtectionNight         string    `json:"protection_night"`
+		BackupOperationID       string    `json:"backup_operation_id"`
 	}
 	cohortRaw, err := notesRecoveryReadJSON(filepath.Join(cohortRoot, "cohort.json"), 8<<20, &cohort)
 	if err != nil {
@@ -146,6 +150,10 @@ func InspectNotesRecoveryPublication(ctx context.Context, root, id string) (Note
 		return p, fmt.Errorf("incomplete or unsupported Notes capture receipt")
 	}
 	p.CapturedAt, p.PackageID, p.ManifestSHA256 = cohort.CapturedAt, cohort.PackageID, cohort.ManifestSHA256
+	p.ProtectionNight, p.BackupOperationID = cohort.ProtectionNight, cohort.BackupOperationID
+	if (p.ProtectionNight == "") != (p.BackupOperationID == "") {
+		return p, fmt.Errorf("incomplete Notes protection occurrence")
+	}
 	p.CohortSHA256, p.EnrollmentSHA256 = notesRecoveryHash(cohortRaw), cohort.EnrollmentSHA256
 	if p.EnrollmentSHA256 != "" && normalizeSHA256(p.EnrollmentSHA256) == "" {
 		return p, fmt.Errorf("invalid Notes enrollment hash")
@@ -265,6 +273,17 @@ func RecordNotesRecoveryPublication(ctx context.Context, root, id, records strin
 	p, err := InspectNotesRecoveryPublication(ctx, root, id)
 	if err != nil {
 		return p, err
+	}
+	if p.ProtectionNight != "" && !deep {
+		if previous, _, err := ReadNotesRecoveryPublication(records, id); err == nil {
+			// A replay of an immutable publication keeps the original receipt
+			// hash used by any existing offsite proof.
+			if previous.Root != p.Root || previous.Identity != p.Identity || previous.CohortSHA256 != p.CohortSHA256 ||
+				previous.ProtectionNight != p.ProtectionNight || previous.BackupOperationID != p.BackupOperationID {
+				return p, fmt.Errorf("nightly Notes capture differs from its existing publication")
+			}
+			return previous, nil
+		}
 	}
 	if p.Reference != nil {
 		if len(operationalRoot) != 1 {

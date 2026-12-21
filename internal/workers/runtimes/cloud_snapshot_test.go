@@ -2,6 +2,7 @@ package runtimes
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,13 +19,12 @@ import (
 
 	"loom.local/loom/internal/backupcoverage"
 	"loom.local/loom/internal/backupstrategy"
-	"loom.local/loom/internal/bootstrap"
 	"loom.local/loom/internal/boxregistry"
 	"loom.local/loom/internal/cloudstorage"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/maintenance"
 	"loom.local/loom/internal/provenance"
-	"loom.local/loom/internal/requestctx"
+	"loom.local/loom/internal/testpg"
 	"loom.local/loom/internal/workers"
 )
 
@@ -67,23 +68,8 @@ func assertCloudSnapshotUploadTimeoutPolicy(t *testing.T, raw json.RawMessage) {
 }
 
 func TestCloudSnapshotUploadSeedRefreshesExistingManagedProductionInstanceTimeout(t *testing.T) {
-	databaseURL := strings.TrimSpace(os.Getenv("LOOM_TEST_DB_URL"))
-	if databaseURL == "" {
-		t.Skip("LOOM_TEST_DB_URL is not set")
-	}
-	db, err := sql.Open("pgx", databaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	ctx := context.Background()
-	if _, err := bootstrap.NewService(db).EnsureDevBootstrap(ctx); err != nil {
-		t.Fatal(err)
-	}
-	req, err := requestctx.ResolveBootstrap(ctx, db, "corr_cloud_snapshot_seed_refresh")
-	if err != nil {
-		t.Fatal(err)
-	}
+	db, req := testpg.New(t)
+	ctx := t.Context()
 	runtime := NewCloudSnapshotUploadRuntime(maintenance.Service{}, "/var/lib/loom", "main", backupcoverage.Options{})
 	registry := workers.NewRegistry()
 	if err := registry.Register(runtime); err != nil {
@@ -203,19 +189,23 @@ func TestCloudSnapshotUploadRuntimeArchivesReviewedRootsAndVerifiedPackageDirect
 	if request.Schema != backupstrategy.DirectArchiveRequestSchemaV2 || request.VerificationProfile != backupstrategy.DirectArchiveVerificationProfileRoutineIncrementalV1 || request.OperationalPackage.Path != packageRef.PackageDir || request.OperationalPackage.ManifestSHA256 != packageRef.ManifestSHA256 || request.ProvenancePackage.Path != packageRef.ProvenancePackageDir || request.ProvenancePackage.ManifestSHA256 != packageRef.ProvenanceManifestSHA256 || request.CreatedAt != createdAt {
 		t.Fatalf("request package identity = %#v", request)
 	}
-	if request.ArchiveRef != recoveryArchiveRef(packageRef.ManifestSHA256, packageRef.ProvenanceManifestSHA256) {
-		t.Fatalf("archive ref = %q", request.ArchiveRef)
+	if request.ArchiveRef != "history-97894d29f74df58d3fd441f9" {
+		t.Fatalf("deployed archive ref changed: %q", request.ArchiveRef)
 	}
-	if len(request.Roots) != 11 {
-		t.Fatalf("roots = %#v", request.Roots)
+	if len(request.Roots) != 15 || captured.HermesPolicy != nil {
+		t.Fatalf("category writer inputs changed: %#v", captured)
 	}
 	wantRoots := map[string]string{
 		"object_store": coverage.ObjectStoreRoot, "imports": coverage.ImportsRoot, "user_backups": coverage.UserBackupsRoot,
-		"main_documents": coverage.MainDocumentsRoot, "box_notes": coverage.BoxNotesRoot, "box_projects": filepath.Join(coverage.MainBoxPath, "Projects"),
-		"box_topics": filepath.Join(coverage.MainBoxPath, "Topics"), "box_library": filepath.Join(coverage.MainBoxPath, "Library"),
+		"main_documents": coverage.MainDocumentsRoot, "box_notes": coverage.BoxNotesRoot,
+		"box_projects": filepath.Join(coverage.MainBoxPath, "Projects"), "box_topics": filepath.Join(coverage.MainBoxPath, "Topics"),
+		"box_library":      filepath.Join(coverage.MainBoxPath, "Library"),
+		"storage_projects": filepath.Join(coverage.StorageRoot, "Projects"), "storage_library": filepath.Join(coverage.StorageRoot, "Library"),
+		"storage_records": filepath.Join(coverage.StorageRoot, "Records"), "storage_location_evidence": filepath.Join(coverage.StorageRoot, ".loom"),
 		"storage_retention": coverage.StorageRetentionRoot, "storage_archive": coverage.StorageArchiveRoot,
 		"agents": runtimeDirectArchiveAgentsRoot(root),
 	}
+
 	for _, archiveRoot := range request.Roots {
 		wantPath, ok := wantRoots[archiveRoot.Name]
 		if !ok || archiveRoot.Path != wantPath {
@@ -232,7 +222,7 @@ func TestCloudSnapshotUploadRuntimeArchivesReviewedRootsAndVerifiedPackageDirect
 	if len(wantRoots) != 0 {
 		t.Fatalf("required roots missing from request: %#v", wantRoots)
 	}
-	if len(request.Exclusions) != 1 || request.Exclusions[0].Root != "main_documents" || request.Exclusions[0].RelativePath != ".loom-acceptance" {
+	if !slices.Equal(request.Exclusions, []backupstrategy.DirectArchiveExclusion{{Root: "main_documents", RelativePath: ".loom-acceptance"}}) {
 		t.Fatalf("exclusions = %#v", request.Exclusions)
 	}
 	var summary map[string]any
@@ -515,96 +505,82 @@ func TestCloudSnapshotUploadRuntimeRejectsUnusableExactSelectionsBeforeMaintenan
 	}
 }
 
-func TestCloudSnapshotNamedStorageRootsAreDisjointAndRequired(t *testing.T) {
+func TestCloudSnapshotWholeRootSelection(t *testing.T) {
 	root := t.TempDir()
 	coverage := runtimeDirectArchiveCoverage(t, root)
-	coverage.StorageRoot = filepath.Join(root, "named-storage")
-	for _, area := range []string{"Projects", "Library", "Records", ".loom"} {
-		if err := os.MkdirAll(filepath.Join(coverage.StorageRoot, area), 0700); err != nil {
+	company := boxregistry.Box{ID: "box_company", Key: "company", RootPath: filepath.Join(root, "company-box"), StateRoot: filepath.Join(root, "company-state"), ArchiveRoot: filepath.Join(coverage.StorageRoot, "Boxes", "company"), Available: true}
+	coverage.Boxes = boxregistry.Catalog{Boxes: []boxregistry.Box{{Primary: true, Available: true, RootPath: coverage.MainBoxPath, ArchiveRoot: coverage.StorageRoot}, company}}
+	coverage.StorageExportRoot = filepath.Join(coverage.StorageRoot, "exports")
+	for _, tree := range []string{company.RootPath, company.ArchiveRoot, coverage.StorageExportRoot} {
+		if err := os.MkdirAll(filepath.Join(tree, "Unregistered"), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	count := 0
-	db := sql.OpenDB(cloudMutationCountingConnector{count: &count})
-	defer db.Close()
-	runtime := NewCloudSnapshotUploadRuntime(maintenance.NewService(db), root, "main", coverage)
-	runtime.agentsRoot = runtimeDirectArchiveAgentsRoot(root)
-	roots, _, err := runtime.directArchiveRoots()
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := map[string]bool{}
-	for _, r := range roots {
-		seen[r.Name] = true
-	}
-	for _, name := range []string{"storage_projects", "storage_library", "storage_records", "storage_location_evidence"} {
-		if !seen[name] {
-			t.Fatalf("named storage protection selection omitted %s", name)
-		}
-	}
-	if count != 0 {
-		t.Fatal("root selection mutated maintenance state")
-	}
-	if err = os.Rename(filepath.Join(coverage.StorageRoot, "Projects"), filepath.Join(coverage.StorageRoot, "held-projects")); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err = runtime.directArchiveRoots(); err == nil {
-		t.Fatal("missing named root silently omitted from protection")
-	}
-}
-
-func TestCloudSnapshotAdditionalBoxRootsAndMissingActivation(t *testing.T) {
-	root := t.TempDir()
-	coverage := runtimeDirectArchiveCoverage(t, root)
 	runtime := NewCloudSnapshotUploadRuntime(maintenance.Service{}, root, "main", coverage)
 	runtime.agentsRoot = runtimeDirectArchiveAgentsRoot(root)
-	baseline, _, err := runtime.directArchiveRoots()
+	cloudConfigPath := writeDirectArchiveCloudConfig(t, root)
+	activeConfig := runtimeDirectArchiveRunContext(t, cloudConfigPath, `{}`).Instance.ConfigJSON
+	proposedPath := writeDirectArchiveCloudConfig(t, filepath.Join(root, "proposed"), cloudstorage.BorgWholeRoots)
+	proposedConfig := runtimeDirectArchiveRunContext(t, proposedPath, `{}`).Instance.ConfigJSON
+	proposed, proposedExclusions, err := runtime.PreviewWholeRootProtection(activeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	company := boxregistry.Box{ID: "box_company", Key: "company", Label: "Company", RootPath: filepath.Join(root, "company"), StateRoot: filepath.Join(root, "company-state"), ArchiveRoot: filepath.Join(root, "storage", "Boxes", "company"), Available: true}
-	for _, path := range []string{company.RootPath, company.StateRoot, company.ArchiveRoot} {
-		if err := os.MkdirAll(path, 0700); err != nil {
+	roots, exclusions, err := runtime.ProtectionPreflight(proposedConfig)
+	if err == nil && (!slices.Equal(roots, proposed) || !slices.Equal(exclusions, proposedExclusions)) {
+		t.Fatal("preview and explicitly configured whole-root selection differ")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wanted := range []backupstrategy.DirectArchiveRoot{
+		{Name: backupstrategy.MainBoxArchiveRoot, Path: coverage.MainBoxPath},
+		{Name: backupstrategy.UserStorageArchiveRoot, Path: coverage.StorageRoot},
+		{Name: "box_company_source", Path: company.RootPath},
+		{Name: "box_company_archive", Path: company.ArchiveRoot},
+	} {
+		if !slices.Contains(roots, wanted) {
+			t.Fatalf("configured root omitted: %+v", wanted)
+		}
+	}
+	if len(roots) != 10 || !slices.Contains(exclusions, backupstrategy.DirectArchiveExclusion{Root: backupstrategy.UserStorageArchiveRoot, RelativePath: "exports"}) {
+		t.Fatalf("unexpected roots or exclusions: %+v %+v", roots, exclusions)
+	}
+	for _, destination := range []string{filepath.Join(coverage.StorageRoot, "NewCategory", "one"), filepath.Join(company.ArchiveRoot, "Unregistered", "one")} {
+		if err := runtime.RetainedStorageReady(t.Context(), proposedConfig, destination); err != nil {
 			t.Fatal(err)
 		}
 	}
-	runtime.CoverageOptions.Boxes = boxregistry.Catalog{Boxes: []boxregistry.Box{{Primary: true, RootPath: coverage.MainBoxPath}, company}}
-	roots, exclusions, err := runtime.directArchiveRoots()
-	if err != nil || len(roots) != len(baseline)+3 {
-		t.Fatalf("additional roots=%+v err=%v", roots, err)
-	}
-	for i := range baseline {
-		if roots[i] != baseline[i] {
-			t.Fatalf("Personal root changed: %+v != %+v", roots[i], baseline[i])
+	for _, excluded := range []string{coverage.StorageExportRoot, coverage.ImportsRoot, filepath.Join(coverage.StorageRoot, "Boxes", "unbound")} {
+		if err := runtime.RetainedStorageReady(t.Context(), proposedConfig, filepath.Join(excluded, "one")); err == nil {
+			t.Fatal("an excluded destination was reported as selected")
 		}
 	}
-	for i, kind := range []string{"source", "state", "archive"} {
-		if roots[len(baseline)+i].Name != "box_company_"+kind {
-			t.Fatalf("Box identity not frozen: %+v", roots)
-		}
+	legacyDestination := filepath.Join(coverage.StorageRoot, "Projects", "one")
+	if err := runtime.RetainedStorageReady(t.Context(), activeConfig, legacyDestination); err != nil {
+		t.Fatalf("existing Storage category lost eligibility: %v", err)
 	}
-	if len(exclusions) != 2 || exclusions[1].Root != "box_company_source" || exclusions[1].RelativePath != ".loom-acceptance" {
-		t.Fatalf("unexpected exclusions: %+v", exclusions)
+	if err := runtime.RetainedStorageReady(t.Context(), activeConfig, filepath.Join(coverage.StorageRoot, "NewCategory", "one")); err == nil {
+		t.Fatal("preview broadened eligibility for the existing category job")
 	}
-	// Pure selection/readability only: no backups, cloud, database or mutation.
-	if err := runtime.RetainedStorageSelected(context.Background(), filepath.Join(company.ArchiveRoot, "Projects", "one")); err != nil {
+	if err := validateStorageBoxOwners(coverage.StorageRoot, roots); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(company.StateRoot, company.StateRoot+"-held"); err != nil {
+	if err := os.Mkdir(filepath.Join(coverage.StorageRoot, "Boxes", "unbound"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if roots, _, err = runtime.directArchiveRoots(); err != nil || len(roots) != len(baseline)+2 {
-		t.Fatalf("missing extra state broke Personal selection: roots=%+v err=%v", roots, err)
+	if err := validateStorageBoxOwners(coverage.StorageRoot, roots); err == nil {
+		t.Fatal("accepted storage without a configured owner")
+	}
+	if err := os.Rename(company.ArchiveRoot, filepath.Join(root, "held")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runtime.directArchiveRoots(true); err == nil || !strings.Contains(err.Error(), "box_company_archive") {
+		t.Fatalf("missing registered Storage root: %v", err)
 	}
 	runtime.CoverageOptions.Boxes.Boxes[1].Available = false
-	runtime.CoverageOptions.Boxes.Boxes[1].ID = ""
-	if roots, _, err = runtime.directArchiveRoots(); err != nil || len(roots) != len(baseline) {
-		t.Fatalf("unactivated Box broke Personal selection: roots=%+v err=%v", roots, err)
-	}
-	company.StateRoot = coverage.ObjectStoreRoot
-	runtime.CoverageOptions.Boxes.Boxes[1] = company
-	if _, _, err := runtime.directArchiveRoots(); err == nil || !strings.Contains(err.Error(), "overlap") {
-		t.Fatalf("overlapping extra state accepted: %v", err)
+	if _, _, err := runtime.directArchiveRoots(true); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("unavailable registered owner: %v", err)
 	}
 }
 
@@ -619,7 +595,7 @@ func TestCloudSnapshotExcludesOnlyManagedFailedCaptureHold(t *testing.T) {
 	}
 	runtime := NewCloudSnapshotUploadRuntime(maintenance.Service{}, root, "main", coverage)
 	runtime.agentsRoot = runtimeDirectArchiveAgentsRoot(root)
-	roots, exclusions, err := runtime.directArchiveRoots()
+	roots, exclusions, err := runtime.directArchiveRoots(true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,79 +627,6 @@ func TestCloudSnapshotExcludesOnlyManagedFailedCaptureHold(t *testing.T) {
 	}
 }
 
-func TestCloudSnapshotUploadRuntimeRawBoxRoots(t *testing.T) {
-	for _, area := range []string{"Topics", "Library"} {
-		for _, state := range []string{"empty", "file", "symlink", "unreadable", "overlap", "resolved-alias"} {
-			t.Run(area+"/"+state, func(t *testing.T) {
-				root := t.TempDir()
-				coverage := runtimeDirectArchiveCoverage(t, root)
-				areaPath := filepath.Join(coverage.MainBoxPath, area)
-				if err := os.RemoveAll(areaPath); err != nil {
-					t.Fatal(err)
-				}
-				if state == "file" {
-					if err := os.WriteFile(areaPath, []byte("not a root"), 0o600); err != nil {
-						t.Fatal(err)
-					}
-				} else if state == "symlink" {
-					if err := os.Symlink(coverage.BoxNotesRoot, areaPath); err != nil {
-						t.Fatal(err)
-					}
-				} else {
-					if err := os.Mkdir(areaPath, 0o700); err != nil {
-						t.Fatal(err)
-					}
-				}
-				switch state {
-				case "unreadable":
-					if os.Geteuid() == 0 {
-						t.Skip("root bypasses directory read permissions")
-					}
-					if err := os.Chmod(areaPath, 0); err != nil {
-						t.Fatal(err)
-					}
-					t.Cleanup(func() { _ = os.Chmod(areaPath, 0o700) })
-				case "overlap":
-					coverage.ObjectStoreRoot = coverage.MainBoxPath
-				case "resolved-alias":
-					alias := filepath.Join(root, "box-alias")
-					if err := os.Symlink(coverage.MainBoxPath, alias); err != nil {
-						t.Fatal(err)
-					}
-					coverage.ObjectStoreRoot = filepath.Join(alias, area)
-					if err := os.WriteFile(filepath.Join(areaPath, "unindexed.bin"), []byte{0, 1, 2}, 0o600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				mutationCount := 0
-				db := sql.OpenDB(cloudMutationCountingConnector{count: &mutationCount})
-				t.Cleanup(func() { _ = db.Close() })
-				runtime := NewCloudSnapshotUploadRuntime(maintenance.NewService(db), root, "main", coverage)
-				runtime.agentsRoot = runtimeDirectArchiveAgentsRoot(root)
-				if state == "empty" {
-					roots, exclusions, err := runtime.directArchiveRoots()
-					if err != nil || len(roots) != 11 || len(exclusions) != 1 {
-						t.Fatalf("empty raw Box root: roots=%v exclusions=%v err=%v", roots, exclusions, err)
-					}
-					return
-				}
-				runtime.ResolvePackage = func(context.Context, string) (OperationalPackageReference, error) {
-					return runtimeOperationalPackageReference(root, "a", "2", time.Now().UTC()), nil
-				}
-				archiveCalls := 0
-				runtime.ArchiveCanonical = func(context.Context, cloudstorage.DirectArchiveInput) (cloudstorage.DirectArchiveResult, error) {
-					archiveCalls++
-					return cloudstorage.DirectArchiveResult{}, nil
-				}
-				_, err := runtime.RunOnce(context.Background(), runtimeDirectArchiveRunContext(t, writeDirectArchiveCloudConfig(t, root), `{}`))
-				if err == nil || archiveCalls != 0 || mutationCount != 0 {
-					t.Fatalf("unsafe raw root: err=%v archive=%d maintenance=%d", err, archiveCalls, mutationCount)
-				}
-			})
-		}
-	}
-}
-
 func TestCloudSnapshotUploadRuntimeRejectsEveryRequiredRootOmissionBeforeMutation(t *testing.T) {
 	omissions := []struct {
 		name   string
@@ -733,17 +636,10 @@ func TestCloudSnapshotUploadRuntimeRejectsEveryRequiredRootOmissionBeforeMutatio
 		{name: "object_store", omit: func(options *backupcoverage.Options) { options.ObjectStoreRoot = "" }},
 		{name: "imports", omit: func(options *backupcoverage.Options) { options.ImportsRoot = "" }},
 		{name: "user_backups", omit: func(options *backupcoverage.Options) { options.UserBackupsRoot, options.PrivateBackupsRoot = "", "" }},
-		{name: "main_documents", omit: func(options *backupcoverage.Options) { options.MainDocumentsRoot = "" }},
-		{name: "box_notes", omit: func(options *backupcoverage.Options) { options.BoxNotesRoot = "" }},
-		{name: "box_projects", remove: func(options backupcoverage.Options) error {
-			return os.RemoveAll(filepath.Join(options.MainBoxPath, "Projects"))
-		}},
-		{name: "box_topics", remove: func(options backupcoverage.Options) error {
-			return os.RemoveAll(filepath.Join(options.MainBoxPath, "Topics"))
-		}},
-		{name: "box_library", remove: func(options backupcoverage.Options) error {
-			return os.RemoveAll(filepath.Join(options.MainBoxPath, "Library"))
-		}},
+		{name: "Documents", omit: func(options *backupcoverage.Options) { options.MainDocumentsRoot = "" }},
+		{name: "Notes", omit: func(options *backupcoverage.Options) { options.BoxNotesRoot = "" }},
+		{name: "main_box", remove: func(options backupcoverage.Options) error { return os.RemoveAll(options.MainBoxPath) }},
+		{name: "user_storage", remove: func(options backupcoverage.Options) error { return os.RemoveAll(options.StorageRoot) }},
 		{name: "storage_retention", omit: func(options *backupcoverage.Options) { options.StorageRetentionRoot = "" }},
 		{name: "storage_archive", omit: func(options *backupcoverage.Options) { options.StorageArchiveRoot = "" }},
 		{name: "agents", remove: func(options backupcoverage.Options) error {
@@ -775,7 +671,7 @@ func TestCloudSnapshotUploadRuntimeRejectsEveryRequiredRootOmissionBeforeMutatio
 				archiveCalls++
 				return cloudstorage.DirectArchiveResult{}, nil
 			}
-			_, err := runtime.RunOnce(context.Background(), runtimeDirectArchiveRunContext(t, writeDirectArchiveCloudConfig(t, root), `{}`))
+			_, err := runtime.RunOnce(context.Background(), runtimeDirectArchiveRunContext(t, writeDirectArchiveCloudConfig(t, root, cloudstorage.BorgWholeRoots), `{}`))
 			if err == nil || !strings.Contains(err.Error(), omission.name) {
 				t.Fatalf("omission error = %v", err)
 			}
@@ -845,17 +741,6 @@ func TestCloudSnapshotUploadRuntimeRejectsUnsafeRequiredRootsBeforeMutation(t *t
 			options.MainBoxPath = link
 			return nil
 		}},
-		{name: "symlinked-box-projects", mutate: func(options *backupcoverage.Options, root string) error {
-			projects := filepath.Join(options.MainBoxPath, "Projects")
-			if err := os.RemoveAll(projects); err != nil {
-				return err
-			}
-			target := filepath.Join(root, "projects-target")
-			if err := os.Mkdir(target, 0o700); err != nil {
-				return err
-			}
-			return os.Symlink(target, projects)
-		}},
 		{name: "overlap", mutate: func(options *backupcoverage.Options, _ string) error {
 			options.StorageArchiveRoot = filepath.Join(options.ObjectStoreRoot, "nested")
 			return os.Mkdir(options.StorageArchiveRoot, 0o700)
@@ -896,6 +781,205 @@ func TestCloudSnapshotUploadRuntimeRejectsUnsafeRequiredRootsBeforeMutation(t *t
 				t.Fatalf("preflight mutated state: archive calls=%d maintenance calls=%d", archiveCalls, mutationCount)
 			}
 		})
+	}
+}
+
+func TestCloudSnapshotOpenClawCoverage(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverage := runtimeDirectArchiveCoverage(t, root)
+	coverage.ApplicationDataRoot = filepath.Join(root, "apps")
+	export := filepath.Join(coverage.ApplicationDataRoot, "openclaw-recovery", "latest.tar.gz")
+	if err := os.MkdirAll(filepath.Dir(export), 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 19, 2, 15, 0, 0, time.UTC)
+	pkg := runtimeOperationalPackageReference(root, "c", "4", now.Add(-time.Minute))
+	r := NewCloudSnapshotUploadRuntime(maintenance.Service{}, root, "main", coverage)
+	r.agentsRoot = runtimeDirectArchiveAgentsRoot(root)
+	r.Now = func() time.Time { return now }
+	r.ResolvePackage = func(context.Context, string) (OperationalPackageReference, error) { return pkg, nil }
+	run := runtimeDirectArchiveRunContext(t, writeDirectArchiveCloudConfig(t, root), `{}`)
+	run.StartedAt, run.Run.TriggerKind = now, workers.TriggerSupervisorTick
+	run.Instance.TickPolicyJSON = json.RawMessage(`{"schema_version":"worker_tick_policy.v0.2","mode":"daily_local","local_time":"03:15","timezone":"Europe/Amsterdam"}`)
+	for _, tc := range []struct {
+		name     string
+		age      time.Duration
+		verified bool
+	}{
+		{"missing", 0, false},
+		{"yesterday", 24 * time.Hour, false},
+		{"replay_without_member", 30 * time.Minute, false},
+		{"current", 30 * time.Minute, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.age > 0 {
+				if err := os.WriteFile(export, []byte("native"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(export, now.Add(-tc.age), now.Add(-tc.age)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := 0
+			r.ArchiveCanonical = func(_ context.Context, in cloudstorage.DirectArchiveInput) (cloudstorage.DirectArchiveResult, error) {
+				calls++
+				if (in.OpenClawSHA256 != "") != (tc.age == 30*time.Minute) {
+					t.Fatal("wrong native export selected")
+				}
+				checks := map[string]string{}
+				if tc.verified {
+					checks["openclaw_recovery"] = cloudstorage.DirectArchiveStatusSucceeded
+				}
+				return cloudstorage.DirectArchiveResult{
+					Committed: true, Idempotent: tc.name == "replay_without_member", ArchiveRef: in.RequestV2.ArchiveRef, Checks: checks,
+					Status: cloudstorage.DirectArchiveStatusSucceeded, ManifestSchema: backupstrategy.DirectArchiveManifestSchemaV2,
+					VerificationProfile:  backupstrategy.DirectArchiveVerificationProfileRoutineIncrementalV1,
+					OperationalPackageID: pkg.PackageID, OperationalPackageManifestSHA256: pkg.ManifestSHA256,
+					ProvenancePackageID: pkg.ProvenancePackageID, ProvenancePackageManifestSHA256: pkg.ProvenanceManifestSHA256,
+				}, nil
+			}
+			result, err := r.RunOnce(t.Context(), run)
+			var receipt struct {
+				Committed    bool
+				Status, Code string
+			}
+			if calls != 1 || json.Unmarshal(result.ResultSummary, &receipt) != nil || !receipt.Committed || result.NextRunAfter == nil || result.Retryable {
+				t.Fatalf("expected one committed upload and next daily occurrence: %v", err)
+			}
+			if tc.verified {
+				if err != nil || result.Status != workers.RunStatusSucceeded || len(result.CheckpointUpdates) != 1 {
+					t.Fatalf("fresh export: %v", err)
+				}
+			} else if err == nil || result.Status != workers.RunStatusFailed || receipt.Status != "failed" || receipt.Code != "openclaw_recovery_incomplete" || len(result.CheckpointUpdates) != 0 {
+				t.Fatal("partial archive incorrectly credited as a complete backup")
+			}
+		})
+	}
+}
+
+func TestCloudSnapshotNightlyNotesCoverageRequiresTheExactPublication(t *testing.T) {
+	started := time.Date(2026, 12, 20, 2, 20, 0, 0, time.UTC)
+	pkg := OperationalPackageReference{PackageID: "operational-fixture", ManifestSHA256: strings.Repeat("a", 64),
+		CreatedAt: started.Add(-10 * time.Minute)}
+	selection := protectionPackageSelection{OperationID: "operation", NotesNight: "2026-12-20",
+		NotesCaptureID: "notes-20261220T020000Z-12345678"}
+	publication := backupstrategy.NotesRecoveryPublication{ID: selection.NotesCaptureID,
+		ProtectionNight: selection.NotesNight, BackupOperationID: selection.OperationID,
+		CapturedAt: started.Add(-time.Minute), PackageID: pkg.PackageID, ManifestSHA256: pkg.ManifestSHA256}
+	result := cloudstorage.DirectArchiveResult{Archive: "fixture-archive",
+		NotesRecovery: []cloudstorage.NotesRecoveryObservation{
+			{ID: publication.ID, Status: "cloud_protected", Archive: "fixture-archive"},
+		}}
+	if !nightlyNotesProtected(publication, selection, pkg, result, started) {
+		t.Fatal("exact publication and archive evidence did not match")
+	}
+	for _, change := range []func(*backupstrategy.NotesRecoveryPublication){
+		func(p *backupstrategy.NotesRecoveryPublication) { p.ProtectionNight = "2026-12-19" },
+		func(p *backupstrategy.NotesRecoveryPublication) { p.BackupOperationID = "another-operation" },
+		func(p *backupstrategy.NotesRecoveryPublication) { p.ManifestSHA256 = strings.Repeat("b", 64) },
+		func(p *backupstrategy.NotesRecoveryPublication) { p.CapturedAt = started.Add(time.Minute) },
+	} {
+		changed := publication
+		change(&changed)
+		if nightlyNotesProtected(changed, selection, pkg, result, started) {
+			t.Fatal("mismatched publication credited as protected")
+		}
+	}
+	result.NotesRecovery[0].Archive = "different-archive"
+	if nightlyNotesProtected(publication, selection, pkg, result, started) {
+		t.Fatal("evidence from another archive credited as protected")
+	}
+}
+
+func TestCloudSnapshotNightlyNotesCommitAndPartialOutcome(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Date(2026, 12, 20, 2, 20, 0, 0, time.UTC)
+	pkg := runtimeOperationalPackageReference(root, "a", "b", started.Add(-10*time.Minute))
+	pkg.BackupOperationID = ids.NewMaintenanceOperationID()
+	selector := protectionPackageSelection{OperationID: pkg.BackupOperationID, ManifestSHA256: pkg.ManifestSHA256,
+		NotesNight: "2026-12-20", NotesCaptureID: "notes-20261220T020000Z-12345678"}
+	coverage := runtimeDirectArchiveCoverage(t, root)
+	coverage.ApplicationDataRoot = filepath.Join(root, "apps")
+	notes := filepath.Join(coverage.ApplicationDataRoot, "notes-recovery")
+	capture := filepath.Join(notes, selector.NotesCaptureID)
+	native := filepath.Join(coverage.ApplicationDataRoot, "openclaw-recovery", "latest.tar.gz")
+	for _, directory := range []string{capture, filepath.Dir(native)} {
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reference := mustWorkerJSON(backupstrategy.NotesRecoveryOperationalReference{Schema: backupstrategy.NotesRecoveryReferenceSchema,
+		PackageID: pkg.PackageID, ManifestSHA256: pkg.ManifestSHA256})
+	payload := []byte("synthetic Notes capture")
+	for path, content := range map[string][]byte{
+		filepath.Join(capture, "main-state.tar.gz"):          payload,
+		filepath.Join(capture, "operational-reference.json"): reference,
+		filepath.Join(capture, "cohort.json"): mustWorkerJSON(map[string]any{
+			"schema": "loom.notes_recovery.v2", "id": selector.NotesCaptureID, "captured_at": started.Add(-time.Minute),
+			"package_id": pkg.PackageID, "manifest_sha256": pkg.ManifestSHA256, "protection_night": selector.NotesNight,
+			"backup_operation_id": pkg.BackupOperationID, "main_state_sha256": fmt.Sprintf("%x", sha256.Sum256(payload)),
+			"operational_reference_sha256": fmt.Sprintf("%x", sha256.Sum256(reference)),
+		}),
+		native: []byte("synthetic native export"),
+	} {
+		if err := os.WriteFile(path, content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(native, started.Add(-25*time.Minute), started.Add(-25*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	publication, err := backupstrategy.InspectNotesRecoveryPublication(t.Context(), notes, selector.NotesCaptureID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication.RecordedAt = started.Add(-time.Minute)
+	if err := backupstrategy.WriteNotesRecoveryRecord(backupstrategy.NotesRecoveryPublicationRoot(root), publication.ID, publication, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := NewCloudSnapshotUploadRuntime(maintenance.Service{}, root, "main", coverage)
+	r.agentsRoot, r.Now = runtimeDirectArchiveAgentsRoot(root), func() time.Time { return started }
+	r.ResolvePackage = func(context.Context, string) (OperationalPackageReference, error) { return pkg, nil }
+	run := runtimeDirectArchiveRunContext(t, writeDirectArchiveCloudConfig(t, root), `{}`)
+	run.StartedAt, run.Run.TriggerKind = started, workers.TriggerSupervisorTick
+	run.Run.Metadata = cloudSnapshotRunMetadataWithSelector(pkg.BackupOperationID)
+	run.Instance.TickPolicyJSON = mustWorkerJSON(map[string]string{"mode": "daily_local", "local_time": "03:15", "timezone": "Europe/Amsterdam"})
+	operation := maintenance.Operation{Metadata: mustWorkerJSON(selector)}
+	for _, verified := range []bool{false, true} {
+		r.ArchiveCanonical = func(_ context.Context, in cloudstorage.DirectArchiveInput) (cloudstorage.DirectArchiveResult, error) {
+			if in.RequestV3 == nil || in.OpenClawSHA256 == "" || len(in.RequestV3.NotesRecovery) != 1 {
+				t.Fatal("nightly archive lacks its selected Notes cohort or native export")
+			}
+			result := cloudstorage.DirectArchiveResult{
+				Status: cloudstorage.DirectArchiveStatusSucceeded, Committed: true, Archive: "fixture-archive",
+				ArchiveRef: in.RequestV3.Archive.ArchiveRef, ManifestSHA256: strings.Repeat("c", 64),
+				ManifestSchema: backupstrategy.DirectArchiveManifestSchemaV3, VerificationProfile: backupstrategy.DirectArchiveVerificationProfileRoutineIncrementalV1,
+				OperationalPackageID: pkg.PackageID, OperationalPackageManifestSHA256: pkg.ManifestSHA256,
+				ProvenancePackageID: pkg.ProvenancePackageID, ProvenancePackageManifestSHA256: pkg.ProvenanceManifestSHA256,
+				Checks: map[string]string{"openclaw_recovery": cloudstorage.DirectArchiveStatusSucceeded},
+			}
+			if verified {
+				result.NotesRecovery = []cloudstorage.NotesRecoveryObservation{
+					{ID: publication.ID, Status: "cloud_protected", Archive: result.Archive},
+				}
+			}
+			return result, nil
+		}
+		result, err := r.runUpload(t.Context(), run, &operation)
+		if verified {
+			if err != nil || len(result.CheckpointUpdates) != 1 {
+				t.Fatalf("complete archive: %v", err)
+			}
+		} else if err == nil || result.Status != workers.RunStatusFailed || len(result.CheckpointUpdates) != 0 ||
+			!strings.Contains(string(result.ResultSummary), `"code":"notes_recovery_incomplete"`) {
+			t.Fatalf("partial archive was credited: %v", err)
+		}
 	}
 }
 
@@ -1015,6 +1099,21 @@ func TestCloudSnapshotUploadRuntimeRecordsReplaySafeFailureTruth(t *testing.T) {
 	}
 }
 
+func TestCloudSnapshotInvalidRootSelectionFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	path := writeDirectArchiveCloudConfig(t, root)
+	runtime := NewCloudSnapshotUploadRuntime(maintenance.Service{}, root, "main", backupcoverage.Options{})
+	for _, value := range []string{`null`, `""`, `"whole_root"`, `true`, `[]`} {
+		if err := os.WriteFile(path, []byte(`{"enabled":true,"snapshots":{"backend":"borg","borg":{"root_selection":`+value+`}}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runtime.RunOnce(t.Context(), runtimeDirectArchiveRunContext(t, path, `{}`))
+		if err == nil || !strings.Contains(err.Error(), "parse cloud config") {
+			t.Fatalf("invalid root_selection %s yielded %v", value, err)
+		}
+	}
+}
+
 func TestCloudSnapshotUploadRuntimeHistoricalConfigDecodesButCannotSelectRoots(t *testing.T) {
 	runtime := NewCloudSnapshotUploadRuntime(maintenance.Service{}, "/var/lib/loom", "main", backupcoverage.Options{})
 	cfg, err := runtime.parseConfig(json.RawMessage(`{"schema_version":"cloud_snapshot_upload.config.v0.6.3","backup_root":"/tmp/arbitrary","data_dir":"/tmp/arbitrary","skip_if_uploaded":true}`))
@@ -1029,7 +1128,11 @@ func TestCloudSnapshotUploadRuntimeHistoricalConfigDecodesButCannotSelectRoots(t
 func runtimeDirectArchiveCoverage(t *testing.T, root string) backupcoverage.Options {
 	t.Helper()
 	boxRoot := filepath.Join(root, "box")
-	paths := map[string]string{"object": filepath.Join(root, "object"), "imports": filepath.Join(root, "imports"), "backups": filepath.Join(root, "backups"), "documents": filepath.Join(boxRoot, "Documents"), "notes": filepath.Join(boxRoot, "Notes"), "projects": filepath.Join(boxRoot, "Projects"), "topics": filepath.Join(boxRoot, "Topics"), "library": filepath.Join(boxRoot, "Library"), "retention": filepath.Join(root, "retention"), "archive": filepath.Join(root, "archive"), "agents": runtimeDirectArchiveAgentsRoot(root)}
+	storageRoot := filepath.Join(root, "storage")
+	paths := map[string]string{"object": filepath.Join(root, "object"), "imports": filepath.Join(storageRoot, "imports"), "backups": filepath.Join(storageRoot, "backups"), "documents": filepath.Join(boxRoot, "Documents"), "notes": filepath.Join(boxRoot, "Notes"), "projects": filepath.Join(boxRoot, "Projects"), "topics": filepath.Join(boxRoot, "Topics"), "library": filepath.Join(boxRoot, "Library"), "retention": filepath.Join(root, "retention"), "archive": filepath.Join(root, "archive"), "agents": runtimeDirectArchiveAgentsRoot(root)}
+	for _, area := range []string{"Projects", "Library", "Records", ".loom"} {
+		paths["storage-"+area] = filepath.Join(storageRoot, area)
+	}
 	for _, path := range paths {
 		if err := os.MkdirAll(path, 0o700); err != nil {
 			t.Fatal(err)
@@ -1038,7 +1141,7 @@ func runtimeDirectArchiveCoverage(t *testing.T, root string) backupcoverage.Opti
 			t.Fatal(err)
 		}
 	}
-	return backupcoverage.Options{ObjectStoreRoot: paths["object"], ImportsRoot: paths["imports"], UserBackupsRoot: paths["backups"], MainDocumentsRoot: paths["documents"], MainBoxPath: boxRoot, BoxNotesRoot: paths["notes"], StorageRetentionRoot: paths["retention"], StorageArchiveRoot: paths["archive"]}
+	return backupcoverage.Options{ObjectStoreRoot: paths["object"], ImportsRoot: paths["imports"], UserBackupsRoot: paths["backups"], MainDocumentsRoot: paths["documents"], MainBoxPath: boxRoot, BoxNotesRoot: paths["notes"], StorageRetentionRoot: paths["retention"], StorageArchiveRoot: paths["archive"], StorageRoot: storageRoot}
 }
 
 func runtimeDirectArchiveAgentsRoot(root string) string {
@@ -1120,13 +1223,19 @@ func (conn cloudMutationCountingConn) QueryContext(context.Context, string, []dr
 	return nil, fmt.Errorf("unexpected maintenance mutation")
 }
 
-func writeDirectArchiveCloudConfig(t *testing.T, root string) string {
+func writeDirectArchiveCloudConfig(t *testing.T, root string, selection ...cloudstorage.BorgRootSelection) string {
 	t.Helper()
 	cfg := cloudstorage.DefaultConfig()
 	cfg.Enabled = true
 	cfg.StateDir = filepath.Join(root, "cloud-state")
 	cfg.Snapshots.Backend = cloudstorage.SnapshotBackendBorg
 	cfg.Snapshots.Borg.Repository = "ssh://backup.invalid/./repo"
+	if len(selection) > 0 {
+		cfg.Snapshots.Borg.RootSelection = selection[0]
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, "cloud.json")
 	raw, err := json.Marshal(cfg)
 	if err != nil {

@@ -13,6 +13,14 @@ export function normalize(relative = '', { allowHidden = false } = {}) {
   return relative.split('/').filter(part => part && part !== '.').join('/');
 }
 
+export function assertMovePaths(from, to, directory = false) {
+  const source = normalize(from).normalize('NFC').toLowerCase();
+  const destination = normalize(to).normalize('NFC').toLowerCase();
+  if (source === destination || directory && (source.startsWith(destination + '/') || destination.startsWith(source + '/'))) {
+    throw Error('Choose a different, non-overlapping destination. Case-only or equivalent names do not move a file.');
+  }
+}
+
 export class LocalFiles {
   constructor(root) { this.root = root; }
 

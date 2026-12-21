@@ -6,13 +6,11 @@ import (
 	"sync"
 )
 
-var supervisorLanes = []string{"jobs", "builds", "notes", "control", "knowledge", "heavy", "background"}
+var supervisorLanes = []string{"notes", "control", "knowledge", "heavy", "background"}
 
 var supervisorLaneKinds = map[string][]string{
-	"jobs":      {KindJobRunner},
-	"builds":    {KindApplicationBuilder},
 	"notes":     {"notes_workspace_sync"},
-	"control":   {KindAutomationScheduler, KindAutomationDispatcher, KindDirectEventIngest, KindJobSweeper, KindPolicyExpiry, KindRealtimeExpiry},
+	"control":   {KindJobSweeper, KindPolicyExpiry, KindRealtimeExpiry},
 	"knowledge": {KindKnowledgeIndexer},
 	"heavy":     {KindKnowledgeHeavy, KindKnowledgeEmbedder},
 }

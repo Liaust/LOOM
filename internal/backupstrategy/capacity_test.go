@@ -2,6 +2,7 @@ package backupstrategy
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -29,10 +30,10 @@ func TestOperationalCapacityAdmissionPreservesHeldBytes(t *testing.T) {
 	if err := checkOperationalPackageAdmission(context.Background(), root, 96<<30, 1, 1<<40); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkOperationalPackageAdmission(context.Background(), root, 1, 1, 1<<40); err == nil {
+	if err := checkOperationalPackageAdmission(context.Background(), root, 1, 1, 1<<40); !errors.Is(err, ErrOperationalCapacity) {
 		t.Fatal("over-budget capture admitted")
 	}
-	if err := checkOperationalPackageAdmission(context.Background(), root, 96<<30, 1<<62, 1<<40); err == nil {
+	if err := checkOperationalPackageAdmission(context.Background(), root, 96<<30, 1<<62, 1<<40); !errors.Is(err, ErrOperationalCapacity) {
 		t.Fatal("free-space floor ignored")
 	}
 	if _, err := os.Stat(path); err != nil {

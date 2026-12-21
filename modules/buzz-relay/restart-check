@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# Synthetic files and S3 responses only. Use GNU coreutils on macOS.
+set -euo pipefail
+shopt -s inherit_errexit
+umask 077
+relay_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$relay_dir/../../scripts/loom-buzz-continuity"
+source "$relay_dir/restart"
+
+temporary=$(mktemp -d)
+trap 'rm -rf -- "$temporary"' EXIT
+acceptance=$temporary/.loom-acceptance
+state=$acceptance/state
+overlay=$state/overlay
+receipt=$acceptance/receipt
+mkdir -p "$state/home/.config/containers" "$state/download" "$state/keys" \
+  "$overlay/overlay" "$overlay/libpod"
+printf 'fixture database\n' > "$overlay/db.sql"
+for volume in "${volume_names[@]}"; do
+  mkdir -p "$overlay/volumes/$volume/_data"
+done
+for key in "${key_names[@]}"; do
+  printf 'fixture %s\n' "$key" > "$state/keys/$key"
+done
+pg=$overlay/volumes/bz-pg-data/_data/pgdata
+redis=$overlay/volumes/bz-redis-data/_data/appendonlydir
+silo=$overlay/volumes/bz-media-data/_data/.minio.sys
+mkdir -p "$pg/global" "$redis" "$silo"
+printf 'fixture version\n' > "$pg/PG_VERSION"
+printf 'fixture control\n' > "$pg/global/pg_control"
+printf 'fixture format\n' > "$silo/format.json"
+printf 'file appendonly.aof.1.base.rdb seq 1 type b\nfile appendonly.aof.1.incr.aof seq 1 type i\n' \
+  > "$redis/appendonly.aof.manifest"
+printf 'fixture base\n' > "$redis/appendonly.aof.1.base.rdb"
+touch "$redis/appendonly.aof.1.incr.aof"
+
+snapshot "$state" "$EUID" > "$receipt"
+verify_snapshot "$state" "$EUID" "$receipt"
+
+must_refuse() {
+  local scenario=$1
+  shift
+  if ( "$@" ) > /dev/null 2>&1; then
+    printf 'Unexpected acceptance: %s\n' "$scenario" >&2
+    exit 1
+  fi
+  printf 'Refused %s\n' "$scenario"
+}
+must_refuse 'changed owner' verify_snapshot "$state" "$((EUID + 1))" "$receipt"
+chmod 0755 "$state"
+must_refuse 'changed mode' verify_snapshot "$state" "$EUID" "$receipt"
+chmod 0700 "$state"
+mv "$overlay/db.sql" "$acceptance/db.sql"
+must_refuse 'missing Podman db.sql' verify_snapshot "$state" "$EUID" "$receipt"
+touch "$overlay/db.sql"
+must_refuse 'empty Podman db.sql' verify_snapshot "$state" "$EUID" "$receipt"
+mv "$acceptance/db.sql" "$overlay/db.sql"
+for alternate in sqlite_state.db bolt_state.db; do
+  touch "$overlay/libpod/$alternate"
+  must_refuse "ambiguous Podman database with $alternate" verify_snapshot "$state" "$EUID" "$receipt"
+  rm -- "$overlay/libpod/$alternate"
+done
+
+key=$state/keys/BUZZ_RELAY_PRIVATE_KEY
+mv "$key" "$acceptance/key"
+must_refuse 'missing key' verify_snapshot "$state" "$EUID" "$receipt"
+printf 'replacement fixture key\n' > "$key"
+must_refuse 'replacement key' verify_snapshot "$state" "$EUID" "$receipt"
+mv "$acceptance/key" "$key"
+owner=$state/keys/owner.pem
+mv "$owner" "$acceptance/owner"
+ln -s "$acceptance/owner" "$owner"
+must_refuse 'symlinked owner key' verify_snapshot "$state" "$EUID" "$receipt"
+mv -f "$acceptance/owner" "$owner"
+
+volume=$overlay/volumes/bz-state/_data
+mv "$volume" "$acceptance/backing"
+must_refuse 'missing volume backing' verify_snapshot "$state" "$EUID" "$receipt"
+mkdir "$volume"
+must_refuse 'replacement volume backing' verify_snapshot "$state" "$EUID" "$receipt"
+rmdir "$volume"
+mv "$acceptance/backing" "$volume"
+for file in "$pg/global/pg_control" "$redis/appendonly.aof.1.incr.aof" "$silo/format.json"; do
+  mv "$file" "$acceptance/sentinel"
+  must_refuse "missing ${file##*/}" verify_snapshot "$state" "$EUID" "$receipt"
+  mv "$acceptance/sentinel" "$file"
+done
+# Expected Redis AOF rotation keeps the directory and all referenced files.
+printf 'file appendonly.aof.2.base.rdb seq 2 type b\nfile appendonly.aof.2.incr.aof seq 2 type i\n' \
+  > "$redis/appendonly.aof.manifest"
+printf 'rotated fixture base\n' > "$redis/appendonly.aof.2.base.rdb"
+touch "$redis/appendonly.aof.2.incr.aof"
+verify_snapshot "$state" "$EUID" "$receipt"
+(
+  healthy_preview() { printf '42\n'; }
+  capture_inventory "$state" "$EUID" > "$acceptance/preflight"
+  cmp -s -- "$receipt" "$acceptance/preflight"
+  snapshot() { cat "$receipt"; return 9; }
+  must_refuse 'inventory producer failure after output' capture_inventory "$state" "$EUID"
+  healthy_preview() { printf '42\n'; return 9; }
+  must_refuse 'readiness probe failure after output' capture_inventory "$state" "$EUID"
+)
+
+mkdir "$acceptance/bin"
+cat > "$acceptance/bin/curl" <<'CURL'
+#!/bin/sh
+set -eu
+head=false signed=false url=
+for arg do
+  case "$arg" in
+    --head) head=true ;;
+    --aws-sigv4) signed=true ;;
+    http://*) url=$arg ;;
+    -X|--request*|--data*|--upload-file*|--form*) exit 12 ;;
+  esac
+done
+case "$url" in
+  http://127.0.0.1:9000/buzz-media)
+    [ "$signed" = true ] && [ "$head" = true ] || exit 13
+    cat >/dev/null
+    printf '%s' "$HEAD_STATUS"
+    ;;
+  'http://127.0.0.1:9000/buzz-media?policy')
+    [ "$signed" = true ] && [ "$head" = false ] || exit 13
+    cat >/dev/null
+    printf '%s\n%s' "$POLICY_BODY" "$POLICY_STATUS"
+    ;;
+  'http://127.0.0.1:9000/buzz-media?list-type=2&max-keys=1')
+    [ "$signed" = false ] && [ "$head" = false ] || exit 13
+    printf '%s' "$ANONYMOUS_STATUS"
+    ;;
+  *) exit 14 ;;
+esac
+CURL
+chmod 0700 "$acceptance/bin/curl"
+pod() {
+  [[ $* == 'exec -i bz-silo /bin/sh -s' ]] || return 12
+  PATH="$acceptance/bin:$PATH" MINIO_ROOT_USER=fixture-user MINIO_ROOT_PASSWORD=fixture-password \
+    /bin/sh -s
+}
+export HEAD_STATUS=200 POLICY_BODY='<Error><Code>NoSuchBucketPolicy</Code></Error>' POLICY_STATUS=404 ANONYMOUS_STATUS=403
+verify_media
+HEAD_STATUS=404 must_refuse 'missing bucket' verify_media
+POLICY_STATUS=200 must_refuse 'existing bucket policy' verify_media
+POLICY_BODY='<Error><Code>NoSuchBucket</Code></Error>' must_refuse 'missing bucket in policy response' verify_media
+ANONYMOUS_STATUS=200 must_refuse 'anonymous access' verify_media
+printf 'Restart continuity and read-only media fixtures passed\n'
+
+(
+  legacy=buzz.invalid
+  edge=edge.example.org
+  channel=00000000-0000-4000-8000-000000000001
+  normal=$(printf '{"host":"%s","channel":"%s"}' "$edge" "$channel")
+  forward=$(printf '{"host":"%s","channel":"%s","from":"%s"}' "$edge" "$channel" "$legacy")
+  reverse=$(printf '{"from":"%s","channel":"%s","host":"%s"}' "$edge" "$channel" "$legacy")
+  [[ $(parse_tenant_binding "$legacy" <<< "$normal") == "$edge"$'\t'"$channel"$'\t' ]]
+  [[ $(parse_tenant_binding "$legacy" <<< "$forward") == "$edge"$'\t'"$channel"$'\t'"$legacy" ]]
+  [[ $(parse_tenant_binding "$legacy" <<< "$reverse") == "$legacy"$'\t'"$channel"$'\t'"$edge" ]]
+
+  for bad_host in "$edge:443" "https://$edge" "user@$edge" "$edge/" "$edge." \
+                  edge..example.org Edge.example.org 127.0.0.1 127.0x1 'edge.example.org\n'; do
+    invalid=$(printf '{"host":"%s","channel":"%s"}' "$bad_host" "$channel")
+    must_refuse 'invalid tenant hostname' parse_tenant_binding "$legacy" <<< "$invalid"
+  done
+  must_refuse 'non-canonical channel' parse_tenant_binding "$legacy" \
+    <<< '{"host":"edge.example.org","channel":"bad"}'
+  must_refuse 'duplicate tenant host' parse_tenant_binding "$legacy" \
+    <<< "$(printf '{"host":"%s","host":"%s","channel":"%s"}' "$legacy" "$edge" "$channel")"
+  must_refuse 'multiple tenant documents' parse_tenant_binding "$legacy" <<< "$normal$normal"
+  must_refuse 'trailing invalid JSON' parse_tenant_binding "$legacy" <<< "$normal INVALID"
+  must_refuse 'unknown tenant field' parse_tenant_binding "$legacy" \
+    <<< "$(printf '{"host":"%s","channel":"%s","extra":"unknown"}' "$edge" "$channel")"
+  must_refuse 'null migration source' parse_tenant_binding "$legacy" \
+    <<< "$(printf '{"host":"%s","channel":"%s","from":null}' "$edge" "$channel")"
+  must_refuse 'same source and target' parse_tenant_binding "$legacy" \
+    <<< "$(printf '{"host":"%s","channel":"%s","from":"%s"}' "$legacy" "$channel" "$legacy")"
+  must_refuse 'migration without legacy end' parse_tenant_binding "$legacy" \
+    <<< "$(printf '{"host":"%s","channel":"%s","from":"other.example.org"}' "$edge" "$channel")"
+
+  # In the private fixture only, treat this runner's UID as the operator.
+  # GNU stat still reports the actual type, permissions and link count.
+  stat() {
+    local metadata
+    metadata=$(command stat "$@") || return
+    [[ $metadata == "$EUID":* ]] || return 1
+    printf '0:%s\n' "${metadata#*:}"
+  }
+  binding=$acceptance/tenant
+  absent=$(read_tenant_binding "$binding" "$legacy")
+  [[ -z $absent ]]
+  ln -s "$acceptance/missing-tenant" "$binding"
+  must_refuse 'dangling tenant directory symlink' read_tenant_binding "$binding" "$legacy"
+  rm -- "$binding"
+  mkdir -m 0755 "$binding"
+  must_refuse 'missing tenant file in bound mode' read_tenant_binding "$binding" "$legacy"
+  printf '%s\n' "$forward" > "$binding/tenant.json"
+  chmod 0644 "$binding/tenant.json"
+  [[ $(read_tenant_binding "$binding" "$legacy") == "$edge"$'\t'"$channel"$'\t'"$legacy" ]]
+  chmod 0700 "$binding"
+  must_refuse 'wrong tenant directory mode' read_tenant_binding "$binding" "$legacy"
+  chmod 0755 "$binding"
+  chmod 0664 "$binding/tenant.json"
+  must_refuse 'group-writable tenant file' read_tenant_binding "$binding" "$legacy"
+  chmod 0644 "$binding/tenant.json"
+  ln "$binding/tenant.json" "$binding/second-link"
+  must_refuse 'hardlinked tenant file' read_tenant_binding "$binding" "$legacy"
+  rm -- "$binding/second-link"
+  mv -- "$binding/tenant.json" "$acceptance/tenant.json"
+  ln -s "$acceptance/tenant.json" "$binding/tenant.json"
+  must_refuse 'symlinked tenant file' read_tenant_binding "$binding" "$legacy"
+  rm -- "$binding/tenant.json"
+  mv -- "$acceptance/tenant.json" "$binding/tenant.json"
+  printf '%4097s' ' ' >> "$binding/tenant.json"
+  must_refuse 'oversized tenant file' read_tenant_binding "$binding" "$legacy"
+
+  pod() {
+    [[ $# == 7 && $1 == --bounded && $2 == exec && $3 == -i && $4 == bz-pg &&
+       $5 == /bin/sh && $6 == -ec && $7 == *'psql -X -v ON_ERROR_STOP=1'* ]] || return 12
+    printf '.\n' >> "$acceptance/pg-calls"
+    cat > "$acceptance/pg-stdin"
+    printf 'synthetic diagnostic\n' >&2
+    return "${reject_guard:-0}"
+  }
+  guard_tenant_origin "$edge" "$channel" '' 2> "$acceptance/guard-errors"
+  [[ ! -s $acceptance/guard-errors && $(< "$acceptance/pg-calls") == . ]]
+  grep -Fxq '\set buzz_source -' "$acceptance/pg-stdin"
+  grep -Fxq 'LOCK TABLE public.communities, public.channels IN SHARE ROW EXCLUSIVE MODE;' "$acceptance/pg-stdin"
+  [[ $(grep -Fxc 'BEGIN;' "$acceptance/pg-stdin") == 1 && $(grep -Fxc 'COMMIT;' "$acceptance/pg-stdin") == 1 ]]
+  guard_tenant_origin "$edge" "$channel" "$legacy"
+  grep -Fxq "\\set buzz_source $legacy" "$acceptance/pg-stdin"
+  guard_tenant_origin "$legacy" "$channel" "$edge"
+  grep -Fxq "\\set buzz_target $legacy" "$acceptance/pg-stdin"
+  grep -Fxq "\\set buzz_source $edge" "$acceptance/pg-stdin"
+  if (reject_guard=1 guard_tenant_origin "$edge" "$channel" "$legacy") 2> "$acceptance/guard-errors"; then
+    printf 'Unexpected acceptance: failed tenant database guard\n' >&2
+    exit 1
+  fi
+  [[ $(< "$acceptance/guard-errors") == 'Buzz restart: tenant origin could not be verified or changed' ]]
+)
+printf 'Tenant binding and database guard invocation fixtures passed\n'

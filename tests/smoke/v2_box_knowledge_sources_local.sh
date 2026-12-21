@@ -72,9 +72,6 @@ mkdir -m 0700 "$TMP_ROOT/socket" "$TMP_ROOT/home" "$TMP_ROOT/config"
 PG_STARTED=true
 "$PG_BIN/createdb" -h "$TMP_ROOT/socket" -U postgres loom_box_citation
 "$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$TMP_ROOT/socket" -U postgres -d postgres \
-  -c 'CREATE ROLE loom_provenance LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT' >/dev/null
-"$PG_BIN/createdb" -h "$TMP_ROOT/socket" -U postgres -O loom_provenance loom_provenance
-"$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$TMP_ROOT/socket" -U postgres -d postgres \
   -c 'REVOKE CONNECT ON DATABASE loom_box_citation FROM PUBLIC; GRANT CONNECT ON DATABASE loom_box_citation TO postgres' >/dev/null
 
 printf 'Checking the frozen Box contract, native retrieval and citations in disposable PostgreSQL.\n'
@@ -123,7 +120,6 @@ start_daemon() {
     LOOM_BOX_PATH="$RUNTIME_ROOT/main-box" LOOM_BOX_PROFILE=main \
     LOOM_SOCKET_PATH="$SOCKET_PATH" LOOM_HTTP_LISTEN_ADDR="127.0.0.1:$HTTP_PORT" \
     LOOM_DB_URL="postgresql://postgres@/loom_box_runtime?host=$TMP_ROOT/socket" \
-    LOOM_PROVENANCE_DB_URL="postgresql://loom_provenance@/loom_provenance?host=$TMP_ROOT/socket" \
     LOOM_MIGRATIONS_DIR="$ROOT/migrations" LOOM_AUTO_MIGRATE=true LOOM_BOOTSTRAP_MODE=dev \
     "$TMP_ROOT/loomd" serve >>"$TMP_ROOT/runtime-daemon.log" 2>&1 &
   DAEMON_PID=$!
@@ -770,25 +766,16 @@ printf 'PASS: ordinary source replacement produced one new version; old content 
 stop_process "$AGENT_PID"; AGENT_PID=""
 stop_process "$DAEMON_PID"; DAEMON_PID=""
 "$PG_BIN/dropdb" -h "$TMP_ROOT/socket" -U postgres loom_box_runtime
-"$PG_BIN/dropdb" -h "$TMP_ROOT/socket" -U postgres loom_provenance
-"$PG_BIN/createdb" -h "$TMP_ROOT/socket" -U postgres -O loom_provenance loom_provenance
 
 env HOME="$TMP_ROOT/home" XDG_CONFIG_HOME="$TMP_ROOT/config" \
   GOCACHE="$GO_CACHE" GOMODCACHE="$GO_MOD_CACHE" \
   LOOM_TEST_DB_URL="postgresql://postgres@/postgres?host=$TMP_ROOT/socket" \
   LOOM_BOX_SURFACE_HELPER="$TMP_ROOT/knowledge-http.test" LOOM_BOX_SURFACE_CLI="$TMP_ROOT/loom" \
   go test -count=1 -v -run '^TestBox(SourceVersionSearchObservation|SourcesNativeRetrieval)Postgres$' ./internal/knowledge
-env HOME="$TMP_ROOT/home" XDG_CONFIG_HOME="$TMP_ROOT/config" \
-  GOCACHE="$GO_CACHE" GOMODCACHE="$GO_MOD_CACHE" \
-  LOOM_BOX_CITATION_FIXTURE_ROOT="$TMP_ROOT" \
-  LOOM_BOX_CITATION_MAIN_URL="postgresql://postgres@/loom_box_citation?host=$TMP_ROOT/socket" \
-  LOOM_BOX_CITATION_PROVENANCE_URL="postgresql://loom_provenance@/loom_provenance?host=$TMP_ROOT/socket" \
-  go test -count=1 -v -run '^TestBoxSourceCitationHistoricalExactGetPostgres$' ./internal/provenance
-
-go test -count=1 -run 'BoxSourceRoutingAndCitationProtocol|NotesPassage' \
+go test -count=1 -run 'NotesPassage' \
   ./internal/agentpack ./internal/knowledge ./internal/httpapi ./internal/localclient ./internal/loomcli
 "$TMP_ROOT/loom" agent pack validate --pack-dir ai-loom-pack
 "$TMP_ROOT/loom" --json docs --docs-dir docs status
-printf 'PASS: Slice 4 native retrieval, historical citations, privacy, reviewed semantics and routing.\n'
+printf 'PASS: Slice 4 native retrieval, historical citations, privacy and routing.\n'
 printf 'PASS: unattended capture/finalization/projection, restart and projection-failure recovery.\n'
 printf 'Frozen offline-source acceptance: run this same script with --offline-owner-only. Archive lifecycle remains a separate dependency.\n'

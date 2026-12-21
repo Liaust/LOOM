@@ -9,18 +9,35 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"loom.local/loom/internal/capabilities"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/policy"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/requestctx"
-	"loom.local/loom/internal/serviceobservation"
 )
 
 const capabilityOperationPrefix = "capability:"
+
+func retiredExecution(address, runtimeKind string) *ExecutionFailure {
+	if address == "main@script-runner.script.run" || runtimeKind == capabilities.RuntimeKindScript {
+		return NewExecutionFailure("script_execution.retired", "Script execution has been retired. Run scripts directly.", nil)
+	}
+	if runtimeKind == capabilities.RuntimeKindWorkflow {
+		return NewExecutionFailure("workflow_execution.retired", "Workflow execution has been retired. Use the owning service.", nil)
+	}
+	if runtimeKind == capabilities.RuntimeKindServiceManager {
+		return serviceOperationRetired()
+	}
+	if runtimeKind == capabilities.RuntimeKindCommand || runtimeKind == capabilities.RuntimeKindHTTP {
+		return NewExecutionFailure("generic_execution.retired", "Generic command and HTTP execution has retired. Use the program or service directly.", nil)
+	}
+	return nil
+}
+
+func serviceOperationRetired() *ExecutionFailure {
+	return NewExecutionFailure("service_operation.retired", "Use the service's native manager for live status and controls.", nil)
+}
 
 type plannedTarget struct {
 	RoutePlan
@@ -30,17 +47,12 @@ type plannedTarget struct {
 	TargetNodeStatus        string
 	ProviderHealth          string
 	ProviderAvailable       string
-	CapabilityForm          string
-	EndpointRiskLevel       string
-	AuthorizationLevel      int
 	ProviderType            string
 	EndpointName            string
-	EndpointMetadata        json.RawMessage
 	EndpointVersionStatus   string
 	EndpointVersionManifest json.RawMessage
 	RuntimeBindingID        string
 	RuntimeBindingKind      string
-	RuntimeBindingStatus    string
 }
 
 func (s Service) Call(ctx context.Context, req requestctx.Context, input CapabilityCallInput, idempotencyKey string) (CapabilityCallOutcome, error) {
@@ -54,7 +66,7 @@ func (s Service) Call(ctx context.Context, req requestctx.Context, input Capabil
 		return CapabilityCallOutcome{}, err
 	}
 
-	route, call, eventIDs, err := s.createPlanned(ctx, req, plan, input, idempotencyKey)
+	route, call, err := s.createPlanned(ctx, req, plan, input, idempotencyKey)
 	if err != nil {
 		return CapabilityCallOutcome{}, err
 	}
@@ -69,8 +81,8 @@ func (s Service) Call(ctx context.Context, req requestctx.Context, input Capabil
 		Metadata:              input.Metadata,
 	})
 	if err != nil {
-		route, call, eventIDs, _ = s.markFailed(ctx, req, route.RouteID, call.CapabilityCallID, "policy.explain_failed", err.Error(), "", "", "", eventIDs)
-		return outcome(route, call, eventIDs, nil), fmt.Errorf("policy explain failed: %w", err)
+		route, call, _ = s.markFailed(ctx, route.RouteID, call.CapabilityCallID, "policy.explain_failed", err.Error(), "", "", "")
+		return outcome(route, call, nil), fmt.Errorf("policy explain failed: %w", err)
 	}
 
 	decision := explanation.Decision
@@ -85,154 +97,49 @@ func (s Service) Call(ctx context.Context, req requestctx.Context, input Capabil
 
 	switch decision.Decision {
 	case policy.DecisionDeny:
-		route, call, eventIDs, err = s.markFailed(ctx, req, route.RouteID, call.CapabilityCallID, decision.ReasonCode, decision.SafeExplanation, decision.PolicyDecisionID, approvalID, grantID, eventIDs)
+		route, call, err = s.markFailed(ctx, route.RouteID, call.CapabilityCallID, decision.ReasonCode, decision.SafeExplanation, decision.PolicyDecisionID, approvalID, grantID)
 		if err != nil {
 			return CapabilityCallOutcome{}, err
 		}
-		return outcome(route, call, eventIDs, nil), nil
+		return outcome(route, call, nil), nil
 
 	case policy.DecisionApprovalRequired:
-		route, call, eventIDs, err = s.markApprovalRequired(ctx, req, route.RouteID, call.CapabilityCallID, decision.PolicyDecisionID, approvalID, grantID, eventIDs)
+		route, call, err = s.markApprovalRequired(ctx, route.RouteID, call.CapabilityCallID, decision.PolicyDecisionID, approvalID, grantID)
 		if err != nil {
 			return CapabilityCallOutcome{}, err
 		}
-		return outcome(route, call, eventIDs, nil), nil
+		return outcome(route, call, nil), nil
 
 	case policy.DecisionAllow:
-		route, call, eventIDs, err = s.markAuthorized(ctx, req, route.RouteID, call.CapabilityCallID, decision.PolicyDecisionID, approvalID, grantID, eventIDs)
+		route, call, err = s.markAuthorized(ctx, route.RouteID, call.CapabilityCallID, decision.PolicyDecisionID, approvalID, grantID)
 		if err != nil {
 			return CapabilityCallOutcome{}, err
 		}
 	default:
-		route, call, eventIDs, _ = s.markFailed(ctx, req, route.RouteID, call.CapabilityCallID, "policy.unsupported_decision", decision.Decision, decision.PolicyDecisionID, approvalID, grantID, eventIDs)
-		return outcome(route, call, eventIDs, nil), fmt.Errorf("unsupported policy decision: %s", decision.Decision)
+		route, call, _ = s.markFailed(ctx, route.RouteID, call.CapabilityCallID, "policy.unsupported_decision", decision.Decision, decision.PolicyDecisionID, approvalID, grantID)
+		return outcome(route, call, nil), fmt.Errorf("unsupported policy decision: %s", decision.Decision)
 	}
 
 	if input.DryRun {
 		result := json.RawMessage(`{"dry_run":true,"dispatched":false}`)
-		route, call, eventIDs, err = s.markCompleted(ctx, req, route.RouteID, call.CapabilityCallID, result, json.RawMessage(`{}`), "", eventIDs)
+		route, call, err = s.markCompleted(ctx, route.RouteID, call.CapabilityCallID, result, json.RawMessage(`{}`), "")
 		if err != nil {
 			return CapabilityCallOutcome{}, err
 		}
-		return outcome(route, call, eventIDs, &ExecutionResult{Status: CapabilityCallStatusCompleted, Result: result, ResultRefs: json.RawMessage(`{}`)}), nil
+		return outcome(route, call, &ExecutionResult{Status: CapabilityCallStatusCompleted, Result: result, ResultRefs: json.RawMessage(`{}`)}), nil
 	}
 
-	if plan.RouteKind == RouteKindRemote {
-		route, call, dispatchMessageID, eventIDs, err := s.dispatchRemote(ctx, req, plan, route, call, input.Input, idempotencyKey, eventIDs)
-		if err != nil {
-			route, call, eventIDs, markErr := s.markFailed(ctx, req, route.RouteID, call.CapabilityCallID, "remote.dispatch_failed", err.Error(), decision.PolicyDecisionID, approvalID, grantID, eventIDs)
-			if markErr != nil {
-				return CapabilityCallOutcome{}, markErr
-			}
-			return outcome(route, call, eventIDs, nil), nil
-		}
-		out := outcome(route, call, eventIDs, nil)
-		out.DispatchMessageID = dispatchMessageID
-		return out, nil
-	}
-
-	adapter, ok := s.adapterFor(plan)
-	if !ok {
-		if s.Registry == nil {
-			message := fmt.Sprintf("no local provider adapter registered for %s", plan.ProviderAddress)
-			route, call, eventIDs, err = s.markFailed(ctx, req, route.RouteID, call.CapabilityCallID, "provider.adapter_missing", message, decision.PolicyDecisionID, approvalID, grantID, eventIDs)
-			if err != nil {
-				return CapabilityCallOutcome{}, err
-			}
-			return outcome(route, call, eventIDs, nil), nil
-		}
-		adapter = NewDeclarativeRuntimeAdapter(capabilities.NewService(s.DB), s.Registry)
-	}
-
-	route, call, eventIDs, err = s.markDispatched(ctx, req, route.RouteID, call.CapabilityCallID, eventIDs)
+	route, call, dispatchMessageID, err := s.dispatchRemote(ctx, plan, route, call, input.Input, idempotencyKey)
 	if err != nil {
-		return CapabilityCallOutcome{}, err
-	}
-
-	execResult, err := adapter.Execute(ctx, ExecutionContext{
-		RouteID:                 route.RouteID,
-		CapabilityCallID:        call.CapabilityCallID,
-		CorrelationID:           route.CorrelationID,
-		ActorID:                 route.ActorID,
-		OriginNodeID:            route.OriginNodeID,
-		ScopeID:                 pointerValue(route.OriginScopeID),
-		TargetNodeID:            route.TargetNodeID,
-		ProviderID:              route.ProviderID,
-		CapabilityEndpointID:    route.CapabilityEndpointID,
-		ActiveEndpointVersionID: plan.ActiveEndpointVersionID,
-		Operation:               call.Operation,
-		PolicyDecisionID:        decision.PolicyDecisionID,
-		GrantID:                 grantID,
-	}, input.Input)
-	// Execution may have created a job before its caller cancelled. Receipt
-	// persistence must not inherit that cancellation or lose the job identity.
-	executionContextErr := ctx.Err()
-	ctx, receiptCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer receiptCancel()
-	if err != nil {
-		code := "provider.execution_failed"
-		message := err.Error()
-		if runtimeCode, runtimeMessage, ok := RuntimeFailureCode(err); ok {
-			code = runtimeCode
-			message = runtimeMessage
-		}
-		route, call, eventIDs, markErr := s.markFailedWithResult(ctx, req, route.RouteID, call.CapabilityCallID, code, message, decision.PolicyDecisionID, approvalID, grantID, execResult.JobID, objectOrDefault(execResult.Result), objectOrDefault(execResult.ResultRefs), eventIDs)
-		if markErr != nil {
-			return outcome(route, call, eventIDs, &execResult), markErr
-		}
-		if executionContextErr != nil {
-			return outcome(route, call, eventIDs, &execResult), executionContextErr
-		}
-		return outcome(route, call, eventIDs, &execResult), nil
-	}
-	eventIDs = append(eventIDs, execResult.EventIDs...)
-	if err := s.persistServiceManagerObservation(ctx, req, route.ProviderID, route.CapabilityEndpointID, objectOrDefault(execResult.Result), time.Now().UTC()); err != nil {
-		route, call, eventIDs, markErr := s.markFailedWithResult(ctx, req, route.RouteID, call.CapabilityCallID, "provider.health_projection_failed", err.Error(), decision.PolicyDecisionID, approvalID, grantID, execResult.JobID, objectOrDefault(execResult.Result), objectOrDefault(execResult.ResultRefs), eventIDs)
+		route, call, markErr := s.markFailed(ctx, route.RouteID, call.CapabilityCallID, "remote.dispatch_failed", err.Error(), decision.PolicyDecisionID, approvalID, grantID)
 		if markErr != nil {
 			return CapabilityCallOutcome{}, markErr
 		}
-		return outcome(route, call, eventIDs, &execResult), nil
+		return outcome(route, call, nil), nil
 	}
-
-	if grantID != "" {
-		grant, err := s.Policy.ConsumeGrant(ctx, routeEventRequest(req, route), policy.GrantConsumeInput{
-			GrantRef:         grantID,
-			Reason:           "capability_call_executed",
-			RouteID:          route.RouteID,
-			CapabilityCallID: call.CapabilityCallID,
-		})
-		if err != nil {
-			route, call, eventIDs, markErr := s.markFailedWithResult(ctx, req, route.RouteID, call.CapabilityCallID, "grant.consume_failed", err.Error(), decision.PolicyDecisionID, approvalID, grantID, execResult.JobID, objectOrDefault(execResult.Result), objectOrDefault(execResult.ResultRefs), eventIDs)
-			if markErr != nil {
-				return CapabilityCallOutcome{}, markErr
-			}
-			return outcome(route, call, eventIDs, nil), nil
-		}
-		grantID = grant.GrantID
-	}
-
-	if execResult.Status == CapabilityCallStatusFailed {
-		message := "provider returned failed execution status"
-		route, call, eventIDs, err = s.markFailedWithResult(ctx, req, route.RouteID, call.CapabilityCallID, "provider.execution_failed", message, decision.PolicyDecisionID, approvalID, grantID, execResult.JobID, objectOrDefault(execResult.Result), objectOrDefault(execResult.ResultRefs), eventIDs)
-		if err != nil {
-			return CapabilityCallOutcome{}, err
-		}
-		return outcome(route, call, eventIDs, &execResult), nil
-	}
-	if execResult.Status != "" && execResult.Status != CapabilityCallStatusCompleted {
-		message := fmt.Sprintf("provider returned unsupported execution status: %s", execResult.Status)
-		route, call, eventIDs, err = s.markFailedWithResult(ctx, req, route.RouteID, call.CapabilityCallID, "provider.unsupported_status", message, decision.PolicyDecisionID, approvalID, grantID, execResult.JobID, objectOrDefault(execResult.Result), objectOrDefault(execResult.ResultRefs), eventIDs)
-		if err != nil {
-			return CapabilityCallOutcome{}, err
-		}
-		return outcome(route, call, eventIDs, &execResult), nil
-	}
-
-	route, call, eventIDs, err = s.markCompleted(ctx, req, route.RouteID, call.CapabilityCallID, objectOrDefault(execResult.Result), objectOrDefault(execResult.ResultRefs), execResult.JobID, eventIDs)
-	if err != nil {
-		return CapabilityCallOutcome{}, err
-	}
-	return outcome(route, call, eventIDs, &execResult), nil
+	out := outcome(route, call, nil)
+	out.DispatchMessageID = dispatchMessageID
+	return out, nil
 }
 
 func (s Service) PlanRoute(ctx context.Context, req requestctx.Context, input CapabilityCallInput) (RoutePlan, error) {
@@ -268,6 +175,12 @@ func (s Service) PlanRoute(ctx context.Context, req requestctx.Context, input Ca
 	if err != nil {
 		return RoutePlan{}, err
 	}
+	if failure := retiredExecution(planned.CapabilityAddress, planned.RuntimeBindingKind); failure != nil {
+		return RoutePlan{}, failure
+	}
+	if planned.ProviderType == capabilities.ProviderTypeService {
+		return RoutePlan{}, serviceOperationRetired()
+	}
 	if planned.EndpointStatus != "active" {
 		return RoutePlan{}, fmt.Errorf("capability endpoint is not active: %s", planned.EndpointStatus)
 	}
@@ -277,7 +190,7 @@ func (s Service) PlanRoute(ctx context.Context, req requestctx.Context, input Ca
 	if planned.TargetNodeStatus != "active" {
 		return RoutePlan{}, fmt.Errorf("target node is not active: %s", planned.TargetNodeStatus)
 	}
-	if !providerHealthAllowsRouting(planned.ProviderHealth, planned.ProviderAvailable) && !serviceManagementEndpointAllowsUnhealthyRouting(planned) {
+	if !providerHealthAllowsRouting(planned.ProviderHealth, planned.ProviderAvailable) {
 		return RoutePlan{}, fmt.Errorf("provider is not routable: health=%s availability=%s", planned.ProviderHealth, planned.ProviderAvailable)
 	}
 	if err := projects.EnsureRuntimeActive(ctx, s.DB, projects.RuntimeRef{
@@ -299,11 +212,12 @@ func (s Service) PlanRoute(ctx context.Context, req requestctx.Context, input Ca
 	planned.OriginNodeID = originNodeID
 	planned.OriginScopeID = scopeID
 	planned.RuntimeNodeID = planned.TargetNodeID
-	planned.RouteKind = RouteKindLocal
-	if planned.TargetNodeID != originNodeID || projectArchiveSystemEndpointRequiresNodeDispatch(planned) || serviceManagerNodeEndpointRequiresNodeDispatch(planned) || applicationSystemEndpointRequiresNodeDispatch(planned) || basicSystemEndpointRequiresNodeDispatch(planned) {
-		planned.RouteKind = RouteKindRemote
-		planned.ExecutionMode = ExecutionModeImmediate
+	if !projectArchiveSystemEndpointRequiresNodeDispatch(planned) &&
+		!applicationSystemEndpointRequiresNodeDispatch(planned) {
+		return RoutePlan{}, NewExecutionFailure("routing.owner_required", "This operation has no authorized node owner route. Use the owning service directly.", nil)
 	}
+	planned.RouteKind = RouteKindRemote
+	planned.ExecutionMode = ExecutionModeImmediate
 
 	selectedPath := mustJSON(map[string]any{
 		"route_kind":                 planned.RouteKind,
@@ -335,37 +249,6 @@ func (s Service) PlanRoute(ctx context.Context, req requestctx.Context, input Ca
 	return planned.RoutePlan, nil
 }
 
-// These advertised handlers live in node-agent, not loomd's runtime registry.
-func basicSystemEndpointRequiresNodeDispatch(target plannedTarget) bool {
-	if target.TargetNodeStatus != "active" || target.ProviderType != capabilities.ProviderTypeSystem ||
-		target.ProviderStatus != capabilities.ProviderStatusActive || target.EndpointStatus != capabilities.EndpointStatusActive ||
-		target.EndpointVersionStatus != capabilities.EndpointVersionStatusActive || target.ActiveEndpointVersionID == "" || target.RuntimeBindingID != "" ||
-		(target.EndpointName != "echo" && target.EndpointName != "status.read") {
-		return false
-	}
-	p, err := capabilities.ParseProviderAddress(target.ProviderAddress)
-	if err != nil || !strings.HasPrefix(p.ScopePath, "workspace/") || target.ProviderAddress != capabilities.NodeSystemProviderAddress(strings.TrimPrefix(p.ScopePath, "workspace/")) {
-		return false
-	}
-	a, err := capabilities.ParseAddress(target.CapabilityAddress)
-	if err != nil || a.ScopePath != p.ScopePath || a.ProviderKey != p.ProviderKey || a.CapabilityName != target.EndpointName {
-		return false
-	}
-	var marker struct {
-		Source       string `json:"source"`
-		Handler      string `json:"handler"`
-		Execution    string `json:"execution"`
-		SliceEnabled bool   `json:"slice_enabled"`
-	}
-	d := json.NewDecoder(bytes.NewReader(target.EndpointVersionManifest))
-	d.DisallowUnknownFields()
-	if d.Decode(&marker) != nil {
-		return false
-	}
-	var extra any
-	return d.Decode(&extra) == io.EOF && marker.Source == "loom-node-agent" && marker.Handler == "system."+target.EndpointName && marker.Execution == "remote_node" && marker.SliceEnabled
-}
-
 func (s Service) resolvePlannedTarget(ctx context.Context, target string) (plannedTarget, error) {
 	var out plannedTarget
 	err := s.DB.QueryRowContext(ctx, `
@@ -374,10 +257,7 @@ func (s Service) resolvePlannedTarget(ctx context.Context, target string) (plann
 			e.compact_address,
 			e.capability_class_id,
 			COALESCE(e.active_endpoint_version_id, ''),
-			e.form,
 			e.status,
-			e.risk_level,
-			e.execution_authorization_level,
 			p.provider_id,
 			p.compact_address,
 			p.status,
@@ -388,12 +268,10 @@ func (s Service) resolvePlannedTarget(ctx context.Context, target string) (plann
 			COALESCE(h.health_status, 'unknown'),
 			COALESCE(h.availability_status, 'unknown'),
 			e.endpoint_name,
-			e.metadata,
 			COALESCE(ev.status, ''),
 			COALESCE(ev.manifest_json, '{}'::jsonb),
 			COALESCE(b.runtime_binding_id, ''),
-			COALESCE(b.runtime_kind, ''),
-			COALESCE(b.status, '')
+			COALESCE(b.runtime_kind, '')
 		FROM capabilities.capability_endpoints e
 		JOIN capabilities.providers p ON p.provider_id = e.provider_id
 		JOIN nodes.nodes n ON n.node_id = p.node_id
@@ -408,10 +286,7 @@ func (s Service) resolvePlannedTarget(ctx context.Context, target string) (plann
 		&out.CapabilityAddress,
 		&out.CapabilityClassID,
 		&out.ActiveEndpointVersionID,
-		&out.CapabilityForm,
 		&out.EndpointStatus,
-		&out.EndpointRiskLevel,
-		&out.AuthorizationLevel,
 		&out.ProviderID,
 		&out.ProviderAddress,
 		&out.ProviderStatus,
@@ -422,12 +297,10 @@ func (s Service) resolvePlannedTarget(ctx context.Context, target string) (plann
 		&out.ProviderHealth,
 		&out.ProviderAvailable,
 		&out.EndpointName,
-		&out.EndpointMetadata,
 		&out.EndpointVersionStatus,
 		&out.EndpointVersionManifest,
 		&out.RuntimeBindingID,
 		&out.RuntimeBindingKind,
-		&out.RuntimeBindingStatus,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return plannedTarget{}, fmt.Errorf("capability endpoint was not found: %s", target)
@@ -435,8 +308,6 @@ func (s Service) resolvePlannedTarget(ctx context.Context, target string) (plann
 	if err != nil {
 		return plannedTarget{}, err
 	}
-	out.RouteKind = RouteKindLocal
-	out.ExecutionMode = executionModeForForm(out.CapabilityForm)
 	return out, nil
 }
 
@@ -474,61 +345,10 @@ func projectArchiveSystemEndpointRequiresNodeDispatch(target plannedTarget) bool
 		marker.Execution == "remote_node" && marker.ExplicitAuthorization && marker.SliceEnabled
 }
 
-// Service managers execute on the authenticated owner node, including when the
-// caller originates there. Remote denotes node transport; loomd has no local
-// service-manager executor. Reuse the registry identity gate, not just the name.
-func serviceManagerNodeEndpointRequiresNodeDispatch(target plannedTarget) bool {
-	if target.ProviderStatus != capabilities.ProviderStatusActive || target.TargetNodeStatus != "active" {
-		return false
-	}
-	_, ok := serviceManagementEndpointOperation(target)
-	return ok
-}
-
-func serviceManagementEndpointAllowsUnhealthyRouting(target plannedTarget) bool {
-	_, ok := serviceManagementEndpointOperation(target)
-	return ok
-}
-
-func serviceManagementEndpointOperation(target plannedTarget) (string, bool) {
-	if target.ProviderType != capabilities.ProviderTypeService || target.EndpointStatus != capabilities.EndpointStatusActive || target.EndpointName == "" ||
-		target.ActiveEndpointVersionID == "" || target.RuntimeBindingID == "" ||
-		target.EndpointVersionStatus != capabilities.EndpointVersionStatusActive ||
-		target.RuntimeBindingKind != capabilities.RuntimeKindServiceManager ||
-		target.RuntimeBindingStatus != capabilities.RuntimeBindingStatusActive {
-		return "", false
-	}
-	operation := strings.TrimPrefix(target.EndpointName, "service.")
-	if operation == target.EndpointName {
-		return "", false
-	}
-	if !serviceobservation.StandardOperation(operation) {
-		return "", false
-	}
-	var metadata struct {
-		Source    string `json:"source"`
-		Operation string `json:"operation"`
-	}
-	if json.Unmarshal(target.EndpointMetadata, &metadata) != nil || metadata.Source != "service_registry" || metadata.Operation != operation {
-		return "", false
-	}
-	return operation, true
-}
-
-func (s Service) adapterFor(plan RoutePlan) (ProviderAdapter, bool) {
-	if s.Registry == nil {
-		return nil, false
-	}
-	if adapter, ok := s.Registry.Adapter(plan.ProviderID); ok {
-		return adapter, true
-	}
-	return s.Registry.Adapter(plan.ProviderAddress)
-}
-
-func (s Service) createPlanned(ctx context.Context, req requestctx.Context, plan RoutePlan, input CapabilityCallInput, idempotencyKey string) (Route, CapabilityCall, []string, error) {
+func (s Service) createPlanned(ctx context.Context, req requestctx.Context, plan RoutePlan, input CapabilityCallInput, idempotencyKey string) (Route, CapabilityCall, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return Route{}, CapabilityCall{}, nil, err
+		return Route{}, CapabilityCall{}, err
 	}
 	defer tx.Rollback()
 
@@ -565,7 +385,7 @@ func (s Service) createPlanned(ctx context.Context, req requestctx.Context, plan
 		objectOrDefault(input.Metadata),
 	))
 	if err != nil {
-		return Route{}, CapabilityCall{}, nil, err
+		return Route{}, CapabilityCall{}, err
 	}
 
 	call, err := scanCapabilityCall(tx.QueryRowContext(ctx, capabilityCallSelectSQL(`
@@ -598,32 +418,19 @@ func (s Service) createPlanned(ctx context.Context, req requestctx.Context, plan
 		objectOrDefault(input.Metadata),
 	))
 	if err != nil {
-		return Route{}, CapabilityCall{}, nil, err
+		return Route{}, CapabilityCall{}, err
 	}
-
-	eventReq := routeEventRequest(req, route)
-	eventIDs := []string{}
-	event, err := appendRouteEvent(ctx, tx, eventReq, route, events.TypeRouteCreated, "planned", "route_created", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, nil, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	event, err = appendCallEvent(ctx, tx, eventReq, route, call, events.TypeCapabilityCallCreated, "planned", "capability_call_created", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, nil, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
 
 	if err := tx.Commit(); err != nil {
-		return Route{}, CapabilityCall{}, nil, err
+		return Route{}, CapabilityCall{}, err
 	}
-	return route, call, eventIDs, nil
+	return route, call, nil
 }
 
-func (s Service) markApprovalRequired(ctx context.Context, req requestctx.Context, routeID, callID, policyDecisionID, approvalID, grantID string, eventIDs []string) (Route, CapabilityCall, []string, error) {
+func (s Service) markApprovalRequired(ctx context.Context, routeID, callID, policyDecisionID, approvalID, grantID string) (Route, CapabilityCall, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
 	defer tx.Rollback()
 	route, err := scanRoute(tx.QueryRowContext(ctx, routeSelectSQL(`
@@ -636,7 +443,7 @@ func (s Service) markApprovalRequired(ctx context.Context, req requestctx.Contex
 		WHERE route_id = $1
 	`), routeID, policyDecisionID, approvalID, grantID))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
 	call, err := scanCapabilityCall(tx.QueryRowContext(ctx, capabilityCallSelectSQL(`
 		UPDATE routing.capability_calls
@@ -648,29 +455,18 @@ func (s Service) markApprovalRequired(ctx context.Context, req requestctx.Contex
 		WHERE capability_call_id = $1
 	`), callID, policyDecisionID, approvalID, grantID))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
-	eventReq := routeEventRequest(req, route)
-	event, err := appendRouteEvent(ctx, tx, eventReq, route, events.TypeRouteWaitingForApproval, route.Status, "approval_required", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	event, err = appendCallEvent(ctx, tx, eventReq, route, call, events.TypeCapabilityCallApprovalReq, call.Status, "approval_required", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
 	if err := tx.Commit(); err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
-	return route, call, eventIDs, nil
+	return route, call, nil
 }
 
-func (s Service) markAuthorized(ctx context.Context, req requestctx.Context, routeID, callID, policyDecisionID, approvalID, grantID string, eventIDs []string) (Route, CapabilityCall, []string, error) {
+func (s Service) markAuthorized(ctx context.Context, routeID, callID, policyDecisionID, approvalID, grantID string) (Route, CapabilityCall, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
 	defer tx.Rollback()
 	route, err := scanRoute(tx.QueryRowContext(ctx, routeSelectSQL(`
@@ -684,7 +480,7 @@ func (s Service) markAuthorized(ctx context.Context, req requestctx.Context, rou
 		WHERE route_id = $1
 	`), routeID, policyDecisionID, approvalID, grantID))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
 	call, err := scanCapabilityCall(tx.QueryRowContext(ctx, capabilityCallSelectSQL(`
 		UPDATE routing.capability_calls
@@ -696,71 +492,18 @@ func (s Service) markAuthorized(ctx context.Context, req requestctx.Context, rou
 		WHERE capability_call_id = $1
 	`), callID, policyDecisionID, approvalID, grantID))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
-	eventReq := routeEventRequest(req, route)
-	event, err := appendRouteEvent(ctx, tx, eventReq, route, events.TypeRouteAuthorized, route.Status, "route_authorized", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	event, err = appendCallEvent(ctx, tx, eventReq, route, call, events.TypeCapabilityCallAuthorized, call.Status, "capability_call_authorized", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
 	if err := tx.Commit(); err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
-	return route, call, eventIDs, nil
+	return route, call, nil
 }
 
-func (s Service) markDispatched(ctx context.Context, req requestctx.Context, routeID, callID string, eventIDs []string) (Route, CapabilityCall, []string, error) {
+func (s Service) markCompleted(ctx context.Context, routeID, callID string, result, resultRefs json.RawMessage, jobID string) (Route, CapabilityCall, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	defer tx.Rollback()
-	route, err := scanRoute(tx.QueryRowContext(ctx, routeSelectSQL(`
-		UPDATE routing.routes
-		SET status = 'dispatched',
-		    dispatched_at = COALESCE(dispatched_at, now()),
-		    updated_at = now()
-		WHERE route_id = $1
-	`), routeID))
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	call, err := scanCapabilityCall(tx.QueryRowContext(ctx, capabilityCallSelectSQL(`
-		UPDATE routing.capability_calls
-		SET status = 'dispatched',
-		    updated_at = now()
-		WHERE capability_call_id = $1
-	`), callID))
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventReq := routeEventRequest(req, route)
-	event, err := appendRouteEvent(ctx, tx, eventReq, route, events.TypeRouteDispatched, route.Status, "route_dispatched", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	event, err = appendCallEvent(ctx, tx, eventReq, route, call, events.TypeCapabilityCallDispatched, call.Status, "capability_call_dispatched", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	if err := tx.Commit(); err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	return route, call, eventIDs, nil
-}
-
-func (s Service) markCompleted(ctx context.Context, req requestctx.Context, routeID, callID string, result, resultRefs json.RawMessage, jobID string, eventIDs []string) (Route, CapabilityCall, []string, error) {
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
 	defer tx.Rollback()
 	route, err := scanRoute(tx.QueryRowContext(ctx, routeSelectSQL(`
@@ -772,7 +515,7 @@ func (s Service) markCompleted(ctx context.Context, req requestctx.Context, rout
 		WHERE route_id = $1
 	`), routeID, jobID))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
 	call, err := scanCapabilityCall(tx.QueryRowContext(ctx, capabilityCallSelectSQL(`
 		UPDATE routing.capability_calls
@@ -785,33 +528,22 @@ func (s Service) markCompleted(ctx context.Context, req requestctx.Context, rout
 		WHERE capability_call_id = $1
 	`), callID, jobID, objectOrDefault(result), objectOrDefault(resultRefs)))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
-	eventReq := routeEventRequest(req, route)
-	event, err := appendRouteEvent(ctx, tx, eventReq, route, events.TypeRouteCompleted, route.Status, "route_completed", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	event, err = appendCallEvent(ctx, tx, eventReq, route, call, events.TypeCapabilityCallCompleted, call.Status, "capability_call_completed", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
 	if err := tx.Commit(); err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
-	return route, call, eventIDs, nil
+	return route, call, nil
 }
 
-func (s Service) markFailed(ctx context.Context, req requestctx.Context, routeID, callID, code, message, policyDecisionID, approvalID, grantID string, eventIDs []string) (Route, CapabilityCall, []string, error) {
-	return s.markFailedWithResult(ctx, req, routeID, callID, code, message, policyDecisionID, approvalID, grantID, "", json.RawMessage(`{}`), json.RawMessage(`{}`), eventIDs)
+func (s Service) markFailed(ctx context.Context, routeID, callID, code, message, policyDecisionID, approvalID, grantID string) (Route, CapabilityCall, error) {
+	return s.markFailedWithResult(ctx, routeID, callID, code, message, policyDecisionID, approvalID, grantID, "", json.RawMessage(`{}`), json.RawMessage(`{}`))
 }
 
-func (s Service) markFailedWithResult(ctx context.Context, req requestctx.Context, routeID, callID, code, message, policyDecisionID, approvalID, grantID, jobID string, result, resultRefs json.RawMessage, eventIDs []string) (Route, CapabilityCall, []string, error) {
+func (s Service) markFailedWithResult(ctx context.Context, routeID, callID, code, message, policyDecisionID, approvalID, grantID, jobID string, result, resultRefs json.RawMessage) (Route, CapabilityCall, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
 	defer tx.Rollback()
 	route, err := scanRoute(tx.QueryRowContext(ctx, routeSelectSQL(`
@@ -828,7 +560,7 @@ func (s Service) markFailedWithResult(ctx context.Context, req requestctx.Contex
 		WHERE route_id = $1
 	`), routeID, policyDecisionID, approvalID, grantID, code, message, jobID))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
 	call, err := scanCapabilityCall(tx.QueryRowContext(ctx, capabilityCallSelectSQL(`
 		UPDATE routing.capability_calls
@@ -846,106 +578,15 @@ func (s Service) markFailedWithResult(ctx context.Context, req requestctx.Contex
 		WHERE capability_call_id = $1
 	`), callID, policyDecisionID, approvalID, grantID, code, message, jobID, objectOrDefault(result), objectOrDefault(resultRefs)))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
-	eventReq := routeEventRequest(req, route)
-	event, err := appendRouteEvent(ctx, tx, eventReq, route, events.TypeRouteFailed, route.Status, code, map[string]any{"message": message})
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	event, err = appendCallEvent(ctx, tx, eventReq, route, call, events.TypeCapabilityCallFailed, call.Status, code, map[string]any{"message": message})
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
 	if err := tx.Commit(); err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
-	return route, call, eventIDs, nil
+	return route, call, nil
 }
 
-func appendRouteEvent(ctx context.Context, tx *sql.Tx, req requestctx.Context, route Route, eventType, status, result string, extra map[string]any) (events.Event, error) {
-	payload := routeEventPayload(route)
-	for key, value := range extra {
-		payload[key] = value
-	}
-	return events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       eventType,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         pointerValue(route.OriginScopeID),
-		TargetKind:      "route",
-		TargetID:        route.RouteID,
-		RouteID:         route.RouteID,
-		JobID:           pointerValue(route.JobID),
-		Status:          status,
-		Result:          result,
-		Payload:         payload,
-		VisibilityClass: "internal",
-	})
-}
-
-func appendCallEvent(ctx context.Context, tx *sql.Tx, req requestctx.Context, route Route, call CapabilityCall, eventType, status, result string, extra map[string]any) (events.Event, error) {
-	payload := callEventPayload(route, call)
-	for key, value := range extra {
-		payload[key] = value
-	}
-	return events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       eventType,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         pointerValue(call.ScopeID),
-		TargetKind:      "capability_call",
-		TargetID:        call.CapabilityCallID,
-		RouteID:         route.RouteID,
-		JobID:           pointerValue(call.JobID),
-		Status:          status,
-		Result:          result,
-		Payload:         payload,
-		VisibilityClass: "internal",
-	})
-}
-
-func routeEventPayload(route Route) map[string]any {
-	return map[string]any{
-		"route_id":               route.RouteID,
-		"capability_call_status": "",
-		"actor_id":               route.ActorID,
-		"origin_node_id":         route.OriginNodeID,
-		"target_node_id":         route.TargetNodeID,
-		"provider_id":            route.ProviderID,
-		"capability_endpoint_id": route.CapabilityEndpointID,
-		"policy_decision_id":     pointerValue(route.PolicyDecisionID),
-		"approval_id":            pointerValue(route.ApprovalID),
-		"grant_id":               pointerValue(route.GrantID),
-		"job_id":                 pointerValue(route.JobID),
-		"route_kind":             route.RouteKind,
-		"execution_mode":         route.ExecutionMode,
-		"status":                 route.Status,
-	}
-}
-
-func callEventPayload(route Route, call CapabilityCall) map[string]any {
-	return map[string]any{
-		"route_id":               route.RouteID,
-		"capability_call_id":     call.CapabilityCallID,
-		"actor_id":               call.ActorID,
-		"origin_node_id":         call.OriginNodeID,
-		"target_node_id":         call.TargetNodeID,
-		"provider_id":            call.ProviderID,
-		"capability_endpoint_id": call.CapabilityEndpointID,
-		"operation":              call.Operation,
-		"policy_decision_id":     pointerValue(call.PolicyDecisionID),
-		"approval_id":            pointerValue(call.ApprovalID),
-		"grant_id":               pointerValue(call.GrantID),
-		"job_id":                 pointerValue(call.JobID),
-		"execution_mode":         call.ExecutionMode,
-		"status":                 call.Status,
-	}
-}
-
-func outcome(route Route, call CapabilityCall, eventIDs []string, execResult *ExecutionResult) CapabilityCallOutcome {
+func outcome(route Route, call CapabilityCall, execResult *ExecutionResult) CapabilityCallOutcome {
 	out := CapabilityCallOutcome{
 		Route:            route,
 		CapabilityCall:   call,
@@ -955,7 +596,6 @@ func outcome(route Route, call CapabilityCall, eventIDs []string, execResult *Ex
 		JobID:            pointerValue(call.JobID),
 		Result:           objectOrDefault(call.ResultJSON),
 		ResultRefs:       objectOrDefault(call.ResultRefsJSON),
-		EventIDs:         eventIDs,
 		Status:           call.Status,
 		ErrorCode:        pointerValue(call.ErrorCode),
 		ErrorMessage:     pointerValue(call.ErrorMessage),
@@ -994,33 +634,10 @@ func normalizeCallInput(input CapabilityCallInput) (CapabilityCallInput, error) 
 	return input, nil
 }
 
-func executionModeForForm(form string) string {
-	switch strings.TrimSpace(form) {
-	case "job":
-		return ExecutionModeJob
-	case "session":
-		return ExecutionModeSession
-	case "stream", "subscription":
-		return ExecutionModeStream
-	default:
-		return ExecutionModeImmediate
-	}
-}
-
 func providerHealthAllowsRouting(health, availability string) bool {
 	health = strings.TrimSpace(health)
 	availability = strings.TrimSpace(availability)
 	return (health == "ok" || health == "degraded") && (availability == "available" || availability == "limited")
-}
-
-func routeEventRequest(req requestctx.Context, route Route) requestctx.Context {
-	out := req
-	out.ActorID = route.ActorID
-	out.OriginNodeID = route.OriginNodeID
-	if route.OriginScopeID != nil {
-		out.ScopeID = *route.OriginScopeID
-	}
-	return out
 }
 
 func capabilityOperation(address string) string {
@@ -1062,11 +679,9 @@ func applicationSystemEndpointRequiresNodeDispatch(target plannedTarget) bool {
 	if target.TargetNodeStatus != "active" || target.ProviderType != capabilities.ProviderTypeSystem || target.ProviderStatus != capabilities.ProviderStatusActive || target.EndpointStatus != capabilities.EndpointStatusActive || target.EndpointVersionStatus != capabilities.EndpointVersionStatusActive || target.ActiveEndpointVersionID == "" || target.RuntimeBindingID != "" {
 		return false
 	}
-	valid := false
-	for _, op := range []string{"inspect", "apply", "retire", "prerequisites", "browse", "action"} {
-		valid = valid || target.EndpointName == "project.application."+op
-	}
-	if !valid {
+	switch target.EndpointName {
+	case "project.application.inspect", "project.application.retire", "project.application.prerequisites":
+	default:
 		return false
 	}
 	p, e := capabilities.ParseProviderAddress(target.ProviderAddress)

@@ -456,6 +456,7 @@ func renderWorkerRuns(cmd *cobra.Command, runs []workers.WorkerRun) {
 	_ = writer.Flush()
 	for _, run := range runs {
 		renderWorkerAdmissionWarning(cmd, run)
+		renderWorkerCapacity(cmd.OutOrStdout(), run)
 	}
 }
 
@@ -470,6 +471,7 @@ func renderWorkerRunOnce(cmd *cobra.Command, result workers.RunOnceResult) {
 		fmt.Fprintf(cmd.OutOrStdout(), "Summary: %s\n", summary)
 	}
 	renderWorkerAdmissionWarning(cmd, result.Run)
+	renderWorkerCapacity(cmd.OutOrStdout(), result.Run)
 	if counters := workerCountersText(result.Run.CountersJSON); counters != "-" {
 		fmt.Fprintf(cmd.OutOrStdout(), "Counters: %s\n", counters)
 	}

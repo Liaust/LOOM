@@ -31,6 +31,60 @@ func inodeAt(parent *os.File, name string) (inodeIdentity, bool, error) {
 	return inodeIdentity{Device: uint64(stat.Dev), Inode: stat.Ino}, true, nil
 }
 
+var errDestinationBinding = errors.New("destination already has an active file identity")
+
+// Prove absence at the fenced name before recording a binding for retirement.
+// On replay only the already recorded binding can be retired.
+func checkRenameBinding(ctx context.Context, store Store, op *Operation, destination *sourceDirectory, name string) error {
+	if destination != nil {
+		if err := destination.check(); err != nil {
+			return err
+		}
+		if err := checkNameAlias(destination.current(), name); err != nil {
+			return err
+		}
+		var stat unix.Stat_t
+		err := unix.Fstatat(destination.fd(), name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			return errDestinationBinding
+		}
+		if !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+		if err := destination.check(); err != nil {
+			return err
+		}
+	}
+	file, err := store.FileAt(ctx, op.File.CollectionID, op.DestinationKey)
+	if errors.Is(err, sql.ErrNoRows) && op.VacantDestination == nil {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if destination == nil {
+		if op.VacantDestination != nil && file == *op.VacantDestination {
+			return nil
+		}
+		return ErrPathBusy
+	}
+	if file.RelativePath != op.Request.DestinationPath || file.Retained != nil || file.EntryKind != op.File.EntryKind {
+		return errDestinationBinding
+	}
+	if file.PathVersion >= uint64(1<<63-1) {
+		return fmt.Errorf("destination path version exhausted")
+	}
+	busy, err := store.FileOperationBusy(ctx, file.ID)
+	if err != nil {
+		return err
+	}
+	if busy {
+		return ErrPathBusy
+	}
+	op.VacantDestination = &file
+	return nil
+}
+
 // applyPath uses the source-parent journal for both operations. Rename transfers
 // the original inode (and thus its metadata); delete retains it as displaced.
 // Prepared operation rows reserve both paths until a terminal receipt commits.
@@ -60,19 +114,20 @@ func applyPath(ctx context.Context, store Store, src Source, op Operation) (out 
 		} else if busy {
 			return op, ErrPathBusy
 		}
-		if _, err := store.FileAt(ctx, op.File.CollectionID, key); err == nil {
-			return pathConflict(ctx, store, op, "destination already has an active file identity", nil, false)
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return op, err
-		}
 		op.DestinationKey = key
+		if op.PathStage != "" {
+			if err := checkRenameBinding(ctx, store, &op, nil, ""); err != nil {
+				return op, err
+			}
+		}
 	}
 	if op.PathStage == "" {
-		content, exists, err := readSource(parent, name)
+		var witness inodeIdentity
+		content, exists, err := readSourceWithIdentity(parent, name, &witness)
 		if err != nil {
 			return op, err
 		}
-		if !exists || !bytes.Equal(content, op.Base.Content) {
+		if !exists || !op.Base.matchesTextIdentity(witness) || !bytes.Equal(content, op.Base.Content) {
 			return pathConflict(ctx, store, op, "source diverged from exact path-operation base", content, exists)
 		}
 		if destination != nil {
@@ -82,6 +137,11 @@ func applyPath(ctx context.Context, store Store, src Source, op Operation) (out 
 			}
 			if exists {
 				return pathConflict(ctx, store, op, "rename destination exists", content, true)
+			}
+			if err := checkRenameBinding(ctx, store, &op, destination, destinationName); errors.Is(err, errDestinationBinding) {
+				return pathConflict(ctx, store, op, err.Error(), nil, false)
+			} else if err != nil {
+				return op, err
 			}
 		}
 		op.PathStage = "prepared"
@@ -135,11 +195,12 @@ func applyPath(ctx context.Context, store Store, src Source, op Operation) (out 
 		}
 	}
 	if !detached {
-		current, exists, err := readSource(parent, name)
+		var witness inodeIdentity
+		current, exists, err := readSourceWithIdentity(parent, name, &witness)
 		if err != nil {
 			return op, err
 		}
-		if !exists || !bytes.Equal(current, op.Base.Content) {
+		if !exists || !op.Base.matchesTextIdentity(witness) || !bytes.Equal(current, op.Base.Content) {
 			return pathConflict(ctx, store, op, "source diverged before displacement", current, exists)
 		}
 		if err := ctx.Err(); err != nil {
@@ -174,7 +235,7 @@ func applyPath(ctx context.Context, store Store, src Source, op Operation) (out 
 	}
 	op.MoveIdentity = &actual
 	op.RetainedHash = digest(displaced)
-	if !bytes.Equal(displaced, op.Base.Content) {
+	if !op.Base.matchesTextIdentity(actual) || !bytes.Equal(displaced, op.Base.Content) {
 		if err := restoreDisplaced(parent, name, journal); err != nil {
 			return op, err
 		}
@@ -257,7 +318,11 @@ func commitPathResult(ctx context.Context, store Store, op Operation) (Operation
 		file.Deleted = true
 		content = nil
 	}
-	base := makeBase(file, op.Request.Generation, exists, content)
+	var witness inodeIdentity
+	if exists {
+		witness = *op.MoveIdentity
+	}
+	base := makeTextBase(file, op.Request.Generation, exists, content, witness)
 	op.State = Accepted
 	if exists {
 		op.Reason = "renamed original inode"
@@ -271,7 +336,8 @@ func commitPathResult(ctx context.Context, store Store, op Operation) (Operation
 // A rename never adopts newly observed bytes as the incoming intent's base. Late
 // writes after movement hold finalization, so a bridge child edit cannot erase them.
 func verifyRenameResult(parent *sourceDirectory, name string, op Operation) error {
-	content, exists, err := readSource(parent, name)
+	var witness inodeIdentity
+	content, exists, err := readSourceWithIdentity(parent, name, &witness)
 	if err != nil {
 		return err
 	}
@@ -282,7 +348,7 @@ func verifyRenameResult(parent *sourceDirectory, name string, op Operation) erro
 	if err != nil {
 		return err
 	}
-	if !present || op.MoveIdentity == nil || actual != *op.MoveIdentity {
+	if !present || op.MoveIdentity == nil || witness != *op.MoveIdentity || actual != *op.MoveIdentity {
 		return fmt.Errorf("rename destination identity changed before acknowledgement; recovery required")
 	}
 	return nil

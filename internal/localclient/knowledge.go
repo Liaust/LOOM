@@ -41,6 +41,9 @@ func (c Client) ListKnowledgeNotesRoots(ctx context.Context, correlationID strin
 	if filter.IncludeInactive {
 		values.Set("include_inactive", strconv.FormatBool(filter.IncludeInactive))
 	}
+	if filter.OmitCounts {
+		values.Set("omit_counts", "true")
+	}
 	path := "/v1/knowledge/notes/roots"
 	if encoded := values.Encode(); encoded != "" {
 		path += "?" + encoded
@@ -141,6 +144,9 @@ func (c Client) GetKnowledgeNotesPassage(ctx context.Context, correlationID stri
 	if input.SourceLifecycle != "" {
 		query.Set("source_lifecycle", string(input.SourceLifecycle))
 	}
+	if input.RequireCurrent {
+		query.Set("require_current", "true")
+	}
 	return doJSON[knowledge.NotesPassage](c, ctx, http.MethodGet, "/v1/knowledge/notes/passages/"+url.PathEscape(input.KnowledgeChunkID)+"?"+query.Encode(), correlationID, nil)
 }
 
@@ -153,6 +159,13 @@ func (c Client) SearchKnowledgeNotes(ctx context.Context, correlationID string, 
 		return response.Envelope[knowledge.NotesSearchResultSet]{}, err
 	}
 	return doJSON[knowledge.NotesSearchResultSet](c, ctx, http.MethodPost, "/v1/knowledge/notes/search", correlationID, input)
+}
+
+// SearchRankedKnowledgeNotes uses a protected local profile and returns only
+// Core-admitted citations.
+func (c Client) SearchRankedKnowledgeNotes(ctx context.Context, correlationID string, input knowledge.NotesSearchInput) (response.Envelope[knowledge.NotesSearchAdmissionPage], error) {
+	input.Mode = "ranked"
+	return protectedKnowledgeRequest[knowledge.NotesSearchAdmissionPage](c, ctx, correlationID, "/v1/knowledge/notes/search", input)
 }
 
 func (c Client) SearchKnowledgeFiles(ctx context.Context, correlationID string, input knowledge.NotesSearchInput) (response.Envelope[knowledge.FileSearchResultSet], error) {

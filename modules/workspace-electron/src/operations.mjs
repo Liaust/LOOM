@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {BoxRoots,isBoxRef} from './box-roots.mjs';
+import {fileReviewBox,fileReviewQuery,validateFileReview} from './file-review.mjs';
 
 const TTL = 30_000;
 const LIMIT = 50;
@@ -11,6 +12,9 @@ const prose = value => {
   const clean=value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'').trim();
   return clean.length>16_000?`${clean.slice(0,16_000)}\n\n[Display limited to 16,000 characters; open the project source for the remainder.]`:clean;
 };
+const developmentFields = [['purpose', 'Purpose'], ['current_focus', 'Current focus'], ['progress', 'Progress'], ['blockers', 'Blockers'], ['next_action', 'Next action']];
+const developmentQualification = development => Array.isArray(development?.truncated_fields) && development.truncated_fields.length > 0
+  ? 'Some fields are excerpts. Open the project source for the complete text.' : '';
 const state = value => text(value, 80) || 'unknown';
 const at = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 'unknown';
@@ -58,21 +62,10 @@ function resourcePath(root, relative, box,rootRef='box') {
 }
 
 function projectRow(p) {
-  const status = state(p.status);
   return {
     id: text(p.project_id, 128), name: text(p.name, 160) || text(p.slug), description: text(p.description, 320),
-    owner: text(p.home_node_id || p.owner_actor_id) || 'loom', status,
-    posture: status === 'archived' ? 'archived' : ['working', 'passive'].includes(p.metadata?.work_state) ? p.metadata.work_state : 'unspecified',
-    legacyActive: status === 'active' && !Object.hasOwn(p.metadata || {}, 'work_state'),
+    owner: text(p.home_node_id || p.owner_actor_id) || 'loom',
     at: at(p.updated_at),
-  };
-}
-
-function loomSchedule(s) {
-  return {
-    id: text(s.schedule_id, 128), name: text(s.display_name) || text(s.schedule_key), owner: 'loom',
-    status: state(s.status), enabled: s.status === 'active', expression: text(s.schedule_expr), timezone: text(s.timezone) || null,
-    next: at(s.next_fire_at), last: at(s.last_fire_at), result: 'unknown',
   };
 }
 
@@ -166,10 +159,12 @@ export class Operations {
         if (controller.signal.aborted || error.name === 'AbortError') throw abort();
         failures++;
         if (!Number.isInteger(error.status)) networkFailures++;
-        errors.push(`${label} unavailable${Number.isInteger(error.status) ? ` (HTTP ${error.status})` : ''}.${previous?.sources[label] ? ' Showing its previous snapshot.' : ''}`);
-        if (previous?.sources[label]) {
-          sources[label] = previous.sources[label]; reused = true;
-          return structuredClone(previous.sources[label].data);
+        const projectSourceRefused = section === 'project' && ([401, 403, 404].includes(error.status) || (label === 'Declaration' && Number.isInteger(error.status)));
+        const prior = projectSourceRefused ? null : previous?.sources[label];
+        errors.push(`${label} unavailable${Number.isInteger(error.status) ? ` (HTTP ${error.status})` : ''}.${prior ? ' Showing its previous snapshot.' : ''}`);
+        if (prior) {
+          sources[label] = prior; reused = true;
+          return structuredClone(prior.data);
         }
         return null;
       }
@@ -201,13 +196,13 @@ export class Operations {
     const p = await load('Project', async signal => {
       const d = object(await this.read(base, {}, signal));
       const p = object(d.project);
-      return { ...projectRow(p), location: text(p.metadata?.v0_3_project_contract?.project_root || d.workspace_view?.root_path, 4096),
+      return { ...projectRow(p), retained: p.status === 'archived', location: text(p.metadata?.v0_3_project_contract?.project_root || d.workspace_view?.root_path, 4096),
         restore: p.status==='active'&&p.archive_state?.schema_version==='project.physical_archive_state.v1'&&p.archive_state.project_id===p.project_id&&p.archive_state.restore?.schema_version==='project.physical_restore_state.v1'&&p.archive_state.restore.phase==='complete'&&p.archive_state.restore.activation_state==='inactive'
           ? {operation:text(p.archive_state.restore.operation_id),at:at(p.archive_state.restore.restored_at)}:null,
         archive: p.archive_state?.schema_version === 'project.physical_archive_state.v1' && p.archive_state.project_id === p.project_id && p.archive_state.phase === 'complete' && p.archive_state.status === 'archived'
           ? { path: text(p.archive_state.archive_path,4096), operation:text(p.archive_state.operation_id), at:at(p.archive_state.archived_at) } : null };
     });
-    if(p?.status === 'archived') {
+    if(p?.retained) {
       const archive=await load('Archive location',async signal=>{
         const current=object(await this.read(`${base}/archive/inspect`,{},signal)).physical;
         if(!p.archive||current?.project_id!==p.id||current.archive_operation_id!==p.archive.operation||current.status!=='archived'||current.evidence_status!=='verified')throw Error('Verified current archive location unavailable.');
@@ -215,23 +210,24 @@ export class Operations {
         if(payload?.root!=='storage'||typeof payload.relative_path!=='string'||!payload.relative_path||path.posix.isAbsolute(payload.relative_path)||path.posix.normalize(payload.relative_path)!==payload.relative_path||payload.relative_path.split('/').includes('..'))throw Error('Invalid current archive location.');
         return {path:payload.relative_path,relocation:text(current.relocation_id,128)};
       });
-      const storage=await load('Storage root',async signal=>rows(await this.read('/v1/files/roots',{},signal)).find(r=>r.ref==='storage'&&r.available===true&&r.read_only===true));
+      const storage=await load('Storage root',async signal=>rows(await this.read('/v1/files/roots',{},signal)).find(r=>r.ref==='storage'&&r.available===true));
       const relative=archive&&path.posix.isAbsolute(storage?.source_path||'')?archive.path:undefined;
-      return {name:p.name,root:'storage',...(relative!==undefined?{path:relative}:{}),facts:{Status:'archived',Folder:relative!==undefined?path.posix.join(storage.source_path,relative):'Archive location unavailable',
+      return {name:p.name,root:'storage',...(relative!==undefined?{path:relative}:{}),facts:{Folder:relative!==undefined?path.posix.join(storage.source_path,relative):'Archive location unavailable',
         'Archive operation':p.archive?.operation||'Unverified','Archived at':p.archive?.at||'Unknown',...(archive?.relocation?{'Location operation':archive.relocation}:{}),'Evidence':'Verified current payload location with retained archive history; not a fresh cloud verification'},groups:[],
-        errors:relative===undefined?['The verified current archive location cannot be mapped to available read-only Storage.']:[]};
+        errors:relative===undefined?['The verified current archive location cannot be mapped to available Storage.']:[]};
     }
     if(p?.restore){
       const box=await load('Box root',async signal=>rows(await this.read('/v1/files/roots',{},signal)).find(r=>r.ref===rootRef&&r.available===true));
       const relative=boxPath(p.location,box?.source_path);
-      return {name:p.name,root:rootRef,...(relative!==undefined?{path:relative}:{}),facts:{Status:'active','Runtime':'Restored; inactive',Folder:p.location,'Restore operation':p.restore.operation,'Restored at':p.restore.at||'Unknown','Context scope':'Source files are available. Runtime and declaration activation remain inactive; no automatic reactivation was requested.'},groups:[],errors:relative===undefined?['The restored path could not be mapped to the current Box root.']:[]};
+      return {name:p.name,root:rootRef,...(relative!==undefined?{path:relative}:{}),facts:{'Runtime':'Inactive',Folder:p.location,'Restore operation':p.restore.operation,'Restored at':p.restore.at||'Unknown','Context scope':'Source files are available. Runtime and declaration activation remain inactive; no automatic reactivation was requested.'},groups:[],errors:relative===undefined?['The restored path could not be mapped to the current Box root.']:[]};
     }
     const d = await load('Declaration', async signal => {
-      const d = object(await this.read(`${base}/declaration-status`, {}, signal));
+      const d = object(await this.read(`${base}/declaration-status`, { development: 'full' }, signal));
+      if (p?.id && d.target?.project_id && p.id !== d.target.project_id) throw Error('Declaration resolved to another project.');
       return {
-        location: text(d.target?.project_root, 4096), lifecycle: text(d.lifecycle), workState: text(d.work_state),
-        development: Object.fromEntries(['posture', 'purpose', 'current_focus', 'progress', 'blockers', 'next_action'].map(key => [key, prose(d.development?.[key])])),
-        developmentDigest: text(d.development?.source_digest,128), developmentTruncated: Array.isArray(d.development?.truncated_fields)&&d.development.truncated_fields.length>0,
+        location: text(d.target?.project_root, 4096),
+        development: Object.fromEntries(['posture', ...developmentFields.map(([key]) => key)].map(key => [key, prose(d.development?.[key])])),
+        qualification: developmentQualification(d.development),
         resources: Object.entries(d.resources || {}).slice(0, 30).map(([name, r]) => ({ name: text(name), description: resourceDescription(r), relative: r.binding?.kind === 'repository' ? text(r.path, 4096) : '' })),
       };
     });
@@ -246,24 +242,14 @@ export class Operations {
     });
     const location = d?.location || p?.location, relative = boxPath(location, box);
     const basecamp=relative!==undefined?await this.basecampFor(relative,rootRef).catch(()=>null):null;
-    let development = d?.development || {}, developmentQualification;
-    if(d?.developmentTruncated){
-      const captured=await load('Development detail',async signal=>{
-        const snapshot=object(await this.read(`/v1/provenance/projects/${ref}`,{},signal)),full=snapshot.context?.development;
-        if(snapshot.project_id!==ref||!d.developmentDigest||full?.source_digest!==d.developmentDigest)return null;
-        return Object.fromEntries(['purpose','current_focus','progress','blockers','next_action'].filter(key=>typeof full[key]==='string'&&full[key]).map(key=>[key,prose(full[key])]));
-      });
-      if(captured){development={...development,...captured};developmentQualification='Captured development context matching the current declaration source. Bounded excerpts, not complete project files.';}
-      else developmentQualification='Summary only. Matching detailed development evidence is unavailable; open the project source for complete text.';
-    }
+    const development = d?.development || {};
     return {
       name: p?.name || ref, root: rootRef, ...(relative !== undefined ? { path: relative } : {}),...(basecamp?{basecamp}:{}), limited: true,
       facts: {
-        Status: p?.status || d?.lifecycle || 'unavailable', 'Work state': ['working','passive'].includes(d?.workState) ? d.workState : p?.posture || 'unknown',
         ...(location ? { Folder: location } : {}), Description: p?.description || '',
         'Development evidence': development.posture || 'unavailable', Purpose: development.purpose || '',
         Focus: development.current_focus || '', Progress: development.progress || '', Blockers: development.blockers || '', 'Next action': development.next_action || '',
-        ...(developmentQualification?{'Context scope':developmentQualification}:{}),
+        ...(d?.qualification ? {'Context scope': d.qualification} : {}),
       },
       groups: [
         { title: 'Repositories', items: (repos || []).map(({ relative, ...item }) => ({ ...item, ...resourcePath(location, relative, box,rootRef) })) },
@@ -275,7 +261,7 @@ export class Operations {
 
   async activity(load) {
     const jobs = await load('Jobs', async signal => rows(await this.read('/v1/jobs', { limit: 30 }, signal)).slice(0, 30).map(j => ({
-      id: text(j.job_id, 128), name: text(j.job_type) || 'Job', owner: 'jobs', status: j.manual_action_required === true ? 'requires_manual_action' : state(j.status), posture: state(j.status),
+      id: text(j.job_id, 128), name: text(j.job_type) || 'Job', owner: 'jobs', status: state(j.status), posture: state(j.status),
       description: [text(j.failure_code), text(j.target_kind), text(j.target_id)].filter(Boolean).join(' - '), at: at(j.updated_at),
     })));
     const pipelines = await load('Enrichment', async signal => rows(await this.read('/v1/knowledge/notes/pipelines', { limit: 10 }, signal)).slice(0, 10).map(p => ({
@@ -293,13 +279,12 @@ export class Operations {
   }
 
   async schedules(load) {
-    const loom = await load('LOOM schedules', async signal => rows(await this.read('/v1/schedules', { limit: LIMIT }, signal)).slice(0, LIMIT).map(loomSchedule));
     const hermes = await load('Hermes schedules', async signal => {
       const d = object(await this.read('/v1/schedules/hermes', {}, signal));
       if (d.availability !== 'available') throw new Error('Native inventory unavailable.');
       return { items: rows(d.jobs).slice(0, LIMIT).map(job=>hermesSchedule(job,d.source)), observedAt: at(d.observed_at), limited: d.jobs?.length > LIMIT };
     });
-    return { items: [...(loom || []), ...(hermes?.items || [])], limited: loom?.length === LIMIT || !!hermes?.limited };
+    return { items: hermes?.items || [], limited: !!hermes?.limited };
   }
 
   async system(load, ref) {
@@ -338,11 +323,8 @@ export class Operations {
   inspect(input={}) { return this.requestScope.run(this.selection(input),()=>this.inspectScoped(input)); }
   async inspectScoped({ kind, ref, owner, profile, host,evidence=false } = {}) {
     const selection=this.requestScope.getStore();
+
     if(selection?.root&&selection.root!=='box'&&(['artifact','artifact-content'].includes(kind)||owner==='index'))throw Error('This inspector has no Box-scoped backend. No global content was read.');
-    if(kind==='schedule-options'){
-      const [projects,capabilities]=await Promise.all([this.read('/v1/projects',{limit:100}),this.read('/v1/capabilities',{status:'active',limit:100})]);
-      return {projects:rows(projects).filter(p=>p.status!=='archived').map(p=>({value:p.project_id,label:text(p.name)})),capabilities:rows(capabilities).map(c=>({value:c.compact_address,label:text(c.display_name||c.endpoint_name)||text(c.compact_address)})),qualification:'First 100 registered capabilities and projects; advanced entry remains available.'};
-    }
     if(kind==='hermes-options')return this.post('/v1/schedules/hermes/workspace',{operation:'workspace_info',profile:profile||(selection?.root&&selection.root!=='box'?'':'mina')});
     if(kind==='protection'){
       const findings=(await Promise.all(['main_backup','cloud_snapshot_upload'].map(worker=>this.read('/v1/maintenance/findings',{status:'open',worker,limit:50}).then(rows)))).flat();
@@ -366,15 +348,22 @@ export class Operations {
     }
     if(kind==='project-context'){
       const d=object(await this.read(`/v1/projects/${ref}`)),p=object(d.project),id=reference(p.project_id);
-      const entries=[['Project',p.name],['Registry status',p.status]],sections=[];let basecamp;
-      try{
-        const snapshot=object(await this.read(`/v1/provenance/projects/${id}`));
-        if(snapshot.project_id!==id)throw Error('Mismatched project snapshot');
-        const development=snapshot.context?.development||{};
-        for(const key of ['current_focus','next_action','blockers','progress','purpose'])if(development[key])sections.push({title:key.replaceAll('_',' '),text:prose(development[key])});
-        entries.push(['Provenance snapshot',snapshot.snapshot_id],['Captured source',snapshot.observed_at],['Qualification','Captured project context, not a fresh observation or authority'],
-          ...['purpose','current_focus','progress','blockers','next_action'].map(key=>[key,text(development[key],800)]));
-      }catch{entries.push(['Provenance','No readable captured project context']);}
+      const entries=[['Project',p.name],['Registry status',p.status]],sections=[];
+      let basecamp, qualification;
+      try {
+        const status = object(await this.read(`/v1/projects/${id}/declaration-status`, { development: 'full' }));
+        if (status.target?.project_id !== id) throw Error('Declaration resolved to another project.');
+        const development = status.development;
+        entries.push(['Development source', state(development?.posture)], ['Read at', at(status.observed_at)]);
+        qualification = developmentQualification(development);
+        for (const [key, title] of developmentFields) {
+          const value = prose(development?.[key]);
+          if (value) sections.push({ title, text: value });
+        }
+      } catch (error) {
+        if ([401, 403].includes(error.status)) throw error;
+        entries.push(['Development source', 'Unavailable']);
+      }
       try{
         const rootRef=this.requestScope.getStore()?.root||'box',roots=rows(await this.read('/v1/files/roots')),root=roots.find(r=>r.ref===rootRef);
         const location=p.metadata?.v0_3_project_contract?.project_root,relative=boxPath(location,root?.source_path);
@@ -384,7 +373,7 @@ export class Operations {
           if(url.protocol==='https:'&&['app.basecamp.com','3.basecamp.com'].includes(url.hostname)&&!url.username&&!url.password&&/^\/[0-9]+\/(projects|buckets)\/[0-9]+(?:\/|$)/.test(url.pathname))basecamp=url.href;
         }
       }catch{entries.push(['Basecamp','No valid project URL mapping found']);}
-      return {summary:summary(entries),sections,...(basecamp?{basecamp,links:[{name:'Open Basecamp',url:basecamp}]}:{})};
+      return {summary:summary(entries),...(sections.length?{sections}:{}),...(qualification?{qualification}:{}),...(basecamp?{basecamp,links:[{name:'Open Basecamp',url:basecamp}]}:{})};
     }
     if (kind === 'schedules' || kind === 'schedule') {
       if (owner === 'hermes') {
@@ -422,7 +411,7 @@ export class Operations {
     const outputs=rows(d.outputs).slice(-40),question=outputs.find(o=>o.output_key==='question'),artifactOutputs=outputs.filter(o=>o.artifact_id||o.value_json?.artifact_id),artifactIDs=new Set(artifactOutputs.map(o=>o.artifact_id||o.value_json.artifact_id));
     const sections=[...(question?[{title:'Agent clarification',text:evidenceText(question.value_json)}]:[]),{title:'Execution details',text:evidenceText(Object.fromEntries(outputs.filter(o=>o!==question&&!artifactOutputs.includes(o)).map(o=>[o.output_key,o.value_json])))},...artifactOutputs.map(o=>({title:text(o.output_key).replaceAll('_',' '),text:evidenceText(o.value_json),inspect:{kind:'artifact',ref:o.artifact_id||o.value_json.artifact_id}})),...rows(d.logs).slice(-10).map(l=>({title:`${text(l.stream)||'Job'} log tail`,text:prose(l.tail_text).slice(-16000)||'No retained log tail'})),...rows(d.artifacts).filter(a=>!artifactIDs.has(a.artifact_id)).slice(0,30).map(a=>({title:text(a.title)||'Artifact',text:summary([['Reference',a.artifact_id],['Type',a.artifact_type],['Status',a.status],['Size',a.size_bytes]]),inspect:{kind:'artifact',ref:a.artifact_id}}))];
     const links=[];for(const o of outputs){const v=o.value_json,candidates=['thread_id','codex_thread_id'].includes(o.output_key)?[v]:v&&typeof v==='object'?[v.thread_id,v.codex_thread_id]:[];for(const id of candidates)if(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id||'')&&!links.some(l=>l.url.endsWith(id)))links.push({name:'Open saved Codex conversation',url:`codex://threads/${id}`});}
-    return { summary: summary([['Owner', 'LOOM jobs'], ['Task',name],['Status', j.manual_action_required?'Needs your input':j.status], ['Attempts', `${count(j.attempt_count)}/${count(j.max_attempts)}`], ['Failure', j.failure_code==='codex_needs_input'?'The coding agent saved a question requiring clarification. Inspect the retained outputs below.':j.failure_code], ['Target', target], ['Started', j.started_at], ['Finished', j.completed_at || j.failed_at || j.cancelled_at],['Outputs',rows(d.outputs).length],['Artifacts',rows(d.artifacts).length]]),...(evidence?{sections,links,qualification:'Retained output values and log tails, bounded per section. Source files and full histories are unchanged.'}:{}) };
+    return { summary: summary([['Owner', 'LOOM jobs'], ['Task',name],['Last recorded status',j.status], ['Attempts', `${count(j.attempt_count)}/${count(j.max_attempts)}`], ['Failure', j.failure_code==='codex_needs_input'?'The coding agent saved a question.':j.failure_code], ['Target', target], ['Started', j.started_at], ['Finished', j.completed_at || j.failed_at || j.cancelled_at],['Outputs',rows(d.outputs).length],['Artifacts',rows(d.artifacts).length]]),...(evidence?{sections,links,qualification:'Retained job record. Outputs and log tails are bounded per section.'}:{}) };
   }
 
   async basecampFor(relative,root='box'){
@@ -434,7 +423,8 @@ export class Operations {
   action(input = {}) {
     // Capture IPC input before queueing; hidden-page cancellation never aborts a mutation.
     const captured = structuredClone(input);
-    const selection=this.selection(captured);
+    const reviewRoot = captured.kind === 'file-review' ? fileReviewBox(captured.input) : undefined;
+    const selection=this.selection(reviewRoot ? {...captured,root:reviewRoot} : captured);
     const id = fingerprint('action', [captured,selection]);
     if (this.inflightActions.has(id)) return this.inflightActions.get(id);
     const run = this.pendingAction.then(() => this.requestScope.run(selection,()=>this.execute(captured)));
@@ -482,16 +472,28 @@ export class Operations {
       }catch(error){op.state='needs_review';op.error=error.message;if(error.receipt?.id===op.id)op.receipt=error.receipt;}
       save(op);return op;
     }
-    if(input.kind==='file-review')return (await this.remote.json('operations',input.input)).data;
+    if(input.kind==='file-review'){
+      const request=fileReviewQuery(input.input);
+      if(selection.all_boxes)throw Error('Choose a single Box for the file review.');
+      const checkBox=()=>{
+        if(!selection.root)return;
+        const current=this.boxes.identity(selection.root,selection.box_id,selection.box_key);
+        if(current.box_id!==selection.box_id || current.box_key!==selection.box_key)throw Error('The review Box changed. Review the current selection again.');
+      };
+      checkBox();
+      const review=(await this.remote.json('operations',{...request,...(selection.box_id ? {box_id:selection.box_id} : {})})).data;
+      checkBox();
+      const boxRoot=this.boxes.get(request.root)?.source_path;
+      return validateFileReview(request,review,{...input.source,rootPath:boxRoot || input.source?.rootPath});
+    }
     if(input.kind?.startsWith('project-lifecycle-')){
       if(!this.lifecycle)throw Error('Project lifecycle journal is unavailable.');
       const action=input.kind.slice('project-lifecycle-'.length);
-      if(action==='preview')return this.lifecycle.preview(reference(input.ref),input.operation,this.requestScope.getStore());
       if(action==='list')return this.lifecycle.list();
       if(action==='inspect')return this.lifecycle.get(input.id);
-      if(action==='apply'||action==='recover'){
+      if(action==='recover'){
         this.cancel();this.revision++;this.cache.clear();
-        return this.lifecycle.apply(input.id,{recover:action==='recover'});
+        return this.lifecycle.recover(input.id);
       }
       throw Error('Unsupported lifecycle operation.');
     }
@@ -506,76 +508,7 @@ export class Operations {
       if(!result.job?.id||input.kind==='schedule-create'&&!result.job.paused)throw Error('Native owner did not confirm the requested paused schedule.');
       this.intents.delete(fingerprint('hermes',[desired,this.requestScope.getStore()||{}]));return result;
     }
-    if (input.kind === 'project-create') {
-      const name = required(input.name, 'Project name'), slug = required(input.slug, 'Folder name', 64);
-      if (!/^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/.test(slug)) throw new Error('Folder name must be a lowercase URL-safe slug of 3-64 characters.');
-      if (text(input.description)) throw new Error('The scaffold owner does not support descriptions; leave the description empty.');
-      const body = { mode: 'declaration', name, slug, dry_run: true };
-      const preview = object(await this.post('/v1/project-scaffolds', body));
-      if (preview.ok !== true || preview.validation?.state !== 'planned_only' || preview.validation?.errors !== 0 || !preview.project_root) throw new Error('Project preview did not validate; no project was created.');
-      const result = object(await this.post('/v1/project-scaffolds', { ...body, dry_run: false }));
-      if (result.ok !== true || result.validation?.state !== 'passed' || result.validation?.ok !== true || result.context_state !== 'registered_refresh_pending' || result.project_root !== preview.project_root) throw new Error('Project creation needs owner verification; source may have been retained.');
-      return { summary: `Created ${name}. Project context refresh is pending.`, ref: text(result.project_id, 128) };
-    }
-    if (input.kind === 'schedule-create') {
-      const name = required(input.name, 'Schedule name'), capability = required(input.capability, 'Capability', 256);
-      const once=input.schedule_kind==='one_shot',timing = once?{cron:required(input.expression,'Run at',256),timezone:'UTC',misfire_policy:'mark_missed'}:this.timing(input), project = input.project ? reference(input.project) : '';
-      if(once&&(!Number.isFinite(Date.parse(timing.cron))||Date.parse(timing.cron)<=Date.now()))throw Error('Choose a future date and time.');
-      let payload;
-      try { payload = typeof input.input === 'string' ? JSON.parse(input.input) : input.input ?? {}; } catch { throw new Error('Input must be a JSON object.'); }
-      if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Buffer.byteLength(JSON.stringify(payload)) > 65_536) throw new Error('Input must be a JSON object of at most 64 KiB.');
-      const desired = { display_name: name, target_capability: capability, input_json: payload, schedule_kind: once?'one_shot':'cron', schedule_expr: timing.cron, timezone: timing.timezone, misfire_policy: timing.misfire_policy, ...(timing.lateness_window_seconds ? { lateness_window_seconds: timing.lateness_window_seconds } : {}), status: 'paused', ...(project ? { project_ref: project } : {}) };
-      const key = this.intent('schedule-create', desired);
-      const body = { ...desired, schedule_key: key };
-      const preview = object(await this.post('/v1/schedules', { ...body, dry_run: true }));
-      if (preview.schedule?.status !== 'paused') throw new Error('Schedule preview did not confirm a paused schedule.');
-      const result = object(await this.post('/v1/schedules', body, key));
-      if (result.schedule?.status !== 'paused') throw new Error('Schedule owner did not confirm paused creation.');
-      const ref = reference(result.schedule.schedule_id);
-      this.intents.delete(fingerprint('schedule-create', [desired,this.requestScope.getStore()||{}]));
-      return { summary: 'Schedule created paused.', ref };
-    }
-    if (['schedule-pause', 'schedule-resume', 'schedule-timing', 'schedule-edit'].includes(input.kind)) {
-      if (input.owner && input.owner !== 'loom') throw new Error('Unsupported schedule owner.');
-      const ref = reference(input.ref), timingEdit = ['schedule-timing', 'schedule-edit'].includes(input.kind);
-      const timing = timingEdit ? this.timing(input) : null;
-      const d = object(await this.read(`/v1/schedules/${ref}`)), s = object(d.schedule);
-      if (timingEdit) {
-        if (s.status !== 'paused' || s.schedule_kind !== 'cron') throw new Error('Only a paused LOOM cron schedule can have its timing edited.');
-        const basis = { expression: s.schedule_expr, timezone: s.timezone, misfire: s.misfire_profile_json, updatedAt: s.updated_at };
-        const intent = { ref, ...timing, basis };
-        const result = object(await this.post(`/v1/schedules/${ref}/timing`, timing, this.intent('schedule-timing', intent)));
-        if (result.schedule?.status !== 'paused' || result.schedule.schedule_expr !== timing.cron || result.schedule.timezone !== timing.timezone) throw new Error('Timing owner did not confirm the requested paused timing.');
-        this.intents.delete(fingerprint('schedule-timing', [intent,this.requestScope.getStore()||{}]));
-        return { summary: 'Timing updated; schedule remains paused.' };
-      }
-      const pause = input.kind === 'schedule-pause', desired = pause ? 'paused' : 'active';
-      if (s.status === desired) return { summary: `Schedule is already ${desired}.` };
-      if (!(pause ? ['active'] : ['paused', 'disabled']).includes(s.status)) throw new Error('This schedule state does not support that operation.');
-      const result = object(await this.post(`/v1/schedules/${ref}/${pause ? 'pause' : 'resume'}`, { reason: 'Requested from desktop workspace.' }));
-      if (result.schedule?.status !== desired) throw new Error('Schedule owner did not confirm the requested state.');
-      return { summary: pause ? 'Schedule paused.' : 'Schedule resumed.' };
-    }
-    if (input.kind === 'job-retry' || input.kind === 'job-cancel') {
-      if (input.owner && input.owner !== 'loom' && input.owner !== 'jobs') throw new Error('Unsupported job owner.');
-      const ref = reference(input.ref), retry = input.kind === 'job-retry';
-      const d = object(await this.read(`/v1/jobs/${ref}`)), j = object(d.job);
-      if (retry ? !['failed', 'timed_out'].includes(j.status) : j.status !== 'queued') throw new Error(retry ? 'Only failed or timed-out jobs support retry.' : 'Only queued jobs support cancellation.');
-      if (retry && input.force !== true && Number.isInteger(j.attempt_count) && Number.isInteger(j.max_attempts) && j.attempt_count >= j.max_attempts) throw new Error('Job attempts exhausted; an explicit forced retry is required.');
-      const result = object(await this.post(`/v1/jobs/${ref}/${retry ? 'retry' : 'cancel'}`, retry ? { force: input.force === true } : {}));
-      if (result.status !== (retry ? 'queued' : 'cancelled')) throw new Error('Job owner did not confirm the requested state.');
-      return { summary: retry ? 'Job requeued.' : 'Queued job cancelled.' };
-    }
     throw new Error('Unsupported operation.');
   }
 
-  timing(input) {
-    const cron = required(input.expression ?? input.cron, 'Cron expression', 256), timezone = required(input.timezone, 'Timezone', 100);
-    if (cron.split(/\s+/).length !== 5) throw new Error('A five-field cron expression is required.');
-    try { new Intl.DateTimeFormat('en', { timeZone: timezone }); } catch { throw new Error('Timezone must be an IANA timezone.'); }
-    const misfire = input.misfirePolicy ?? input.misfire_policy ?? 'mark_missed';
-    const lateness = input.latenessWindowSeconds ?? input.lateness_window_seconds;
-    if (!['mark_missed', 'run_if_late_within'].includes(misfire) || (misfire === 'run_if_late_within' && (!Number.isSafeInteger(lateness) || lateness <= 0))) throw new Error('A supported misfire policy and positive lateness window are required.');
-    return { cron, timezone, misfire_policy: misfire, ...(misfire === 'run_if_late_within' ? { lateness_window_seconds: lateness } : {}) };
-  }
 }

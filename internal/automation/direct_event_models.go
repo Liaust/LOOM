@@ -40,11 +40,6 @@ type IntegrationAuthProfile struct {
 	MetadataJSON            json.RawMessage `json:"metadata_json"`
 }
 
-type IntegrationAuthProfileCreateResult struct {
-	Profile IntegrationAuthProfile `json:"profile"`
-	Token   string                 `json:"token,omitempty"`
-}
-
 type DirectEventEndpoint struct {
 	EndpointID          string          `json:"endpoint_id"`
 	EndpointSlug        string          `json:"endpoint_slug"`
@@ -160,53 +155,14 @@ type DirectEventFilter struct {
 	ProjectRef     string
 }
 
-type CreateIntegrationInput struct {
-	IntegrationKey      string          `json:"integration_key"`
-	DisplayName         string          `json:"display_name"`
-	Description         string          `json:"description,omitempty"`
-	MainAuthLevel       int             `json:"main_auth_level,omitempty"`
-	AllowedScopes       json.RawMessage `json:"allowed_scopes,omitempty"`
-	AllowedProjects     json.RawMessage `json:"allowed_projects,omitempty"`
-	AllowedEndpointRefs json.RawMessage `json:"allowed_endpoint_refs,omitempty"`
-	Metadata            json.RawMessage `json:"metadata,omitempty"`
-}
-
 type UpdateIntegrationStatusInput struct {
 	Reason   string          `json:"reason,omitempty"`
 	Metadata json.RawMessage `json:"metadata,omitempty"`
 }
 
-type CreateIntegrationAuthProfileInput struct {
-	DisplayName         string          `json:"display_name"`
-	AuthKind            string          `json:"auth_kind"`
-	AllowedEndpointRefs json.RawMessage `json:"allowed_endpoint_refs,omitempty"`
-	Metadata            json.RawMessage `json:"metadata,omitempty"`
-}
-
 type UpdateIntegrationAuthProfileStatusInput struct {
 	Reason   string          `json:"reason,omitempty"`
 	Metadata json.RawMessage `json:"metadata,omitempty"`
-}
-
-type CreateDirectEventEndpointInput struct {
-	EndpointSlug         string          `json:"endpoint_slug"`
-	DisplayName          string          `json:"display_name"`
-	Description          string          `json:"description,omitempty"`
-	Status               string          `json:"status,omitempty"`
-	IntegrationRef       string          `json:"integration_ref"`
-	EventType            string          `json:"event_type"`
-	TargetCapability     string          `json:"target_capability"`
-	ResponseMode         string          `json:"response_mode,omitempty"`
-	MappingProfile       json.RawMessage `json:"mapping_profile,omitempty"`
-	IdempotencyProfile   json.RawMessage `json:"idempotency_profile,omitempty"`
-	CommunicationProfile json.RawMessage `json:"communication_profile,omitempty"`
-	StorageProfile       json.RawMessage `json:"storage_profile,omitempty"`
-	TimeoutSeconds       int             `json:"timeout_seconds,omitempty"`
-	MaxAttempts          int             `json:"max_attempts,omitempty"`
-	AuthProfileRefs      json.RawMessage `json:"auth_profile_refs,omitempty"`
-	ScopeRef             string          `json:"scope_ref,omitempty"`
-	ProjectRef           string          `json:"project_ref,omitempty"`
-	Metadata             json.RawMessage `json:"metadata,omitempty"`
 }
 
 type UpdateDirectEventEndpointStatusInput struct {
@@ -239,47 +195,9 @@ type IdempotencyProfile struct {
 	Header   string `json:"header,omitempty"`
 }
 
-type DirectEventIntegrationProfile struct {
-	IntegrationID  string   `json:"integration_id"`
-	IntegrationKey string   `json:"integration_key"`
-	EndpointID     string   `json:"endpoint_id"`
-	EndpointSlug   string   `json:"endpoint_slug"`
-	EventType      string   `json:"event_type"`
-	AuthProfileIDs []string `json:"auth_profile_ids,omitempty"`
-}
-
 type CommunicationProfile struct {
 	ResponseMode           string `json:"response_mode"`
 	SyncWaitTimeoutSeconds int    `json:"sync_wait_timeout_seconds,omitempty"`
-}
-
-type DirectEventHTTPRequestInput struct {
-	EndpointSlug string
-	Method       string
-	Path         string
-	Headers      map[string][]string
-	Query        map[string][]string
-	Body         []byte
-	RemoteAddr   string
-}
-
-type IntegrationAuthResult struct {
-	Authenticated bool   `json:"authenticated"`
-	AuthKind      string `json:"auth_kind,omitempty"`
-	AuthProfileID string `json:"auth_profile_id,omitempty"`
-	FailureCode   string `json:"failure_code,omitempty"`
-	FailureReason string `json:"failure_reason,omitempty"`
-}
-
-type DirectEventIngestResult struct {
-	DirectEvent  DirectEvent         `json:"direct_event"`
-	Endpoint     DirectEventEndpoint `json:"endpoint"`
-	Integration  Integration         `json:"integration"`
-	Automation   Automation          `json:"automation,omitempty"`
-	Invocation   *Invocation         `json:"invocation,omitempty"`
-	Status       string              `json:"status"`
-	Duplicate    bool                `json:"duplicate"`
-	ResponseMode string              `json:"response_mode"`
 }
 
 type DirectEventRawPayload struct {
@@ -289,30 +207,4 @@ type DirectEventRawPayload struct {
 	BodyJSON      json.RawMessage `json:"body_json"`
 	PayloadHash   string          `json:"payload_hash"`
 	ReceivedAt    time.Time       `json:"received_at"`
-}
-
-type DirectEventIngestRunInput struct {
-	Now            time.Time `json:"now,omitempty"`
-	BatchSize      int       `json:"batch_size,omitempty"`
-	WorkerRunID    string    `json:"worker_run_id,omitempty"`
-	DirectEventRef string    `json:"direct_event_ref,omitempty"`
-}
-
-type DirectEventIngestRunResult struct {
-	Claimed            int64    `json:"claimed"`
-	Mapped             int64    `json:"mapped"`
-	CreatedInvocations int64    `json:"created_invocations"`
-	Duplicates         int64    `json:"duplicates"`
-	MappingFailed      int64    `json:"mapping_failed"`
-	Failed             int64    `json:"failed"`
-	NoWork             bool     `json:"no_work"`
-	MoreWork           bool     `json:"more_work"`
-	DirectEventIDs     []string `json:"direct_event_ids,omitempty"`
-	InvocationIDs      []string `json:"invocation_ids,omitempty"`
-}
-
-type DirectEventLocalIngestInput struct {
-	BodyJSON    json.RawMessage
-	BearerToken string
-	QueryToken  string
 }

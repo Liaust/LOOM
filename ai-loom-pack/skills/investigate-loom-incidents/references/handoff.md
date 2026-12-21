@@ -1,14 +1,17 @@
-# Incident Evidence And Handoff Contract
+# Incident Evidence And Handoff
 
-## Minimum Evidence
+## Useful Evidence
+
+Keep what the next reader needs. Do not invent a job, ID or formal timeline
+for an ordinary file or service problem.
 
 - requested outcome and incident scope;
 - expected and observed behavior;
-- affected node, project, capability, path, or storage entry;
+- affected node, service, path or storage entry;
 - first/latest timestamps and timezone;
 - correlation, job, worker-run, transfer, or storage IDs;
 - exact commands and concise relevant output;
-- deterministic reproduction or reason it is unsafe;
+- relevant reproduction, intermittent behavior or reason not to repeat;
 - attempted repairs and result of each;
 - defect classification and suspected component;
 - constraints, forbidden actions, and current production/data safety state;
@@ -19,18 +22,17 @@ Separate observations, inferences, and unknowns.
 ## Useful Read-Only Commands
 
 ```bash
-loom status
 loom health
-loom events list
-loom job inspect <job-id>
-loom job events <job-id>
-loom job logs <job-id>
-loom storage failures
-loom support bundle create --help
+loom health list --host
+loom activity status
+loom health history protection recovery_package --host
 ```
 
 Use the narrower project, storage, or node skill for domain-specific commands.
-Confirm exact flags with `--help` and use redaction defaults.
+For an incident tied to a known retained job ID, the job's inspect, events and
+logs readers preserve its history. Use the approved support-bundle procedure
+only when the scoped evidence is insufficient. Confirm exact flags with
+`--help` and use redaction defaults.
 
 ## Bounded Remediation Gate
 

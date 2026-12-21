@@ -17,121 +17,13 @@ import (
 func newSchedulesCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "schedules",
-		Short: "Manage LOOM schedules",
+		Short: "Inspect Hermes schedules or read LOOM schedule history",
 	}
-
-	createOpts := struct {
-		automation.CreateScheduleInput
-		inputText      string
-		inputFile      string
-		oneShot        string
-		cron           string
-		every          string
-		timeout        string
-		latenessWindow string
-		idempotencyKey string
-	}{}
-	createCmd := &cobra.Command{
-		Use:   "create",
-		Short: "Create a main-owned schedule",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			input := createOpts.CreateScheduleInput
-			selected := 0
-			for _, flag := range []string{"one-shot", "every", "cron"} {
-				if cmd.Flags().Changed(flag) {
-					selected++
-				}
-			}
-			if selected != 1 {
-				return renderError(cmd, opts, correlationID, loomerrors.New("schedule.create_invalid", "automation", "schedule_kind", "Choose exactly one of --one-shot, --every or --cron."))
-			}
-			switch {
-			case cmd.Flags().Changed("one-shot"):
-				input.ScheduleKind, input.ScheduleExpr = automation.ScheduleKindOneShot, createOpts.oneShot
-			case cmd.Flags().Changed("every"):
-				input.ScheduleKind, input.ScheduleExpr = automation.ScheduleKindInterval, createOpts.every
-			case cmd.Flags().Changed("cron"):
-				if !cmd.Flags().Changed("timezone") {
-					return renderError(cmd, opts, correlationID, loomerrors.New("schedule.create_invalid", "automation", "timezone", "Pass an explicit --timezone with --cron."))
-				}
-				input.ScheduleKind, input.ScheduleExpr = automation.ScheduleKindCron, createOpts.cron
-				if _, err := automation.ParseScheduleExpressionInTimezone(input.ScheduleKind, input.ScheduleExpr, input.Timezone, time.Now().UTC()); err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("schedule.create_invalid", "automation", "cron", "Calendar schedule is invalid.", err))
-				}
-			}
-			rawInput, err := readCapabilityInput(createOpts.inputText, createOpts.inputFile)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("schedule.input_invalid", "automation", "input", "Schedule input is invalid.", err))
-			}
-			input.InputJSON = rawInput
-			if createOpts.timeout != "" {
-				seconds, err := durationSeconds(createOpts.timeout)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("schedule.timeout_invalid", "automation", "timeout", "Schedule timeout is invalid.", err))
-				}
-				input.TimeoutSeconds = seconds
-			}
-			if createOpts.latenessWindow != "" {
-				seconds, err := durationSeconds(createOpts.latenessWindow)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("schedule.lateness_invalid", "automation", "lateness_window", "Schedule lateness window is invalid.", err))
-				}
-				input.LatenessWindowSecs = seconds
-			}
-			if !input.DryRun {
-				client, _ = withEffectIdempotency(client, createOpts.idempotencyKey, "schedules.create."+input.ScheduleKey)
-			}
-			envelope, err := client.CreateSchedule(ctx, correlationID, input)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not create schedule.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			if opts.plainOutput && !envelope.Data.DryRun {
-				fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.Schedule.ScheduleID)
-				return nil
-			}
-			renderScheduleDetail(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	createCmd.Flags().StringVar(&createOpts.ScheduleKey, "key", "", "schedule key")
-	createCmd.Flags().StringVar(&createOpts.DisplayName, "name", "", "schedule display name")
-	createCmd.Flags().StringVar(&createOpts.Description, "description", "", "schedule description")
-	createCmd.Flags().StringVar(&createOpts.TargetCapability, "target", "", "target capability address")
-	createCmd.Flags().StringVar(&createOpts.inputText, "input-json", "", "capability input JSON object")
-	createCmd.Flags().StringVar(&createOpts.inputFile, "input-file", "", "path to capability input JSON object")
-	createCmd.Flags().StringVar(&createOpts.oneShot, "one-shot", "", "one-shot fire time, RFC3339 or now")
-	createCmd.Flags().StringVar(&createOpts.every, "every", "", "interval duration, for example 15m or 1h")
-	createCmd.Flags().StringVar(&createOpts.cron, "cron", "", "five-field cron expression (requires explicit --timezone; defaults disabled)")
-	createCmd.Flags().BoolVar(&createOpts.DryRun, "dry-run", false, "validate and preview without creating or activating a schedule")
-	createCmd.Flags().StringVar(&createOpts.Status, "status", "", "initial status: active, paused or disabled (cron defaults disabled)")
-	createCmd.Flags().StringVar(&createOpts.Timezone, "timezone", "UTC", "schedule timezone")
-	createCmd.Flags().StringVar(&createOpts.ScopeRef, "scope", "", "scope ID, key, or slug")
-	createCmd.Flags().StringVar(&createOpts.ProjectRef, "project", "", "project ID or slug")
-	createCmd.Flags().StringVar(&createOpts.RunAsActorRef, "run-as", "", "actor ID or key to run as")
-	createCmd.Flags().StringVar(&createOpts.MisfirePolicy, "misfire", automation.MisfireMarkMissed, "misfire policy")
-	createCmd.Flags().StringVar(&createOpts.latenessWindow, "lateness-window", "", "lateness window duration")
-	createCmd.Flags().StringVar(&createOpts.ConcurrencyPolicy, "concurrency", automation.ConcurrencyAllowParallel, "concurrency policy")
-	createCmd.Flags().StringVar(&createOpts.timeout, "timeout", "", "capability dispatch timeout duration")
-	createCmd.Flags().IntVar(&createOpts.MaxAttempts, "max-attempts", 1, "maximum dispatch attempts")
-	createCmd.Flags().StringVar(&createOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(createCmd)
 
 	listFilter := automation.ScheduleFilter{}
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "List schedules",
+		Short: "List historical LOOM schedules",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			correlationID := correlation.Normalize(opts.correlationID)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -160,7 +52,7 @@ func newSchedulesCommand(opts *options) *cobra.Command {
 
 	statusCmd := &cobra.Command{
 		Use:   "status",
-		Short: "Summarize schedule automation state",
+		Short: "Summarize retained LOOM schedule history",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			correlationID := correlation.Normalize(opts.correlationID)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -190,7 +82,7 @@ func newSchedulesCommand(opts *options) *cobra.Command {
 func newScheduleCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "schedule",
-		Short: "Inspect or update one LOOM schedule",
+		Short: "Inspect one historical LOOM schedule",
 	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "inspect <schedule-ref>",
@@ -216,50 +108,6 @@ func newScheduleCommand(opts *options) *cobra.Command {
 			return nil
 		},
 	})
-	addScheduleStatusCommand(cmd, opts, "pause")
-	addScheduleStatusCommand(cmd, opts, "resume")
-	addScheduleStatusCommand(cmd, opts, "disable")
-	cmd.AddCommand(newScheduleTimingCommand(opts))
-
-	fireOpts := struct {
-		reason         string
-		idempotencyKey string
-		enqueueOnly    bool
-	}{}
-	fireCmd := &cobra.Command{
-		Use:   "fire <schedule-ref>",
-		Short: "Create and dispatch a manual schedule fire",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, fireOpts.idempotencyKey, "schedule.fire."+args[0])
-			envelope, err := client.FireScheduleNow(ctx, correlationID, args[0], automation.FireScheduleInput{Reason: fireOpts.reason, DispatchNow: !fireOpts.enqueueOnly})
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not fire schedule.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			if opts.plainOutput {
-				fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.Fire.ScheduleFireID)
-				return nil
-			}
-			renderScheduleFireResult(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	fireCmd.Flags().StringVar(&fireOpts.reason, "reason", "", "reason for manual fire")
-	fireCmd.Flags().StringVar(&fireOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	fireCmd.Flags().BoolVar(&fireOpts.enqueueOnly, "enqueue-only", false, "create the fire and pending invocation without running the dispatcher immediately")
-	cmd.AddCommand(fireCmd)
-
 	fireFilter := automation.ScheduleFireFilter{}
 	firesCmd := &cobra.Command{
 		Use:   "fires <schedule-ref>",
@@ -291,60 +139,6 @@ func newScheduleCommand(opts *options) *cobra.Command {
 	firesCmd.Flags().StringVar(&fireFilter.Status, "status", "", "filter by fire status")
 	cmd.AddCommand(firesCmd)
 	return cmd
-}
-
-func addScheduleStatusCommand(parent *cobra.Command, opts *options, action string) {
-	var reason string
-	cmd := &cobra.Command{
-		Use:   action + " <schedule-ref>",
-		Short: action + " a schedule",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			input := automation.UpdateScheduleStatusInput{Reason: reason}
-			switch action {
-			case "pause":
-				envelope, err := client.PauseSchedule(ctx, correlationID, args[0], input)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not update schedule.", err))
-				}
-				if opts.jsonOutput {
-					return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-				}
-				renderScheduleDetail(cmd, envelope.Data)
-				renderResponseMeta(cmd, opts, envelope.Meta)
-			case "resume":
-				envelope, err := client.ResumeSchedule(ctx, correlationID, args[0], input)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not update schedule.", err))
-				}
-				if opts.jsonOutput {
-					return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-				}
-				renderScheduleDetail(cmd, envelope.Data)
-				renderResponseMeta(cmd, opts, envelope.Meta)
-			default:
-				envelope, err := client.DisableSchedule(ctx, correlationID, args[0], input)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not update schedule.", err))
-				}
-				if opts.jsonOutput {
-					return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-				}
-				renderScheduleDetail(cmd, envelope.Data)
-				renderResponseMeta(cmd, opts, envelope.Meta)
-			}
-			return nil
-		},
-	}
-	cmd.Flags().StringVar(&reason, "reason", "", "reason for the status change")
-	parent.AddCommand(cmd)
 }
 
 func newAutomationsCommand(opts *options) *cobra.Command {
@@ -410,56 +204,7 @@ func newAutomationCommand(opts *options) *cobra.Command {
 }
 
 func newIntegrationsCommand(opts *options) *cobra.Command {
-	cmd := &cobra.Command{Use: "integrations", Short: "Manage direct-event integrations"}
-
-	createOpts := struct {
-		automation.CreateIntegrationInput
-		allowedScopes       []string
-		allowedProjects     []string
-		allowedEndpointRefs []string
-		idempotencyKey      string
-	}{}
-	createCmd := &cobra.Command{
-		Use:   "create",
-		Short: "Create an external integration identity",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			input := createOpts.CreateIntegrationInput
-			input.AllowedScopes = jsonStringArray(createOpts.allowedScopes)
-			input.AllowedProjects = jsonStringArray(createOpts.allowedProjects)
-			input.AllowedEndpointRefs = jsonStringArray(createOpts.allowedEndpointRefs)
-			client, _ = withEffectIdempotency(client, createOpts.idempotencyKey, "integrations.create."+input.IntegrationKey)
-			envelope, err := client.CreateIntegration(ctx, correlationID, input)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not create integration.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			if opts.plainOutput {
-				fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.Integration.IntegrationID)
-				return nil
-			}
-			renderIntegrationDetail(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	createCmd.Flags().StringVar(&createOpts.IntegrationKey, "key", "", "integration key")
-	createCmd.Flags().StringVar(&createOpts.DisplayName, "name", "", "integration display name")
-	createCmd.Flags().StringVar(&createOpts.Description, "description", "", "integration description")
-	createCmd.Flags().IntVar(&createOpts.MainAuthLevel, "main-auth-level", 3, "authorization level for main node")
-	createCmd.Flags().StringArrayVar(&createOpts.allowedScopes, "allowed-scope", nil, "allowed scope ref")
-	createCmd.Flags().StringArrayVar(&createOpts.allowedProjects, "allowed-project", nil, "allowed project ref")
-	createCmd.Flags().StringArrayVar(&createOpts.allowedEndpointRefs, "allowed-endpoint", nil, "allowed endpoint ref")
-	createCmd.Flags().StringVar(&createOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(createCmd)
+	cmd := &cobra.Command{Use: "integrations", Short: "List direct-event integrations"}
 
 	listFilter := automation.IntegrationFilter{}
 	listCmd := &cobra.Command{
@@ -492,7 +237,7 @@ func newIntegrationsCommand(opts *options) *cobra.Command {
 }
 
 func newIntegrationCommand(opts *options) *cobra.Command {
-	cmd := &cobra.Command{Use: "integration", Short: "Inspect or update one integration"}
+	cmd := &cobra.Command{Use: "integration", Short: "Inspect or disable an old integration, or revoke its access"}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "inspect <integration-ref>",
 		Short: "Inspect an integration",
@@ -572,48 +317,6 @@ func addIntegrationStatusCommand(parent *cobra.Command, opts *options, action st
 
 func newIntegrationAuthCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{Use: "auth", Short: "Manage integration auth profiles"}
-	createOpts := struct {
-		automation.CreateIntegrationAuthProfileInput
-		allowedEndpointRefs []string
-		idempotencyKey      string
-	}{}
-	createCmd := &cobra.Command{
-		Use:   "create <integration-ref>",
-		Short: "Create an integration auth profile",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			input := createOpts.CreateIntegrationAuthProfileInput
-			input.AllowedEndpointRefs = jsonStringArray(createOpts.allowedEndpointRefs)
-			client, _ = withEffectIdempotency(client, createOpts.idempotencyKey, "integration.auth.create."+args[0])
-			envelope, err := client.CreateIntegrationAuthProfile(ctx, correlationID, args[0], input)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not create integration auth profile.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			if opts.plainOutput {
-				fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.Token)
-				return nil
-			}
-			renderIntegrationAuthProfileCreateResult(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	createCmd.Flags().StringVar(&createOpts.DisplayName, "name", "default", "auth profile display name")
-	createCmd.Flags().StringVar(&createOpts.AuthKind, "kind", automation.IntegrationAuthBearerHeader, "auth kind")
-	createCmd.Flags().StringArrayVar(&createOpts.allowedEndpointRefs, "allowed-endpoint", nil, "allowed endpoint ref")
-	createCmd.Flags().StringVar(&createOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(createCmd)
-
 	listFilter := automation.IntegrationAuthProfileFilter{}
 	listCmd := &cobra.Command{
 		Use:   "list <integration-ref>",
@@ -676,7 +379,7 @@ func newIntegrationAuthCommand(opts *options) *cobra.Command {
 }
 
 func newDirectEventCommand(opts *options) *cobra.Command {
-	cmd := &cobra.Command{Use: "direct-event", Short: "Manage direct-event automation endpoints"}
+	cmd := &cobra.Command{Use: "direct-event", Short: "Inspect direct-event history and endpoints"}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "inspect <direct-event-ref>",
 		Short: "Inspect a direct event",
@@ -727,7 +430,6 @@ func newDirectEventCommand(opts *options) *cobra.Command {
 	})
 	cmd.AddCommand(newDirectEventEndpointsCommand(opts))
 	cmd.AddCommand(newDirectEventEndpointCommand(opts))
-	cmd.AddCommand(newDirectEventIngestCommand(opts))
 	return cmd
 }
 
@@ -824,109 +526,7 @@ func addDirectEventFilterFlags(cmd *cobra.Command, filter *automation.DirectEven
 }
 
 func newDirectEventEndpointsCommand(opts *options) *cobra.Command {
-	cmd := &cobra.Command{Use: "endpoints", Short: "Manage direct-event endpoints"}
-	createOpts := struct {
-		automation.CreateDirectEventEndpointInput
-		hermesProfile       string
-		internalEvents      []string
-		mapFlags            []string
-		requiredFields      []string
-		authProfileRefs     []string
-		timeout             string
-		syncWaitTimeout     string
-		idempotencyStrategy string
-		idempotencyPath     string
-		idempotencyHeader   string
-		idempotencyKey      string
-	}{}
-	createCmd := &cobra.Command{
-		Use:   "create",
-		Short: "Create a direct-event endpoint",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			input := createOpts.CreateDirectEventEndpointInput
-			mappingProfile, err := mappingProfileFromFlags(createOpts.mapFlags, createOpts.requiredFields)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("direct_event.mapping_invalid", "automation", "mapping", "Direct event mapping is invalid.", err))
-			}
-			input.MappingProfile = mappingProfile
-			input.AuthProfileRefs = jsonStringArray(createOpts.authProfileRefs)
-			input.IdempotencyProfile = mustJSONMessage(automation.IdempotencyProfile{
-				Strategy: createOpts.idempotencyStrategy,
-				Path:     createOpts.idempotencyPath,
-				Header:   createOpts.idempotencyHeader,
-			})
-			if createOpts.syncWaitTimeout != "" {
-				seconds, err := durationSeconds(createOpts.syncWaitTimeout)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("direct_event.sync_wait_timeout_invalid", "automation", "sync_wait_timeout", "Direct event sync-wait timeout is invalid.", err))
-				}
-				input.CommunicationProfile = mustJSONMessage(automation.CommunicationProfile{
-					ResponseMode:           input.ResponseMode,
-					SyncWaitTimeoutSeconds: seconds,
-				})
-			}
-			if createOpts.timeout != "" {
-				seconds, err := durationSeconds(createOpts.timeout)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("direct_event.timeout_invalid", "automation", "timeout", "Direct event timeout is invalid.", err))
-				}
-				input.TimeoutSeconds = seconds
-			}
-			if createOpts.hermesProfile != "" || len(createOpts.internalEvents) > 0 {
-				if len(createOpts.mapFlags) != 0 || input.TargetCapability != "" {
-					return renderError(cmd, opts, correlationID, fmt.Errorf("internal Hermes events use their fixed mapping and target"))
-				}
-				if err := automation.ConfigureHermesEvents(&input, createOpts.hermesProfile, createOpts.internalEvents); err != nil {
-					return renderError(cmd, opts, correlationID, err)
-				}
-			}
-			client, _ = withEffectIdempotency(client, createOpts.idempotencyKey, "direct_event.endpoints.create."+input.EndpointSlug)
-			envelope, err := client.CreateDirectEventEndpoint(ctx, correlationID, input)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not create direct event endpoint.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			if opts.plainOutput {
-				fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.Endpoint.EndpointID)
-				return nil
-			}
-			renderDirectEventEndpointDetail(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	createCmd.Flags().StringVar(&createOpts.EndpointSlug, "slug", "", "endpoint slug")
-	createCmd.Flags().StringVar(&createOpts.DisplayName, "name", "", "endpoint display name")
-	createCmd.Flags().StringVar(&createOpts.Description, "description", "", "endpoint description")
-	createCmd.Flags().StringVar(&createOpts.IntegrationRef, "integration", "", "integration ID or key")
-	createCmd.Flags().StringVar(&createOpts.EventType, "event-type", "", "event type")
-	createCmd.Flags().StringVar(&createOpts.TargetCapability, "target", "", "target capability address")
-	createCmd.Flags().StringVar(&createOpts.ResponseMode, "response-mode", automation.DirectEventResponseAccepted, "response mode")
-	createCmd.Flags().StringArrayVar(&createOpts.mapFlags, "map", nil, "mapping in destination=$.source.path form")
-	createCmd.Flags().StringArrayVar(&createOpts.requiredFields, "required", nil, "required mapped input field")
-	createCmd.Flags().StringArrayVar(&createOpts.authProfileRefs, "auth-profile", nil, "required auth profile ID")
-	createCmd.Flags().StringVar(&createOpts.ScopeRef, "scope", "", "scope ID, key, or slug")
-	createCmd.Flags().StringVar(&createOpts.ProjectRef, "project", "", "project ID or slug")
-	createCmd.Flags().StringVar(&createOpts.timeout, "timeout", "", "capability dispatch timeout duration")
-	createCmd.Flags().StringVar(&createOpts.syncWaitTimeout, "sync-wait-timeout", "", "HTTP sync-wait response timeout duration")
-	createCmd.Flags().IntVar(&createOpts.MaxAttempts, "max-attempts", 1, "maximum dispatch attempts")
-	createCmd.Flags().StringVar(&createOpts.idempotencyStrategy, "idempotency-strategy", automation.DirectEventIdempotencyNone, "event idempotency strategy")
-	createCmd.Flags().StringVar(&createOpts.hermesProfile, "hermes-profile", "", "native profile for internal project job notifications")
-	createCmd.Flags().StringArrayVar(&createOpts.internalEvents, "internal-event", nil, "opt-in job.failed or job.timed_out (repeatable); no HTTP ingress")
-	createCmd.Flags().StringVar(&createOpts.idempotencyPath, "idempotency-path", "", "payload path for payload_path idempotency")
-	createCmd.Flags().StringVar(&createOpts.idempotencyHeader, "idempotency-header", "", "header name for header idempotency")
-	createCmd.Flags().StringVar(&createOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(createCmd)
-
+	cmd := &cobra.Command{Use: "endpoints", Short: "List direct-event endpoints"}
 	listFilter := automation.DirectEventEndpointFilter{}
 	listCmd := &cobra.Command{
 		Use:   "list",
@@ -987,7 +587,6 @@ func newDirectEventEndpointCommand(opts *options) *cobra.Command {
 		},
 	})
 	addDirectEventEndpointStatusCommand(cmd, opts, "pause")
-	addDirectEventEndpointStatusCommand(cmd, opts, "resume")
 	addDirectEventEndpointStatusCommand(cmd, opts, "disable")
 
 	previewOpts := struct {
@@ -1042,54 +641,6 @@ func newDirectEventEndpointCommand(opts *options) *cobra.Command {
 	return cmd
 }
 
-func newDirectEventIngestCommand(opts *options) *cobra.Command {
-	ingestOpts := struct {
-		bodyJSON    string
-		bearerToken string
-		queryToken  string
-	}{}
-	cmd := &cobra.Command{
-		Use:   "ingest <endpoint-slug>",
-		Short: "Submit a direct event through the local daemon",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			body, err := jsonObjectText(ingestOpts.bodyJSON, "body-json")
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("direct_event.ingest_invalid", "automation", "body-json", "Direct event body JSON is invalid.", err))
-			}
-			envelope, err := client.IngestDirectEvent(ctx, correlationID, args[0], automation.DirectEventLocalIngestInput{
-				BodyJSON:    body,
-				BearerToken: ingestOpts.bearerToken,
-				QueryToken:  ingestOpts.queryToken,
-			})
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not ingest direct event.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			if opts.plainOutput {
-				fmt.Fprintln(cmd.OutOrStdout(), envelope.Data.DirectEvent.DirectEventID)
-				return nil
-			}
-			renderDirectEventIngestResult(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	cmd.Flags().StringVar(&ingestOpts.bodyJSON, "body-json", "{}", "direct event JSON body")
-	cmd.Flags().StringVar(&ingestOpts.bearerToken, "bearer-token", "", "bearer token for endpoint auth")
-	cmd.Flags().StringVar(&ingestOpts.queryToken, "query-token", "", "query token for endpoint auth")
-	return cmd
-}
-
 func addDirectEventEndpointStatusCommand(parent *cobra.Command, opts *options, action string) {
 	var reason string
 	cmd := &cobra.Command{
@@ -1108,16 +659,6 @@ func addDirectEventEndpointStatusCommand(parent *cobra.Command, opts *options, a
 			switch action {
 			case "pause":
 				envelope, err := client.PauseDirectEventEndpoint(ctx, correlationID, args[0], input)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not update direct event endpoint.", err))
-				}
-				if opts.jsonOutput {
-					return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-				}
-				renderDirectEventEndpointDetail(cmd, envelope.Data)
-				renderResponseMeta(cmd, opts, envelope.Meta)
-			case "resume":
-				envelope, err := client.ResumeDirectEventEndpoint(ctx, correlationID, args[0], input)
 				if err != nil {
 					return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not update direct event endpoint.", err))
 				}
@@ -1238,29 +779,6 @@ func newInvocationCommand(opts *options) *cobra.Command {
 	return cmd
 }
 
-func jsonStringArray(values []string) json.RawMessage {
-	cleaned := make([]string, 0, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value != "" {
-			cleaned = append(cleaned, value)
-		}
-	}
-	raw, err := json.Marshal(cleaned)
-	if err != nil {
-		return json.RawMessage(`[]`)
-	}
-	return json.RawMessage(raw)
-}
-
-func mustJSONMessage(value any) json.RawMessage {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return json.RawMessage(`{}`)
-	}
-	return json.RawMessage(raw)
-}
-
 func jsonObjectText(value, name string) (json.RawMessage, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -1278,44 +796,6 @@ func jsonObjectText(value, name string) (json.RawMessage, error) {
 		return nil, err
 	}
 	return json.RawMessage(raw), nil
-}
-
-func mappingProfileFromFlags(mapFlags, requiredFields []string) (json.RawMessage, error) {
-	mappings := map[string]string{}
-	for _, item := range mapFlags {
-		key, value, ok := strings.Cut(item, "=")
-		if !ok {
-			return nil, fmt.Errorf("mapping %q must be destination=expression", item)
-		}
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		if key == "" || value == "" {
-			return nil, fmt.Errorf("mapping %q must include destination and expression", item)
-		}
-		mappings[key] = value
-	}
-	required := make([]string, 0, len(requiredFields))
-	for _, field := range requiredFields {
-		field = strings.TrimSpace(field)
-		if field != "" {
-			required = append(required, field)
-		}
-	}
-	return mustJSONMessage(automation.MappingProfile{
-		FieldMappings: mappings,
-		Required:      required,
-	}), nil
-}
-
-func durationSeconds(value string) (int, error) {
-	duration, err := time.ParseDuration(value)
-	if err != nil {
-		return 0, err
-	}
-	if duration <= 0 {
-		return 0, fmt.Errorf("duration must be positive")
-	}
-	return int(duration.Seconds()), nil
 }
 
 func renderScheduleDetail(cmd *cobra.Command, detail automation.ScheduleDetail) {
@@ -1337,7 +817,7 @@ func renderScheduleDetail(cmd *cobra.Command, detail automation.ScheduleDetail) 
 		fmt.Fprintf(cmd.OutOrStdout(), "Script: %s\n", script)
 		renderAutomationReadRoute(cmd, "Script detail", "script inspect", script)
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Next fire: %s\n", timePtrText(schedule.NextFireAt))
+	fmt.Fprintf(cmd.OutOrStdout(), "Recorded next fire: %s\n", timePtrText(schedule.NextFireAt))
 	fmt.Fprintf(cmd.OutOrStdout(), "Last fire: %s (%s)\n", timePtrText(schedule.LastFireAt), automationDiagnosticText(ptrOrDash(schedule.LastScheduleFireID)))
 	if !detail.DryRun {
 		renderAutomationReadRoute(cmd, "Fires", "schedule fires", schedule.ScheduleID)
@@ -1379,7 +859,7 @@ func renderAutomationReadRoute(cmd *cobra.Command, label, command, ref string) {
 
 func renderScheduleList(cmd *cobra.Command, schedules []automation.Schedule) {
 	if len(schedules) == 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "No schedules.")
+		fmt.Fprintln(cmd.OutOrStdout(), "No recorded LOOM schedules.")
 		return
 	}
 	for _, schedule := range schedules {
@@ -1388,7 +868,8 @@ func renderScheduleList(cmd *cobra.Command, schedules []automation.Schedule) {
 }
 
 func renderScheduleStatus(cmd *cobra.Command, status automation.ScheduleStatus) {
-	fmt.Fprintf(cmd.OutOrStdout(), "Schedules: active=%d paused=%d disabled=%d completed=%d due=%d\n",
+	fmt.Fprintln(cmd.OutOrStdout(), "The LOOM scheduler is retired. For current Hermes schedules, use loom schedules hermes.")
+	fmt.Fprintf(cmd.OutOrStdout(), "Recorded schedules: active=%d paused=%d disabled=%d completed=%d due=%d\n",
 		status.ActiveScheduleCount,
 		status.PausedScheduleCount,
 		status.DisabledScheduleCount,
@@ -1399,9 +880,9 @@ func renderScheduleStatus(cmd *cobra.Command, status automation.ScheduleStatus) 
 	fmt.Fprintf(cmd.OutOrStdout(), "Fires: missed=%d\n", status.MissedFireCount)
 	fmt.Fprintf(cmd.OutOrStdout(), "Invocations: pending=%d failed_or_attention=%d\n", status.PendingInvocationCount, status.FailedInvocationCount)
 	fmt.Fprintln(cmd.OutOrStdout(), "Attention includes waiting_approval and requires_manual_action, not hard failures.")
-	fmt.Fprintf(cmd.OutOrStdout(), "Next fire: %s\n", timePtrText(status.NextFireAt))
+	fmt.Fprintf(cmd.OutOrStdout(), "Recorded next fire: %s\n", timePtrText(status.NextFireAt))
 	fmt.Fprintf(cmd.OutOrStdout(), "Oldest pending invocation: %s\n", timePtrText(status.OldestPendingInvocationAt))
-	fmt.Fprintf(cmd.OutOrStdout(), "Workers: %s %s\n", status.SchedulerWorkerKey, status.DispatcherWorkerKey)
+	fmt.Fprintf(cmd.OutOrStdout(), "Recorded dispatcher: %s\n", status.DispatcherWorkerKey)
 }
 
 func renderScheduleFireList(cmd *cobra.Command, fires []automation.ScheduleFire) {
@@ -1416,20 +897,6 @@ func renderScheduleFireList(cmd *cobra.Command, fires []automation.ScheduleFire)
 		}
 		renderAutomationReadRoute(cmd, "  Invocation detail", "invocation inspect", ptrOrDash(fire.InvocationID))
 		renderAutomationReadRoute(cmd, "  Job/result detail", "job inspect --summary", ptrOrDash(fire.JobID))
-	}
-}
-
-func renderScheduleFireResult(cmd *cobra.Command, result automation.FireScheduleResult) {
-	fmt.Fprintf(cmd.OutOrStdout(), "Schedule: %s (%s)\n", result.Schedule.ScheduleKey, result.Schedule.ScheduleID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Fire: %s %s\n", result.Fire.ScheduleFireID, result.Fire.Status)
-	fmt.Fprintf(cmd.OutOrStdout(), "Scheduled for: %s\n", result.Fire.ScheduledFor.UTC().Format(time.RFC3339))
-	fmt.Fprintf(cmd.OutOrStdout(), "Invocation: %s %s\n", result.Invocation.InvocationID, result.Invocation.Status)
-	fmt.Fprintf(cmd.OutOrStdout(), "Target: %s\n", result.Invocation.TargetCapability)
-	if result.Dispatch != nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "Dispatch: claimed=%d succeeded=%d failed=%d manual_action=%d\n", result.Dispatch.Claimed, result.Dispatch.Succeeded, result.Dispatch.Failed, result.Dispatch.ManualAction)
-	}
-	if result.DispatchError != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Dispatch error: %s\n", result.DispatchError)
 	}
 }
 
@@ -1476,13 +943,6 @@ func renderIntegrationDetail(cmd *cobra.Command, detail automation.IntegrationDe
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Auth profiles: %d\n", len(detail.AuthProfiles))
 	fmt.Fprintf(cmd.OutOrStdout(), "Direct event endpoints: %d\n", len(detail.Endpoints))
-}
-
-func renderIntegrationAuthProfileCreateResult(cmd *cobra.Command, result automation.IntegrationAuthProfileCreateResult) {
-	renderIntegrationAuthProfile(cmd, result.Profile)
-	if result.Token != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Token: %s\n", result.Token)
-	}
 }
 
 func renderIntegrationAuthProfileList(cmd *cobra.Command, profiles []automation.IntegrationAuthProfile) {
@@ -1559,18 +1019,6 @@ func renderDirectEventRawPayload(cmd *cobra.Command, payload automation.DirectEv
 	fmt.Fprintf(cmd.OutOrStdout(), "Body: %s\n", compactText(string(payload.BodyJSON), 240))
 }
 
-func renderDirectEventIngestResult(cmd *cobra.Command, result automation.DirectEventIngestResult) {
-	fmt.Fprintf(cmd.OutOrStdout(), "Direct event: %s\n", result.DirectEvent.DirectEventID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Status: %s\n", result.Status)
-	fmt.Fprintf(cmd.OutOrStdout(), "Endpoint: %s\n", result.Endpoint.EndpointSlug)
-	fmt.Fprintf(cmd.OutOrStdout(), "Duplicate: %t\n", result.Duplicate)
-	fmt.Fprintf(cmd.OutOrStdout(), "Response mode: %s\n", result.ResponseMode)
-	fmt.Fprintf(cmd.OutOrStdout(), "Invocation: %s\n", ptrOrDash(result.DirectEvent.InvocationID))
-	fmt.Fprintf(cmd.OutOrStdout(), "Route: %s\n", ptrOrDash(result.DirectEvent.RouteID))
-	fmt.Fprintf(cmd.OutOrStdout(), "Capability call: %s\n", ptrOrDash(result.DirectEvent.CapabilityCallID))
-	fmt.Fprintf(cmd.OutOrStdout(), "Job: %s\n", ptrOrDash(result.DirectEvent.JobID))
-}
-
 func renderDirectEventStatus(cmd *cobra.Command, status automation.DirectEventStatus) {
 	fmt.Fprintf(cmd.OutOrStdout(), "Endpoints: active=%d paused=%d disabled=%d\n",
 		status.ActiveEndpointCount,
@@ -1619,9 +1067,8 @@ func renderInvocation(cmd *cobra.Command, invocation automation.Invocation) {
 	fmt.Fprintf(cmd.OutOrStdout(), "Job: %s\n", automationDiagnosticText(ptrOrDash(invocation.JobID)))
 	renderAutomationReadRoute(cmd, "Job/result detail", "job inspect --summary", ptrOrDash(invocation.JobID))
 	if invocation.JobID == nil || *invocation.JobID == "" {
-		renderAutomationReadRoute(cmd, "Execution/result detail", "capability-call inspect", ptrOrDash(invocation.CapabilityCallID))
 		if invocation.CapabilityCallID != nil && *invocation.CapabilityCallID != "" {
-			fmt.Fprintln(cmd.OutOrStdout(), "Invocation status describes dispatch; read the capability call for execution status and its recorded result.")
+			fmt.Fprintln(cmd.OutOrStdout(), "Invocation status describes dispatch.")
 		}
 	}
 }

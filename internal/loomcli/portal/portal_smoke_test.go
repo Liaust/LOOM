@@ -18,10 +18,10 @@ func TestPortalInteractionSmokeHarness(t *testing.T) {
 	h.expectViewContains("LOOM Notes")
 
 	h.openSearch()
-	h.typeText("capabilities")
+	h.typeText("services")
 	h.pressAndRun(tea.KeyMsg{Type: tea.KeyEnter})
-	h.expectScreen(ScreenCapabilities)
-	h.expectViewContains("Capability Explorer")
+	h.expectScreen(ScreenServices)
+	h.expectViewContains("Service Inventory")
 
 	h.openCommand("$ worker run main.indexer_text --once")
 	h.press(tea.KeyMsg{Type: tea.KeyEnter})

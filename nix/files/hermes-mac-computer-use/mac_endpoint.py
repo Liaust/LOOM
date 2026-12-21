@@ -355,16 +355,24 @@ class Endpoint:
             # Preserve native error/verdict fields and task content; never put them in logs.
             if not error and name == 'get_window_state':
                 if not structured.get('elements') and not any(c.get('type') == 'image' for c in value.get('content', [])):
-                    # Cua can return a successful MCP envelope for a degraded
-                    # desktop capture with neither exact-window AX nor an image.
-                    capture_error = structured.get('screenshot_error')
-                    if (structured.get('degraded') is True
-                            and isinstance(capture_error, dict)
-                            and capture_error.get('code') == 'px_capture_unavailable'):
-                        value['isError'] = True
-                        structured.update(metadata('mac_desktop_unavailable', 'driver', 'observed', self.generation))
+                    total = structured.get('total_element_count')
+                    filtered = structured.get('filtered_element_count')
+                    if (args.get('query') and structured.get('degraded') is not True
+                            and type(total) is int and total > 0
+                            and type(filtered) is int and filtered == 0):
+                        # A valid AX tree with no filter matches is a read result,
+                        # not fresh targeting evidence for subsequent input.
                         return result
-                    raise Fault('mac_driver_unavailable', 'response', 'observed')
+                    # Cua can return a successful MCP envelope for a degraded
+                    # window with neither AX nor an image. Screenshot-disabled
+                    # reads omit screenshot_error; that is not a version failure.
+                    value['isError'] = True
+                    value.setdefault('content', []).append({'type': 'text', 'text':
+                        'The requested Mac window has no usable accessibility or image observation. '
+                        'Check that the Mac is unlocked and the window is accessible, then take fresh window state. '
+                        'No input was sent.'})
+                    structured.update(metadata('mac_desktop_unavailable', 'driver', 'observed', self.generation))
+                    return result
                 self.target = target
                 self.epoch = self.current_epoch()
                 self.tokens = {e['element_index']: e['element_token'] for e in structured.get('elements', [])

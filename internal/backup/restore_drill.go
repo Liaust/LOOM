@@ -76,6 +76,7 @@ type OperationalRestoreDrillInput struct {
 	ActiveDatabase         string
 	Owner                  string
 	KeepDatabase           bool
+	MigrationsDir          string `json:"-"`
 	Now                    func() time.Time
 	Runner                 CommandRunner
 	Authority              restoreauthority.RestoreDatabaseAuthority
@@ -160,14 +161,19 @@ type DirectArchiveRestoreDrillInput struct {
 	ActiveDatabase          string
 	Owner                   string
 	KeepOperationalDatabase bool
+	MigrationsDir           string `json:"-"`
 	Runner                  CommandRunner
 	Authority               restoreauthority.RestoreDatabaseAuthority
 	OperationalRestore      DirectArchiveRecoveryStep
+	KnowledgeDatabaseURL    string `json:"-"`
+	KnowledgeRestore        DirectArchiveRecoveryStep
 	ProvenanceRestore       DirectArchiveRecoveryStep
 	Now                     func() time.Time
 }
 
 type DirectArchiveRestoreDrillPlan struct {
+	KnowledgeDumpSHA256     string                                             `json:"knowledge_dump_sha256,omitempty"`
+	RecoveryProfile         string                                             `json:"recovery_profile,omitempty"`
 	Status                  string                                             `json:"status"`
 	ArchiveRoot             string                                             `json:"archive_root"`
 	Repository              string                                             `json:"repository"`
@@ -178,19 +184,20 @@ type DirectArchiveRestoreDrillPlan struct {
 	Extraction              backupstrategy.DirectArchiveExtractionVerification `json:"extraction"`
 	OperationalPackageDir   string                                             `json:"operational_package_dir"`
 	OperationalVerification backupstrategy.OperationalPackageVerification      `json:"operational_verification"`
-	ProvenancePackageDir    string                                             `json:"provenance_package_dir"`
-	ProvenancePackageID     string                                             `json:"provenance_package_id"`
-	ProvenanceVerification  maintenance.ProvenanceBackupVerification           `json:"provenance_verification"`
+	ProvenancePackageDir    string                                             `json:"provenance_package_dir,omitempty"`
+	ProvenancePackageID     string                                             `json:"provenance_package_id,omitempty"`
+	ProvenanceVerification  maintenance.ProvenanceBackupVerification           `json:"provenance_verification,omitzero"`
 	OperationalRestorePlan  OperationalRestoreDrillPlan                        `json:"operational_restore_plan"`
 }
 
 type DirectArchiveRestoreDrillResult struct {
+	KnowledgeRecovery   DirectArchiveRecoveryStepResult `json:"knowledge_recovery,omitzero"`
 	Status              string                          `json:"status"`
 	StartedAt           time.Time                       `json:"started_at"`
 	FinishedAt          time.Time                       `json:"finished_at"`
 	Plan                DirectArchiveRestoreDrillPlan   `json:"plan"`
 	OperationalRecovery DirectArchiveRecoveryStepResult `json:"operational_recovery"`
-	ProvenanceRecovery  DirectArchiveRecoveryStepResult `json:"provenance_recovery"`
+	ProvenanceRecovery  DirectArchiveRecoveryStepResult `json:"provenance_recovery,omitzero"`
 }
 
 func PlanOperationalRestoreDrill(ctx context.Context, input OperationalRestoreDrillInput) (OperationalRestoreDrillPlan, error) {
@@ -262,21 +269,22 @@ func runOperationalRestoreDrill(ctx context.Context, input OperationalRestoreDri
 	if dumpArtifact.Path == "" {
 		return OperationalRestoreDrillResult{}, loomerrors.New("backup.dump_missing", "backup", backupstrategy.OperationalArtifactPostgresDump, "Operational package does not name its PostgreSQL dump.")
 	}
-	dump, err := openVerifiedOperationalDump(plan.PackageDir, dumpArtifact)
-	if err != nil {
-		return OperationalRestoreDrillResult{}, err
-	}
-	defer dump.Close()
 	if input.Authority == nil {
 		return OperationalRestoreDrillResult{}, loomerrors.New("backup.restore_authority_required", "backup", "restore_authority", "A typed disposable database restore authority is required.")
 	}
 	if plan.KeepDatabase {
 		return OperationalRestoreDrillResult{}, loomerrors.New("backup.restore_authority_keep_refused", "backup", "keep_database", "The restore authority requires mandatory disposable database cleanup.")
 	}
-	runner := input.Runner
-	if runner == nil {
-		runner = defaultCommandRunner
+	expectedHead := plan.Verification.Manifest.SchemaHead
+	inventory, err := readRestoreMigrationInventory(input.MigrationsDir, expectedHead)
+	if err != nil {
+		return OperationalRestoreDrillResult{}, err
 	}
+	dump, err := openVerifiedOperationalDump(plan.PackageDir, dumpArtifact)
+	if err != nil {
+		return OperationalRestoreDrillResult{}, err
+	}
+	defer dump.Close()
 	cleanup := func() error {
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), directArchiveRestoreCleanupTimeout)
 		defer cancelCleanup()
@@ -318,20 +326,9 @@ func runOperationalRestoreDrill(ctx context.Context, input OperationalRestoreDri
 		}
 		return returnFailure(errors.Join(restoreErrors...))
 	}
-	output, err := runner(ctx, "psql", []string{"--no-psqlrc", "--dbname", plan.TargetDatabase, "--set", "ON_ERROR_STOP=1", "--quiet", "--tuples-only", "--no-align"}, strings.NewReader(restoreDrillSQL))
+	summary, err := readRestoredCore(ctx, plan.TargetDatabase, input.Runner, inventory, expectedHead)
 	if err != nil {
-		return returnFailure(fmt.Errorf("operational restore verification: %w", err))
-	}
-	// A successful pg_restore and the presence of core tables do not prove
-	// that the restored schema matches the authenticated package declaration.
-	var restored struct {
-		Migration *int64 `json:"migration"`
-	}
-	if err := json.Unmarshal(bytes.TrimSpace(output), &restored); err != nil || restored.Migration == nil {
-		return returnFailure(fmt.Errorf("operational restore verification: missing or invalid restored schema head"))
-	}
-	if *restored.Migration != plan.Verification.Manifest.SchemaHead {
-		return returnFailure(fmt.Errorf("operational restore verification: restored schema head %d does not match package schema head %d", *restored.Migration, plan.Verification.Manifest.SchemaHead))
+		return returnFailure(err)
 	}
 	if err := cleanup(); err != nil {
 		return OperationalRestoreDrillResult{}, &RestoreDatabaseFailure{
@@ -345,7 +342,7 @@ func runOperationalRestoreDrill(ctx context.Context, input OperationalRestoreDri
 		ManifestSHA256: plan.ManifestSHA256, TargetDatabase: plan.TargetDatabase,
 		ActiveDatabase: plan.ActiveDatabase, Owner: plan.Owner, KeptDatabase: false,
 		StartedAt: startedAt, FinishedAt: currentTime(input.Now), Verification: plan.Verification,
-		DatabaseSummary: parseRestoreDrillSummary(output),
+		DatabaseSummary: summary,
 	}, nil
 }
 
@@ -524,10 +521,6 @@ func PlanDirectArchiveRestoreDrill(ctx context.Context, input DirectArchiveResto
 	if err != nil {
 		return DirectArchiveRestoreDrillPlan{}, err
 	}
-	provenanceDir, err := resolveExtractedArchiveDirectory(archiveRoot, envelope.ProvenanceArchivePath)
-	if err != nil {
-		return DirectArchiveRestoreDrillPlan{}, err
-	}
 	operationalPlan, err := PlanOperationalRestoreDrill(ctx, OperationalRestoreDrillInput{
 		PackageDir: operationalDir, ExpectedManifestSHA256: envelope.OperationalManifestSHA256,
 		ExpectedPackageID: envelope.OperationalPackageID,
@@ -537,17 +530,32 @@ func PlanDirectArchiveRestoreDrill(ctx context.Context, input DirectArchiveResto
 	if err != nil {
 		return DirectArchiveRestoreDrillPlan{}, err
 	}
-	provenanceVerification, err := maintenance.VerifyProvenanceBackupPackage(ctx, provenanceDir, envelope.ProvenanceManifestSHA256)
-	if err != nil {
-		return DirectArchiveRestoreDrillPlan{}, err
+	var provenanceDir string
+	var provenanceVerification maintenance.ProvenanceBackupVerification
+	if envelope.RecoveryProfile == "" {
+		provenanceDir, err = resolveExtractedArchiveDirectory(archiveRoot, envelope.ProvenanceArchivePath)
+		if err != nil {
+			return DirectArchiveRestoreDrillPlan{}, err
+		}
+		provenanceVerification, err = maintenance.VerifyProvenanceBackupPackage(ctx, provenanceDir, envelope.ProvenanceManifestSHA256)
+		if err != nil {
+			return DirectArchiveRestoreDrillPlan{}, err
+		}
+		if provenanceVerification.Status != maintenance.VerificationSucceeded || provenanceVerification.SchemaHead != envelope.ProvenanceSchemaHead || provenanceVerification.GraphDigest != envelope.ProvenanceGraphDigest || provenanceVerification.DumpSizeBytes != envelope.ProvenanceDumpSizeBytes || !provenanceVerification.CompletedAt.Equal(envelope.ProvenanceCompletedAt) {
+			return DirectArchiveRestoreDrillPlan{}, loomerrors.New("backup.provenance_recovery_identity_mismatch", "backup", provenanceDir, "Fetched provenance recovery package does not match direct-archive evidence.")
+		}
 	}
-	if provenanceVerification.Status != maintenance.VerificationSucceeded || provenanceVerification.SchemaHead != envelope.ProvenanceSchemaHead || provenanceVerification.GraphDigest != envelope.ProvenanceGraphDigest || provenanceVerification.DumpSizeBytes != envelope.ProvenanceDumpSizeBytes || !provenanceVerification.CompletedAt.Equal(envelope.ProvenanceCompletedAt) {
-		return DirectArchiveRestoreDrillPlan{}, loomerrors.New("backup.provenance_recovery_identity_mismatch", "backup", provenanceDir, "Fetched provenance recovery package does not match direct-archive evidence.")
+	var knowledgeDigest string
+	if dump, ok := operationalPlan.Verification.Manifest.KnowledgeDump(); ok {
+		knowledgeDigest = dump.SHA256
+	} else if backupstrategy.IsFilesystemArchive(envelope.ArchiveRef) {
+		return DirectArchiveRestoreDrillPlan{}, fmt.Errorf("authenticated filesystem recovery has no Knowledge dump")
 	}
 	return DirectArchiveRestoreDrillPlan{
-		Status: "planned", ArchiveRoot: archiveRoot, Repository: envelope.Repository,
+		KnowledgeDumpSHA256: knowledgeDigest,
+		Status:              "planned", ArchiveRoot: archiveRoot, Repository: envelope.Repository,
 		Archive: envelope.ArchiveName, ArchiveRef: envelope.ArchiveRef,
-		ArchiveClass: envelope.ArchiveClass, ManifestSHA256: prepared.ManifestSHA256,
+		ArchiveClass: envelope.ArchiveClass, RecoveryProfile: envelope.RecoveryProfile, ManifestSHA256: prepared.ManifestSHA256,
 		Extraction: extraction, OperationalPackageDir: operationalDir,
 		OperationalVerification: operationalPlan.Verification,
 		ProvenancePackageDir:    provenanceDir, ProvenancePackageID: envelope.ProvenancePackageID,
@@ -614,6 +622,7 @@ func cloneDirectArchiveV2UserSymlinkTargets(source map[string]string) map[string
 }
 
 type directArchiveRestoreManifestEnvelope struct {
+	RecoveryProfile           string
 	Repository                string
 	ArchiveName               string
 	ArchiveRef                string
@@ -635,7 +644,7 @@ func directArchiveRestoreEnvelope(prepared backupstrategy.PreparedDirectArchiveM
 		manifest := prepared.ManifestV2
 		return directArchiveRestoreManifestEnvelope{
 			Repository: manifest.Repository, ArchiveName: manifest.ArchiveName,
-			ArchiveRef: manifest.ArchiveRef, ArchiveClass: manifest.ArchiveClass,
+			ArchiveRef: manifest.ArchiveRef, ArchiveClass: manifest.ArchiveClass, RecoveryProfile: manifest.RecoveryProfile,
 			OperationalArchivePath:    manifest.OperationalPackage.ArchivePath,
 			OperationalPackageID:      manifest.OperationalPackage.PackageID,
 			OperationalManifestSHA256: manifest.OperationalPackage.ManifestSHA256,
@@ -685,7 +694,7 @@ func RunDirectArchiveRestoreDrill(ctx context.Context, input DirectArchiveRestor
 				PackageDir: step.PackageDir, ExpectedManifestSHA256: step.ManifestSHA256, ExpectedPackageID: step.PackageID,
 				TargetDatabase: plan.OperationalRestorePlan.TargetDatabase, ActiveDatabase: plan.OperationalRestorePlan.ActiveDatabase,
 				Owner: plan.OperationalRestorePlan.Owner, KeepDatabase: plan.OperationalRestorePlan.KeepDatabase,
-				Runner: input.Runner, Authority: input.Authority, Now: input.Now,
+				MigrationsDir: input.MigrationsDir, Runner: input.Runner, Authority: input.Authority, Now: input.Now,
 			}, false)
 			if err != nil {
 				return DirectArchiveRecoveryStepResult{}, err
@@ -693,10 +702,17 @@ func RunDirectArchiveRestoreDrill(ctx context.Context, input DirectArchiveRestor
 			return DirectArchiveRecoveryStepResult{Status: restored.Status, PackageID: restored.PackageID, ManifestSHA256: restored.ManifestSHA256, SchemaHead: step.SchemaHead, Summary: restored.DatabaseSummary}, nil
 		}
 	}
-	if input.ProvenanceRestore == nil {
+	if plan.RecoveryProfile == "" && input.ProvenanceRestore == nil {
 		return result, loomerrors.New("backup.provenance_restore_required", "backup", "provenance_restore", "Strict direct-archive restore requires an independent disposable provenance restore step.")
 	}
 	opManifest := plan.OperationalVerification.Manifest
+	var knowledgeTarget *pgxpool.Config
+	if plan.KnowledgeDumpSHA256 != "" && input.KnowledgeRestore == nil {
+		knowledgeTarget, err = knowledgeRestoreTarget(input.KnowledgeDatabaseURL, plan.OperationalRestorePlan.ActiveDatabase, plan.OperationalRestorePlan.TargetDatabase)
+		if err != nil {
+			return result, err
+		}
+	}
 	opInput := DirectArchiveRecoveryStepInput{PackageDir: plan.OperationalPackageDir, PackageID: opManifest.PackageID, ManifestSHA256: plan.OperationalVerification.ManifestSHA256, SchemaHead: opManifest.SchemaHead}
 	result.OperationalRecovery, err = operationalStep(ctx, opInput)
 	if err != nil {
@@ -705,14 +721,30 @@ func RunDirectArchiveRestoreDrill(ctx context.Context, input DirectArchiveRestor
 	if err := validateDirectArchiveRecoveryStep(result.OperationalRecovery, opInput); err != nil {
 		return result, err
 	}
-	provManifest := plan.ProvenanceVerification
-	provInput := DirectArchiveRecoveryStepInput{PackageDir: plan.ProvenancePackageDir, PackageID: plan.ProvenancePackageID, ManifestSHA256: provManifest.ManifestSHA256, SchemaHead: int64(provManifest.SchemaHead)}
-	result.ProvenanceRecovery, err = input.ProvenanceRestore(ctx, provInput)
-	if err != nil {
-		return result, fmt.Errorf("provenance package strict restore: %w", err)
+	if knowledge, present := opManifest.KnowledgeDump(); present {
+		step := DirectArchiveRecoveryStepInput{PackageDir: plan.OperationalPackageDir, PackageID: opManifest.PackageID, ManifestSHA256: plan.KnowledgeDumpSHA256}
+		if input.KnowledgeRestore != nil {
+			result.KnowledgeRecovery, err = input.KnowledgeRestore(ctx, step)
+		} else {
+			result.KnowledgeRecovery, err = runKnowledgeRestore(ctx, knowledgeTarget, knowledge, step)
+		}
+		if err != nil {
+			return result, fmt.Errorf("Knowledge database strict restore: %w", err)
+		}
+		if err := validateDirectArchiveRecoveryStep(result.KnowledgeRecovery, step); err != nil {
+			return result, err
+		}
 	}
-	if err := validateDirectArchiveRecoveryStep(result.ProvenanceRecovery, provInput); err != nil {
-		return result, err
+	if plan.RecoveryProfile == "" {
+		provManifest := plan.ProvenanceVerification
+		provInput := DirectArchiveRecoveryStepInput{PackageDir: plan.ProvenancePackageDir, PackageID: plan.ProvenancePackageID, ManifestSHA256: provManifest.ManifestSHA256, SchemaHead: int64(provManifest.SchemaHead)}
+		result.ProvenanceRecovery, err = input.ProvenanceRestore(ctx, provInput)
+		if err != nil {
+			return result, fmt.Errorf("provenance package strict restore: %w", err)
+		}
+		if err := validateDirectArchiveRecoveryStep(result.ProvenanceRecovery, provInput); err != nil {
+			return result, err
+		}
 	}
 	if input.V2UserSymlinkTargets != nil {
 		_, _, finalExtraction, _, err := prepareDirectArchiveRestore(ctx, input)
@@ -727,7 +759,7 @@ func RunDirectArchiveRestoreDrill(ctx context.Context, input DirectArchiveRestor
 }
 
 func MigrationEvidenceFromDirectArchiveRestore(repositoryID string, result DirectArchiveRestoreDrillResult, acceptedAt time.Time) (backupstrategy.StrictRestoreEvidence, error) {
-	if result.Status != "succeeded" || result.Plan.ManifestSHA256 == "" || result.Plan.OperationalVerification.Manifest == nil || result.OperationalRecovery.Status != "succeeded" || result.ProvenanceRecovery.Status != "succeeded" {
+	if result.Status != "succeeded" || result.Plan.RecoveryProfile != "" || result.Plan.ManifestSHA256 == "" || result.Plan.OperationalVerification.Manifest == nil || result.OperationalRecovery.Status != "succeeded" || result.ProvenanceRecovery.Status != "succeeded" {
 		return backupstrategy.StrictRestoreEvidence{}, loomerrors.New("backup.strict_restore_incomplete", "backup", "restore", "Only a complete strict direct-archive restore can become migration evidence.")
 	}
 	acceptedAt = acceptedAt.UTC()
@@ -757,10 +789,15 @@ func MigrationEvidenceFromDirectArchiveRestore(repositoryID string, result Direc
 }
 
 func validateDirectArchiveRecoveryStep(result DirectArchiveRecoveryStepResult, expected DirectArchiveRecoveryStepInput) error {
-	if result.Status != "succeeded" || result.PackageID != expected.PackageID || result.ManifestSHA256 != expected.ManifestSHA256 || result.SchemaHead != expected.SchemaHead {
+	if !result.RestoredPackage(expected.PackageID, expected.ManifestSHA256, expected.SchemaHead) {
 		return loomerrors.New("backup.strict_restore_identity_mismatch", "backup", expected.PackageID, "Strict recovery step did not return the exact package and manifest identity.")
 	}
 	return nil
+}
+
+// RestoredPackage compares a successful step with an already verified package identity.
+func (result DirectArchiveRecoveryStepResult) RestoredPackage(packageID, manifestSHA256 string, schemaHead int64) bool {
+	return result.Status == "succeeded" && result.PackageID == packageID && result.ManifestSHA256 == manifestSHA256 && result.SchemaHead == schemaHead
 }
 
 func resolveExtractedArchiveDirectory(root, portable string) (string, error) {
@@ -1425,7 +1462,20 @@ BEGIN
   IF (SELECT count(*) FROM nodes.nodes) < 1 THEN
     RAISE EXCEPTION 'restored database has no nodes';
   END IF;
-  IF (SELECT count(*) FROM workers.worker_instances) < 1 THEN
+  IF EXISTS (SELECT 1 FROM pg_attribute
+    WHERE attrelid = 'maintenance.operations'::regclass AND attname = 'worker_instance_id'
+      AND NOT attisdropped AND NOT attnotnull) THEN
+    IF NOT EXISTS (SELECT 1 FROM nodes.nodes WHERE node_role = 'main' AND status = 'active') THEN
+      RAISE EXCEPTION 'restored database has no active Main owner';
+    END IF;
+    IF EXISTS (SELECT 1 FROM maintenance.operations mo
+      LEFT JOIN nodes.nodes owner ON owner.node_id = mo.subject_id
+      WHERE mo.worker_instance_id IS NULL AND mo.operation_kind IN ('main_backup', 'cloud_snapshot_upload')
+        AND (mo.worker_run_id IS NOT NULL OR mo.subject_kind <> 'node' OR owner.node_id IS NULL
+          OR (mo.status IN ('succeeded', 'failed', 'skipped') AND mo.finished_at IS NULL))) THEN
+      RAISE EXCEPTION 'restored database has invalid native protection receipts';
+    END IF;
+  ELSIF (SELECT count(*) FROM workers.worker_instances) < 1 THEN
     RAISE EXCEPTION 'restored database has no worker instances';
   END IF;
 END $$;

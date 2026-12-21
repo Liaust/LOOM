@@ -4,7 +4,7 @@ import {themeOptions,defaultTheme,themeKey,themeID,loadTheme,saveTheme,applyThem
 
 test('workspace theme preferences are allowlisted, independent and restart-safe',()=>{
   const data=new Map([['syntax-theme','contrast']]);const storage={getItem:key=>data.get(key),setItem:(key,value)=>data.set(key,value)};
-  assert.equal(loadTheme(storage),defaultTheme);assert.equal(themeOptions.length,2);
+  assert.equal(loadTheme(storage),defaultTheme);assert.equal(themeOptions.length,3);
   assert.equal(saveTheme('coffee-cream',storage),true);assert.equal(loadTheme(storage),'coffee-cream');assert.equal(data.get('syntax-theme'),'contrast');
   assert.throws(()=>saveTheme('untrusted-theme',storage),/Unknown/);assert.equal(data.get(themeKey),'coffee-cream');
   assert.equal(themeID('unexpected'),defaultTheme);data.set(themeKey,'broken');assert.equal(loadTheme(storage),defaultTheme);

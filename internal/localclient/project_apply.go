@@ -34,9 +34,23 @@ func (c Client) GetProjectDeclarationOperation(ctx context.Context, cid, operati
 	return declarationJSON[pc.DeclarationResult](c, ctx, http.MethodGet, "/v1/project-declaration-operations/"+url.PathEscape(operation), cid, nil)
 }
 func (c Client) GetProjectDeclarationStatus(ctx context.Context, cid, project, node string) (response.Envelope[pc.DeclarationStatus], error) {
+	return c.projectDeclarationStatus(ctx, cid, project, node, nil)
+}
+
+func (c Client) GetProjectDevelopmentContext(ctx context.Context, cid, project, node string) (response.Envelope[pc.DeclarationStatus], error) {
+	return c.projectDeclarationStatus(ctx, cid, project, node, url.Values{"development": {"full"}})
+}
+
+func (c Client) projectDeclarationStatus(ctx context.Context, cid, project, node string, query url.Values) (response.Envelope[pc.DeclarationStatus], error) {
 	path := "/v1/projects/" + url.PathEscape(project) + "/declaration-status"
 	if node != "" {
-		path += "?" + url.Values{"node_ref": {node}}.Encode()
+		if query == nil {
+			query = url.Values{}
+		}
+		query.Set("node_ref", node)
+	}
+	if len(query) != 0 {
+		path += "?" + query.Encode()
 	}
 	return declarationJSON[pc.DeclarationStatus](c, ctx, http.MethodGet, path, cid, nil)
 }
@@ -112,12 +126,8 @@ func declarationJSON[T any](c Client, ctx context.Context, method, path, cid str
 
 func validDeclarationResponse(value any) bool {
 	switch v := value.(type) {
-	case pc.ProjectActionResult:
-		return v.ProjectID != "" && v.Resource != "" && v.Action != "" && v.State != ""
 	case pc.ProjectCredentialImportResult:
 		return v.ProjectID != "" && v.Resource != "" && pc.ValidApplicationRuntimeCredentialReference(v.Reference) && v.Revision != ""
-	case pc.ProjectDeploymentResult:
-		return v.ProjectID != "" && v.NodeID != "" && v.Resource != "" && v.State != ""
 	case pc.DeclarationMigrationAssessment:
 		return pc.ValidDeclarationMigrationAssessment(v)
 	case pc.DeclarationPlan:

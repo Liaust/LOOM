@@ -1,8 +1,5 @@
 # Named GitHub Identity And Portable Projection
 
-This portable example provides no live repository, account binding or publication
-authorization. Configure the approved binding separately before account access.
-
 This named account route is Personal. Explicit Company work uses its Box's
 approved native CLI/account context (`loom-box-tool --box <Box ID> gh ...`),
 not `loom-mina-gh` or an ambient Personal login. Keep the same MINA authorship;
@@ -23,17 +20,17 @@ it does not request OAuth again or expand grants merely to change the name.
 
 ## Personal Identity And Isolated Authentication
 
-Use the operator's personal GitHub identity through the approved isolated OAuth
+Use Operator's personal GitHub identity through the approved isolated OAuth
 grant on Main, established by a separately authorized fresh bootstrap. Never copy or reuse existing Mac/shared tokens, shared CLI login,
 credential helpers, SSH keys or SSH agents, or Codex's, Apollo's or another
 agent's credentials. A commit author name is not an authenticated actor.
 Do not switch the shared CLI account or change global Git configuration.
 
-The separately authorized integrator bootstrap, with the operator present, must
+The separately authorized integrator bootstrap, with Operator present, must
 isolate GitHub CLI authentication in an operator-owned protected configuration
 outside the live workspace and its projection. Bind `GH_CONFIG_DIR` to that
 approved isolated configuration for every invocation; it must contain only
-the operator's verified personal identity under this fresh grant. Freeze the
+Operator's verified personal identity under this fresh grant. Freeze the
 verified host, login and immutable numeric actor ID in the approved non-secret
 operator binding after successful OAuth. This portable protocol supplies no
 live login, actor ID or authentication state.
@@ -76,13 +73,14 @@ transport must use the same verified personal actor and isolated grant with no
 inherited credential or transport fallback. Do not assume isolating the CLI
 also isolates Git. If this cannot be proved, stop before any fetch or push.
 
-Configured access is limited by actual granted permissions, SSO policies and
-the authorized task. The optional private workspace projection below is one
-destination, not a grant of account-wide authority. Verify the permissions
-needed for the exact repository and task; this template supplies none.
+The intended access covers Operator's complete account, repositories and
+organisations as their actual granted permissions and SSO policies permit.
+Do not impose a ExampleOwner-only or private-only access limit. The private initial
+workspace projection below is one destination, not the boundary of account
+access. Verify the permissions needed for the exact repository and task.
 
 Account access does not grant blanket action authority. Use only approved
-scopes needed for the operator's authorized work; do not automatically request
+scopes needed for Operator's authorized work; do not automatically request
 every admin OAuth scope or change organisation policies to obtain access.
 Organization membership or a working login does not establish repository
 creation, publication or organization-owner authority.
@@ -95,9 +93,8 @@ The live MINA workspace remains a non-Git native agent workspace. Never initiali
 Git there, place it inside another worktree, add it as a submodule, or mirror it
 wholesale. A private remote is not permission to copy private runtime state.
 
-The private `OWNER/mina-workspace` repository, when separately created by the
-operator, holds a positive source export. This template does not create it.
-It is not the live workspace and does not automatically synchronize it.
+The private `ExampleOwner/mina-workspace` repository already exists as a positive source
+export. It is not the live workspace and does not automatically synchronize it.
 Maintain it within the accepted task using reviewed portable source changes.
 Verify exact owner, repository name, private visibility and the verified
 personal actor's permission before every push. Creating another repository or
@@ -116,7 +113,6 @@ file allowlist and source hashes. Initially allow only these source templates:
   `protocols/CREDENTIALS.md`, `protocols/DEVICE-AND-TOOL-ROUTING.md`,
   `protocols/MAC-COMPUTER-USE.md`, `protocols/EXTERNAL-MESSAGING.md`,
   `protocols/LOOM-ROUTING.md`, `protocols/PROJECT-DELEGATION.md`,
-  `protocols/PROVENANCE-AND-MEMORY.md`, `protocols/PROVENANCE-RECONCILIATION.md`,
   `protocols/SESSION-RETRIEVAL.md`, `protocols/HERMES-RUNTIME.md`,
   `protocols/SKILL-CREATION-AND-PROMOTION.md`.
 - `handoffs/HANDOFF-TEMPLATE.md`, as an empty handoff form only.

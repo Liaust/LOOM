@@ -36,9 +36,9 @@ const (
 	defaultSMBShare            = "loom-storage"
 	defaultMainBoxSMBShare     = "loom-main-box"
 	defaultSMBUser             = "loomshare"
-	defaultCloudSMBHost        = "u613836.your-storagebox.de"
+	defaultCloudSMBHost        = "storage-user.storage.invalid"
 	defaultCloudSMBShare       = "backup"
-	defaultCloudSMBUser        = "u613836"
+	defaultCloudSMBUser        = "storage-user"
 	defaultCloudFinderSubpath  = "loom-cloud"
 	defaultRetryBackoffSeconds = 60
 )

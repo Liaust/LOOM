@@ -38,7 +38,11 @@ func buildBM25NotesLexicalCandidates(input NotesSearchInput, variants []notesLex
 	if input.SourceCategory != "" {
 		add("("+sourceCategorySQL("d.root_kind")+")=$%d::text", input.SourceCategory)
 	}
-	if input.Path != "" {
+	if notesPhysicalSearchPath(input) {
+		filters = append(filters, `EXISTS (SELECT 1 FROM knowledge.knowledge_objects ko
+ JOIN knowledge.notes_source_roots root USING(notes_source_root_id)
+ WHERE ko.knowledge_object_id=d.object_id AND `+notesPhysicalSearchPathSQL(input, &args)+`)`)
+	} else if input.Path != "" {
 		add("d.path ILIKE $%d::text", "%"+input.Path+"%")
 	}
 	for _, tag := range normalizeTags(input.Tags) {

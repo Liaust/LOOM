@@ -10,7 +10,6 @@ import (
 
 	"loom.local/loom/internal/automation"
 	"loom.local/loom/internal/backupcontracts"
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/cloudstorage"
 	"loom.local/loom/internal/jobs"
 	"loom.local/loom/internal/localclient"
@@ -18,7 +17,6 @@ import (
 	"loom.local/loom/internal/projectcontracts"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/projectwatch"
-	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/search"
 	"loom.local/loom/internal/serviceregistry"
 	loomsync "loom.local/loom/internal/sync"
@@ -89,8 +87,6 @@ func LoadScreen(ctx context.Context, client Client, correlationID, screen string
 		return loadJobsScreen(ctx, client, correlationID, fallback)
 	case ScreenNodes:
 		return loadNodesScreen(ctx, client, correlationID, fallback)
-	case ScreenCapabilities:
-		return loadCapabilitiesScreen(ctx, client, correlationID, fallback)
 	case ScreenDatabase:
 		return loadDatabaseScreen(ctx, client, correlationID, fallback)
 	default:
@@ -347,9 +343,7 @@ func loadProjectsScreen(ctx context.Context, client Client, correlationID string
 func loadServicesScreen(ctx context.Context, client Client, correlationID string, fallback Snapshot) ScreenLoadResult {
 	builder := newScreenLoadBuilder(ScreenServices, fallback)
 	data := ServicesData{
-		Inspections:      map[string]serviceregistry.ServiceInspection{},
-		ArchivedScopeIDs: map[string]bool{},
-		BoundedLogLines:  map[string][]string{},
+		Inspections: map[string]serviceregistry.ServiceInspection{},
 	}
 	envelope, err := client.ListServices(ctx, correlationID, serviceregistry.ServiceFilter{Limit: 100})
 	if err != nil {
@@ -368,16 +362,6 @@ func loadServicesScreen(ctx context.Context, client Client, correlationID string
 		}
 		data.Inspections[service.ProviderAddress] = inspection.Data
 		data.Inspections[service.ProviderID] = inspection.Data
-	}
-	projectsEnvelope, projectsErr := client.ListProjects(ctx, correlationID, 100)
-	if projectsErr != nil {
-		builder.addPartial("service_projects", projectsErr)
-	} else {
-		for _, project := range projectsEnvelope.Data {
-			if projectArchived(project) && project.ProjectScopeID != "" {
-				data.ArchivedScopeIDs[project.ProjectScopeID] = true
-			}
-		}
 	}
 	builder.data.Services = data
 	return builder.result()
@@ -443,22 +427,11 @@ func loadProjectsScreenWithSelection(ctx context.Context, client Client, correla
 		analysis := envelope.Data
 		data.BackendAnalysis = &analysis
 	}
-	if envelope, err := client.ListProviders(ctx, correlationID, capabilities.ProviderFilter{ProjectRef: ref, Limit: 100}); err != nil {
-		builder.addPartial("project_providers", err)
-	} else {
-		data.Providers = envelope.Data
-	}
 	if envelope, err := client.ListServices(ctx, correlationID, serviceregistry.ServiceFilter{ProjectRef: ref, Limit: 100}); err != nil {
 		builder.addPartial("project_services", err)
 	} else {
 		data.Services = envelope.Data
 	}
-	if envelope, err := client.ListCapabilities(ctx, correlationID, capabilities.CapabilityFilter{ProjectRef: ref, Limit: 200}); err != nil {
-		builder.addPartial("project_capabilities", err)
-	} else {
-		data.Capabilities = envelope.Data
-	}
-	data.RuntimeBindings = loadProjectRuntimeBindings(ctx, client, correlationID, data.Providers, &builder)
 	if envelope, err := client.ListSchedules(ctx, correlationID, automation.ScheduleFilter{ProjectRef: ref, Limit: 50}); err != nil {
 		builder.addPartial("project_schedules", err)
 	} else {
@@ -493,17 +466,6 @@ func loadProjectsScreenWithSelection(ctx context.Context, client Client, correla
 		builder.addPartial("project_failed_jobs", err)
 	} else {
 		data.FailedJobs = envelope.Data
-	}
-	scopeRef := selected.ProjectScopeKey
-	if scopeRef == "" && data.SelectedProject.Project.ProjectScopeKey != "" {
-		scopeRef = data.SelectedProject.Project.ProjectScopeKey
-	}
-	if scopeRef != "" {
-		if envelope, err := client.ListCapabilityCalls(ctx, correlationID, routing.CapabilityCallFilter{ScopeRef: scopeRef, Limit: 20}); err != nil {
-			builder.addPartial("project_capability_calls", err)
-		} else {
-			data.CapabilityCalls = envelope.Data
-		}
 	}
 	if envelope, err := client.ListWatchedRootStatus(ctx, correlationID, mainwatchedroots.StatusFilter{ProjectRef: ref, Limit: 50}); err != nil {
 		builder.addPartial("project_watched_roots", err)
@@ -541,37 +503,6 @@ func loadProjectsScreenWithSelection(ctx context.Context, client Client, correla
 	return builder.result()
 }
 
-func loadProjectRuntimeBindings(ctx context.Context, client Client, correlationID string, providers []capabilities.ProviderListItem, builder *screenLoadBuilder) []capabilities.RuntimeBindingInspection {
-	bindings := []capabilities.RuntimeBindingInspection{}
-	seen := map[string]bool{}
-	for _, provider := range providers {
-		ref := provider.Provider.CompactAddress
-		if ref == "" {
-			ref = provider.Provider.ProviderID
-		}
-		if ref == "" {
-			continue
-		}
-		envelope, err := client.ListRuntimeBindings(ctx, correlationID, capabilities.RuntimeBindingFilter{ProviderRef: ref, Limit: 50})
-		if err != nil {
-			builder.addPartial("project_runtime_bindings", err)
-			continue
-		}
-		for _, binding := range envelope.Data {
-			id := binding.Binding.RuntimeBindingID
-			if id == "" {
-				id = binding.Endpoint.CompactAddress + ":" + binding.Binding.RuntimeKind
-			}
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
-			bindings = append(bindings, binding)
-		}
-	}
-	return bindings
-}
-
 func loadBackgroundScreen(ctx context.Context, client Client, correlationID string, fallback Snapshot, options SnapshotOptions) ScreenLoadResult {
 	builder := newScreenLoadBuilder(ScreenBackground, fallback)
 	data := BackgroundData{WorkerRunsByWorker: map[string][]workers.WorkerRun{}}
@@ -606,11 +537,7 @@ func loadBackgroundScreen(ctx context.Context, client Client, correlationID stri
 	} else {
 		data.MaintenanceFindings = envelope.Data
 	}
-	if envelope, err := client.MaintenanceDBStatus(ctx, correlationID); err != nil {
-		builder.addPartial("maintenance_db", err)
-	} else {
-		data.DBStatus = envelope.Data
-	}
+	data.DatabaseOverview = loadDatabaseOverview(ctx, client, correlationID, &builder, "maintenance_db_overview")
 	if envelope, err := client.MaintenanceBackupStatus(ctx, correlationID); err != nil {
 		builder.addPartial("maintenance_backup_status", err)
 	} else {
@@ -856,31 +783,6 @@ func loadNodesScreen(ctx context.Context, client Client, correlationID string, f
 	}
 
 	builder.data.Nodes = data
-	return builder.result()
-}
-
-func loadCapabilitiesScreen(ctx context.Context, client Client, correlationID string, fallback Snapshot) ScreenLoadResult {
-	builder := newScreenLoadBuilder(ScreenCapabilities, fallback)
-	data := CapabilitiesData{Explorer: defaultCapabilityExplorerState()}
-	data.ArchivedProjects = loadArchivedProjectsForActionQuarantine(ctx, client, correlationID, &builder)
-
-	if envelope, err := client.ListProviders(ctx, correlationID, capabilities.ProviderFilter{Limit: 50, Status: capabilities.ProviderStatusActive, RequireActiveEndpoint: true}); err != nil {
-		builder.addPartial("providers", err)
-	} else {
-		data.Providers = envelope.Data
-	}
-	if envelope, err := client.ListCapabilities(ctx, correlationID, capabilities.CapabilityFilter{Limit: 100, Status: capabilities.EndpointStatusActive}); err != nil {
-		builder.addPartial("capabilities", err)
-	} else {
-		data.Capabilities = envelope.Data
-	}
-	if envelope, err := client.ListProviderAdvertisements(ctx, correlationID, capabilities.ProviderAdvertisementFilter{Limit: 20}); err != nil {
-		builder.addPartial("provider_advertisements", err)
-	} else {
-		data.Advertisements = envelope.Data
-	}
-
-	builder.data.Capabilities = data
 	return builder.result()
 }
 

@@ -13,6 +13,8 @@ import (
 // CloudRootEvidence describes retained file history, not live source equality,
 // application-consistent database recovery, or a successful restore drill.
 type CloudRootEvidence struct {
+	ArchiveRef     string    `json:"-"`
+	WholeRoot      bool      `json:"-"`
 	Name           string    `json:"name"`
 	PathSHA256     string    `json:"path_sha256"`
 	NodeID         string    `json:"node_id"`
@@ -51,8 +53,16 @@ func CloudRootsFromVersionedManifest(m *backupstrategy.DirectArchiveManifestV2, 
 	m = verified.ManifestV2
 	var out []CloudRootEvidence
 	for _, root := range m.Roots {
-		if cloudRootEvidenceIncluded(root.Name, m.Exclusions) {
-			out = append(out, CloudRootEvidence{Name: root.Name, PathSHA256: CloudRootPathSHA256(root.SourcePath), NodeID: m.NodeID, SnapshotAt: m.CreatedAt, ManifestSHA256: digest})
+		included := cloudRootEvidenceIncluded(root.Name, m.Exclusions)
+		if m.HasFilesystems() {
+			included = true // The disk envelope authenticates its exclusions separately.
+		} else if root.Name == backupstrategy.MainBoxArchiveRoot || root.Name == backupstrategy.UserStorageArchiveRoot {
+			included = m.HasWholeUserRoots()
+		} else if m.HasWholeUserRoots() && backupstrategy.IsBoxArchiveRoot(root.Name) && !strings.HasSuffix(root.Name, "_state") {
+			included = true
+		}
+		if included {
+			out = append(out, CloudRootEvidence{ArchiveRef: m.ArchiveRef, WholeRoot: m.HasWholeUserRoots(), Name: root.Name, PathSHA256: CloudRootPathSHA256(root.SourcePath), NodeID: m.NodeID, SnapshotAt: m.CreatedAt, ManifestSHA256: digest})
 		}
 	}
 	return out

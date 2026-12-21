@@ -8,7 +8,6 @@ import (
 
 	"loom.local/loom/internal/filetransfer"
 	"loom.local/loom/internal/mainstorage"
-	"loom.local/loom/internal/maintenance"
 	"loom.local/loom/internal/storagecatalog"
 	"loom.local/loom/internal/storagefidelity"
 	"loom.local/loom/internal/storageview"
@@ -30,7 +29,7 @@ func renderStorage(builder *strings.Builder, state ScreenState) {
 		renderEmpty(builder, "Use #storage to search storage paths or enable details for diagnostics.")
 	} else {
 		selectedRecord := selectedContentIndex(visibleItems, state.SelectedIndex)
-		start, end := visibleCapabilityExplorerWindow(len(visibleItems), selectedRecord, storageVisibleRowLimit(portalRenderContext().Height))
+		start, end := storageVisibleWindow(len(visibleItems), selectedRecord, storageVisibleRowLimit(portalRenderContext().Height))
 		if start > 0 || end < len(visibleItems) {
 			renderEmpty(builder, fmt.Sprintf("Showing %d-%d of %d top-level path(s). Use #storage to search deeper.", start+1, end, len(visibleItems)))
 		}
@@ -97,16 +96,7 @@ func renderStorageOverview(builder *strings.Builder, data StorageData) {
 			fmt.Sprintf("retained/snapshot: %d", counts.RetainedOrSnapshot),
 		)
 	}
-	if data.DBStatusAvailable {
-		worst := storageWorstDatabasePressure(data.DBStatus.Tables)
-		if worst != "ok" || len(data.DBStatus.Warnings) > 0 {
-			renderMetricLine(builder,
-				"database: "+renderStatus(firstNonEmpty(data.DBStatus.Status, "-")),
-				"pressure: "+renderStatus(worst),
-				fmt.Sprintf("warnings: %d", len(data.DBStatus.Warnings)),
-			)
-		}
-	}
+	renderDatabaseOverview(builder, data.DatabaseOverview, " ")
 }
 
 func renderStorageProtection(builder *strings.Builder, data StorageData) {
@@ -301,21 +291,9 @@ func renderStorageStatusDetails(builder *strings.Builder, data StorageData, rawD
 			)
 		}
 	}
-	if rawDetails && data.DBStatusAvailable && len(data.DBStatus.Tables) > 0 {
+	if rawDetails && data.DatabaseOverview != nil {
 		renderSection(builder, "Database Pressure")
-		for idx, table := range data.DBStatus.Tables {
-			if idx >= 8 {
-				renderEmpty(builder, fmt.Sprintf("%d more table(s) hidden.", len(data.DBStatus.Tables)-idx))
-				break
-			}
-			fmt.Fprintf(builder, "  %s  %s  rows=%d size=%s role=%s\n",
-				renderStatus(table.Pressure),
-				table.QualifiedName,
-				table.Rows,
-				storageFormatBytes(table.TotalBytes),
-				table.RetentionRole,
-			)
-		}
+		renderDatabaseOverviewTables(builder, data.DatabaseOverview.Tables)
 	}
 }
 
@@ -438,7 +416,7 @@ func storageHasUserStorageSignal(data StorageData) bool {
 		data.TransferStatusesAvailable ||
 		data.CloudStatusAvailable ||
 		data.BackupStatusAvailable ||
-		data.DBStatusAvailable
+		data.DatabaseOverview != nil
 }
 
 func storageCollapsedDescription(row storageCollapsedRow) string {
@@ -655,8 +633,8 @@ func renderStorageAttention(builder *strings.Builder, data StorageData, rawDetai
 			lines = append(lines, "cloud backup is "+data.CloudStatus.Status)
 		}
 	}
-	if data.DBStatusAvailable {
-		for _, warning := range data.DBStatus.Warnings {
+	if data.DatabaseOverview != nil {
+		for _, warning := range data.DatabaseOverview.Warnings {
 			lines = append(lines, "database: "+warning)
 		}
 	}
@@ -679,19 +657,6 @@ func renderStorageAttention(builder *strings.Builder, data StorageData, rawDetai
 	} else if !rawDetails {
 		renderEmpty(builder, "Press tab for local storage diagnostics on this surface.")
 	}
-}
-
-func storageWorstDatabasePressure(tables []maintenance.DatabaseTable) string {
-	worst := "ok"
-	for _, table := range tables {
-		if table.Pressure == "critical" {
-			return "critical"
-		}
-		if table.Pressure == "warning" {
-			worst = "warning"
-		}
-	}
-	return worst
 }
 
 func storageTimeOrDash(value time.Time) string {
@@ -809,4 +774,27 @@ func watchedRootBackupByteCounts(items []mainwatchedroots.BackupItem) watchedRoo
 		}
 	}
 	return counts
+}
+
+func storageVisibleWindow(total int, selected int, limit int) (int, int) {
+	if total <= 0 {
+		return 0, 0
+	}
+	if limit <= 0 || total <= limit {
+		return 0, total
+	}
+	selected = clampIndex(selected, total)
+	start := selected - limit/2
+	if start < 0 {
+		start = 0
+	}
+	end := start + limit
+	if end > total {
+		end = total
+		start = end - limit
+		if start < 0 {
+			start = 0
+		}
+	}
+	return start, end
 }

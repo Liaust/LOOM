@@ -44,12 +44,7 @@ func TestV07PortalOverlayRenderMatrix(t *testing.T) {
 		{
 			name: "scope_picker",
 			opts: Options{SearchQuery: "#"},
-			want: []string{"Scoped Search", "#capabilities", "#database"},
-		},
-		{
-			name: "capability_scoped_search",
-			opts: Options{SearchQuery: "#capabilities main@"},
-			want: []string{"Capability Search", "main@system"},
+			want: []string{"Scoped Search", "#projects", "#database"},
 		},
 		{
 			name: "storage_scoped_search",
@@ -58,13 +53,13 @@ func TestV07PortalOverlayRenderMatrix(t *testing.T) {
 		},
 		{
 			name: "command_mode_search",
-			opts: Options{SearchQuery: "$ list capabilities"},
-			want: []string{"LOOM Command", "Canonical: loom capabilities list"},
+			opts: Options{SearchQuery: "$ list workers"},
+			want: []string{"LOOM Command", "Canonical: loom workers list"},
 		},
 		{
 			name: "command_completion",
-			opts: Options{CommandCompleteInput: "$ cap"},
-			want: []string{"LOOM Command", "Completions", "capabilities"},
+			opts: Options{CommandCompleteInput: "$ wor"},
+			want: []string{"LOOM Command", "Completions", "workers"},
 		},
 		{
 			name: "command_preview",
@@ -97,20 +92,19 @@ func TestV07PortalOverlayRenderMatrix(t *testing.T) {
 
 func TestV07PortalRenderLineCountGuardrails(t *testing.T) {
 	budgets := map[string]int{
-		ScreenHome:         140,
-		ScreenDoctor:       80,
-		ScreenTimeline:     180,
-		ScreenBox:          120,
-		ScreenNotes:        140,
-		ScreenStorage:      160,
-		ScreenProjects:     160,
-		ScreenServices:     120,
-		ScreenDatabase:     140,
-		ScreenBackground:   260,
-		ScreenAutomations:  180,
-		ScreenJobs:         260,
-		ScreenNodes:        140,
-		ScreenCapabilities: 100,
+		ScreenHome:        140,
+		ScreenDoctor:      80,
+		ScreenTimeline:    180,
+		ScreenBox:         120,
+		ScreenNotes:       140,
+		ScreenStorage:     160,
+		ScreenProjects:    160,
+		ScreenServices:    120,
+		ScreenDatabase:    140,
+		ScreenBackground:  260,
+		ScreenAutomations: 180,
+		ScreenJobs:        260,
+		ScreenNodes:       140,
 	}
 	for _, screen := range Screens() {
 		t.Run(screen.ID, func(t *testing.T) {
@@ -128,29 +122,6 @@ func TestV07PortalRenderLineCountGuardrails(t *testing.T) {
 }
 
 func TestV07PortalSearchModeBoundaries(t *testing.T) {
-	capabilityState := LoadScreen(context.Background(), newFakePortalClient(), "corr_test", ScreenCapabilities, Snapshot{}).State
-	defaultResults := SearchPortal(actions.DefaultRegistry(), capabilityState, "main@system", 20)
-	for _, result := range defaultResults {
-		if result.Category == "capability" || result.Category == "provider" {
-			t.Fatalf("default navigation search should not expose scoped capability/provider records: %#v", defaultResults)
-		}
-	}
-
-	scopedResults := SearchPortal(actions.DefaultRegistry(), capabilityState, "#capabilities main@", 20)
-	if len(scopedResults) == 0 {
-		t.Fatal("expected scoped capability results")
-	}
-	foundCapabilityOrProvider := false
-	for _, result := range scopedResults {
-		if result.Category == "capability" || result.Category == "provider" {
-			foundCapabilityOrProvider = true
-			break
-		}
-	}
-	if !foundCapabilityOrProvider {
-		t.Fatalf("scoped capability search should expose capability/provider records: %#v", scopedResults)
-	}
-
 	rawResults := SearchPortalActions(actions.DefaultRegistry(), "raw", 20, false)
 	for _, result := range rawResults {
 		if strings.HasPrefix(result.Action.ID, "raw.") || result.Category == "raw" {
@@ -162,7 +133,7 @@ func TestV07PortalSearchModeBoundaries(t *testing.T) {
 func TestV07ScopedSearchShowsOnlyCoreScopes(t *testing.T) {
 	state := ScreenStateFromSnapshot(ScreenHome, fakeSnapshot())
 	results := SearchPortal(actions.DefaultRegistry(), state, "#", 20)
-	want := []string{"#doctor", "#box", "#projects", "#capabilities", "#storage", "#database", "#workers", "#automation", "#jobs", "#nodes"}
+	want := []string{"#doctor", "#box", "#projects", "#storage", "#database", "#workers", "#automation", "#jobs", "#nodes"}
 	for _, scope := range want {
 		if !searchResultsContainTitle(results, scope) {
 			t.Fatalf("core scope %s missing from scoped search: %#v", scope, results)
@@ -171,6 +142,23 @@ func TestV07ScopedSearchShowsOnlyCoreScopes(t *testing.T) {
 	for _, oldScope := range []string{"#objects", "#archives", "#transfers", "#cloud", "#schedules", "#indexes"} {
 		if searchResultsContainTitle(results, oldScope) {
 			t.Fatalf("legacy alias %s should not be a first-class scope: %#v", oldScope, results)
+		}
+	}
+}
+
+func TestRetiredCapabilitySearchAndCompletionStayUnavailable(t *testing.T) {
+	state := ScreenStateFromSnapshot(ScreenHome, Snapshot{})
+	registry := actions.DefaultRegistry()
+	client := newFakePortalClient()
+	for _, name := range []string{"capability", "capabilities", "provider", "providers", "route", "routes", "tunnel", "tunnels"} {
+		if result := SearchPortal(registry, state, "#"+name, 20); len(result) != 0 {
+			t.Errorf("retired search scope %q returned %#v", name, result)
+		}
+		input := "$ " + name + " "
+		for _, suggestion := range CompleteCommand(context.Background(), client, "corr_test", input, len(input)) {
+			if suggestion.Kind != "flag" {
+				t.Errorf("retired command %q advertises %q", name, suggestion.Label)
+			}
 		}
 	}
 }
@@ -221,7 +209,7 @@ func TestV07HelpMentionsScreensSearchAndGuidedActions(t *testing.T) {
 	output := RenderHelp(testMode())
 	for _, want := range []string{
 		"start screens: home, doctor, timeline, box, notes, storage",
-		"#capabilities main@system",
+		"#projects",
 		"#doctor, #storage, #database, #workers",
 		"type $ in search for raw LOOM command mode",
 		"guided actions open as previews or forms before they run",

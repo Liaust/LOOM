@@ -2,14 +2,19 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"loom.local/loom/internal/boxregistry"
+	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/response"
 	"loom.local/loom/internal/workspacefiles"
 	"loom.local/loom/internal/workspacenotes"
@@ -75,6 +80,33 @@ func (s Server) workspaceRootBoxID(ctx context.Context, ref string) (string, err
 		return "", nil
 	}
 	return "", workspacefiles.ErrUnknownRoot
+}
+
+func (s Server) projectHomeBoxID(ctx context.Context, projectID string) (string, error) {
+	service := s.services.Projects
+	if service.DB == nil {
+		service = projects.NewService(s.services.DB)
+	}
+	if service.DB == nil {
+		// Legacy transports can observe unassigned history, never a guessed Box.
+		if _, scoped := boxregistry.FromContext(ctx); !scoped && s.services.Boxes == nil {
+			return "", nil
+		}
+		return "", errors.New("registered project membership is unavailable")
+	}
+	project, err := service.ResolveProjectRef(ctx, projectID)
+	selection, scoped := boxregistry.FromContext(ctx)
+	if scoped && !selection.AllBoxes && errors.Is(err, sql.ErrNoRows) {
+		return "", fs.ErrPermission
+	}
+	if err != nil {
+		return "", err
+	}
+	id := projects.HomeBoxID(project.Metadata)
+	if scoped && !selection.AllBoxes && (id == "" || !selection.Contains(id)) {
+		return "", fs.ErrPermission
+	}
+	return id, nil
 }
 
 func withinWorkspaceRoot(path, root string) bool {

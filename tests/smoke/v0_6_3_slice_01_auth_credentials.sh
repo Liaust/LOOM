@@ -51,7 +51,7 @@ sftp -P "${LOOM_CLOUD_STORAGE_PORT:-23}" \
   -o BatchMode=yes \
   -i "${LOOM_CLOUD_STORAGE_KEY:-$HOME/.ssh/loom_hetzner_storage_box_mac_ed25519}" \
   -b /dev/null \
-  "${LOOM_CLOUD_STORAGE_USER:-u613836}@${LOOM_CLOUD_STORAGE_HOST:-u613836.your-storagebox.de}" >/dev/null
+  "${LOOM_CLOUD_STORAGE_USER:-storage-user}@${LOOM_CLOUD_STORAGE_HOST:-storage-user.storage.invalid}" >/dev/null
 pass "BatchMode SFTP to Hetzner Storage Box works"
 
 printf '[smoke] completed %d checks\n' "$pass_count"

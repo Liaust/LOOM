@@ -17,30 +17,14 @@ const (
 )
 
 type Service struct {
-	DB       *sql.DB
-	Policy   policy.Service
-	Registry *ProviderRuntimeRegistry
+	DB     *sql.DB
+	Policy policy.Service
 	// A best-effort delivery hint after commit, never execution or queue authority.
 	RemoteDispatchQueued func(targetNodeID string)
 }
 
 func NewService(db *sql.DB) Service {
-	return Service{
-		DB:       db,
-		Policy:   policy.NewService(db),
-		Registry: NewProviderRuntimeRegistry(),
-	}
-}
-
-func NewServiceWithRuntime(db *sql.DB, policyService policy.Service, registry *ProviderRuntimeRegistry) Service {
-	if registry == nil {
-		registry = NewProviderRuntimeRegistry()
-	}
-	return Service{
-		DB:       db,
-		Policy:   policyService,
-		Registry: registry,
-	}
+	return Service{DB: db, Policy: policy.NewService(db)}
 }
 
 func (s Service) ListRoutes(ctx context.Context, filter RouteFilter) ([]Route, error) {

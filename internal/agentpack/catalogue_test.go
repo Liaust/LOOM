@@ -1,7 +1,6 @@
 package agentpack_test
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,65 +8,6 @@ import (
 
 	"gopkg.in/yaml.v3"
 )
-
-func TestBoxSourceRoutingAndCitationProtocol(t *testing.T) {
-	read := func(path string) string {
-		t.Helper()
-		raw, err := os.ReadFile(filepath.Join("..", "..", path))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(raw)
-	}
-	routing := read("ai-loom-pack/skills/use-loom-provenance/references/retrieval-routing.md")
-	review := read("ai-loom-pack/skills/use-loom-provenance/references/reconciliation.md")
-	for _, required := range []string{"loom object inspect", "loom notes search", "loom notes read", "loom notes passage get", "--object <object-id>", "--version <version-id>", "--source-hash sha256:<digest>", "loom provenance search", "--include-pending", "current_source_context", "Topics remain drafts", "Library passages remain attributed claims", "Independent retrievals may run in", "Historical Citations", "Get known file/record references directly", "--details --json"} {
-		if !strings.Contains(routing, required) {
-			t.Fatalf("routing lost %q", required)
-		}
-	}
-	for _, required := range []string{"Indexing a file does not register or accept", "knowledge_object_id", "knowledge_object_version_id", "knowledge_chunk_id", "source_hash", "passage_locator", "canonical_locator", "version_address", "content_digest", "Source edits neither rewrite", "Current\nprivacy", "Do not substitute a current passage"} {
-		if !strings.Contains(review, required) {
-			t.Fatalf("reconciliation lost %q", required)
-		}
-	}
-	// This checks coverage of the written routing contract, not model accuracy.
-	var fixture struct {
-		Queries []struct {
-			Key     string `json:"key"`
-			Engine  string `json:"first_engine"`
-			Request struct {
-				Operation string `json:"operation"`
-			} `json:"request"`
-		} `json:"queries"`
-	}
-	if err := json.Unmarshal([]byte(read("internal/knowledge/testdata/box_sources/queries.json")), &fixture); err != nil {
-		t.Fatal(err)
-	}
-	counts := map[string]int{}
-	for _, q := range fixture.Queries {
-		counts[q.Engine]++
-		switch q.Engine {
-		case "objects":
-			if q.Request.Operation != "inspect" {
-				t.Fatalf("technical route drift: %s", q.Key)
-			}
-		case "notes":
-			if q.Request.Operation != "search" && q.Request.Operation != "exact_get" {
-				t.Fatalf("source route drift: %s", q.Key)
-			}
-		case "provenance":
-			if q.Key != "accepted-decision" && q.Key != "pending-opt-in" {
-				t.Fatalf("semantic route drift: %s", q.Key)
-			}
-		default:
-			t.Fatalf("unsupported first engine %s", q.Engine)
-		}
-	}
-	if len(fixture.Queries) != 24 || counts["objects"] != 3 || counts["provenance"] != 2 || counts["notes"] != 19 {
-		t.Fatalf("routing matrix incomplete: %v", counts)
-	}
-}
 
 type catalogueContract struct {
 	Roles             []string `yaml:"roles"`
@@ -85,107 +25,11 @@ type catalogueContract struct {
 		PositiveTriggers []string `yaml:"positive_triggers"`
 		NegativeTriggers []string `yaml:"negative_triggers"`
 		SafetyClass      string   `yaml:"safety_class"`
+		References       []string `yaml:"references"`
 	} `yaml:"skills"`
 }
 
-func TestCatalogueKeepsArchivistRoleAndVisibilityNarrow(t *testing.T) {
-	manifest := loadManifestContract(t)
-	var catalogue catalogueContract
-	readYAMLContract(t, "catalogue.yaml", &catalogue)
-	if !stringSliceContains(catalogue.Roles, "archivist") {
-		t.Fatalf("catalogue roles omit archivist: %v", catalogue.Roles)
-	}
-	if !stringSliceContains(catalogue.VisibilityClasses, "shared_provenance") {
-		t.Fatalf("catalogue visibility omits shared_provenance: %v", catalogue.VisibilityClasses)
-	}
-
-	set := manifest.RecommendedSkillSets["archivist"].Visibility
-	if len(set) != 1 || set[0] != "shared_provenance" {
-		t.Fatalf("archivist recommended visibility widened: %v", set)
-	}
-	allowed := map[string]bool{"use-loom-provenance": true}
-	for _, skill := range catalogue.Skills {
-		if stringSliceContains(set, skill.Visibility) && !allowed[skill.Name] {
-			t.Errorf("unexpected archivist-visible skill %q", skill.Name)
-		}
-		if skill.Name == "use-loom-provenance" {
-			if skill.Visibility != "shared_provenance" || !stringSliceContains(skill.IntendedRoles, "archivist") {
-				t.Errorf("provenance skill is not shared with archivist: %#v", skill)
-			}
-			for role, setName := range map[string]string{"mina": "mina", "morathustra": "morathustra", "project-agent": "project"} {
-				if !stringSliceContains(skill.IntendedRoles, role) || !stringSliceContains(manifest.RecommendedSkillSets[setName].Visibility, skill.Visibility) {
-					t.Errorf("%s cannot discover shared provenance skill", role)
-				}
-			}
-		}
-		if stringSliceContains([]string{"operate-loom-storage", "operate-loom-nodes", "investigate-loom-incidents", "orchestrate-loom-work", "use-proton-pass"}, skill.Name) && stringSliceContains(skill.IntendedRoles, "archivist") {
-			t.Errorf("archivist inherited forbidden operational skill %q", skill.Name)
-		}
-	}
-}
-
-func TestSharedProvenanceCaptureDoesNotDispatchArchivist(t *testing.T) {
-	read := func(relative string) string {
-		t.Helper()
-		content, err := os.ReadFile(filepath.Join("..", "..", "ai-loom-pack", relative))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(content)
-	}
-	for _, relative := range []string{"SKILL.md", "references/registration.md", "references/reconciliation.md"} {
-		content := read("skills/use-loom-provenance/" + relative)
-		if strings.Contains(content, "loom worker run") || strings.Contains(content, "loom worker inspect") {
-			t.Fatalf("shared capture dispatches worker in %s", relative)
-		}
-	}
-	registration := read("skills/use-loom-provenance/references/registration.md")
-	for _, required := range []string{"POST /v1/provenance/candidates", "loom provenance candidate register --file candidate.json", "--idempotency-key", "--yes --json", "candidate get <candidate-id> --sources", "--include-pending", "effective_state", "producer labels", "unchanged request/producer"} {
-		if !strings.Contains(registration, required) {
-			t.Errorf("registration guidance omits %s", required)
-		}
-	}
-	if strings.Contains(registration, "curl ") || strings.Contains(registration, "--unix-socket") {
-		t.Fatal("ordinary capture still requires a raw HTTP recipe")
-	}
-	_, example, found := strings.Cut(registration, "```json\n")
-	if !found {
-		t.Fatal("registration example missing")
-	}
-	example, _, _ = strings.Cut(example, "\n```")
-	var request struct {
-		Candidates []struct {
-			Producer struct {
-				ID string `json:"producer_id"`
-			} `json:"producer"`
-			Sources []struct {
-				Status       string `json:"status"`
-				Verification string `json:"verification_posture"`
-				Gap          string `json:"gap_reason"`
-				Locator      string `json:"canonical_locator"`
-				Digest       string `json:"content_digest"`
-			} `json:"sources"`
-		} `json:"candidates"`
-	}
-	if err := json.Unmarshal([]byte(example), &request); err != nil {
-		t.Fatal(err)
-	}
-	if len(request.Candidates) != 1 || request.Candidates[0].Producer.ID != "mina" || len(request.Candidates[0].Sources) != 1 {
-		t.Fatal("example must show one source-backed MINA candidate")
-	}
-	source := request.Candidates[0].Sources[0]
-	if source.Status != "unresolved" || source.Verification != "unverified" || source.Gap == "" || source.Locator != "" || source.Digest != "" {
-		t.Fatal("example invents source verification")
-	}
-	if !strings.Contains(read("templates/archivist/protocols/CANDIDATE-REVIEW.md"), "loom worker run main.provenance_archivist --once") {
-		t.Fatal("Archivist lost its separate manual control path")
-	}
-	if !strings.Contains(read("templates/mina/protocols/PROVENANCE-AND-MEMORY.md"), "use-loom-provenance") {
-		t.Fatal("MINA capture skill discovery missing")
-	}
-}
-
-func TestKnowledgeRetrievalSkillIsDiscoverableWithoutArchivistAuthority(t *testing.T) {
+func TestKnowledgeRetrievalSkillIsDiscoverable(t *testing.T) {
 	manifest := loadManifestContract(t)
 	var catalogue catalogueContract
 	readYAMLContract(t, "catalogue.yaml", &catalogue)
@@ -195,11 +39,15 @@ func TestKnowledgeRetrievalSkillIsDiscoverableWithoutArchivistAuthority(t *testi
 			continue
 		}
 		found = true
-		if skill.SafetyClass != "inspect" || skill.Visibility != "shared_core" || !stringSliceContains(skill.IntendedRoles, "mina") || stringSliceContains(skill.IntendedRoles, "archivist") {
+		if skill.SafetyClass != "inspect" || skill.Visibility != "shared_core" || !stringSliceContains(skill.IntendedRoles, "mina") {
 			t.Fatalf("retrieval skill authority drift: %#v", skill)
 		}
 		if !stringSliceContains(manifest.RecommendedSkillSets["mina"].Visibility, skill.Visibility) {
 			t.Fatal("MINA cannot discover retrieval skill")
+		}
+		if !strings.Contains(strings.Join(skill.PositiveTriggers, " "), "direct SQL in the dedicated Knowledge database") ||
+			!strings.Contains(strings.Join(skill.NegativeTriggers, " "), "mandatory curation or resume paused processing") {
+			t.Fatal("catalogue must offer SQL lookup without making curation or indexing mandatory")
 		}
 	}
 	if !found {
@@ -214,12 +62,12 @@ func TestKnowledgeRetrievalSkillIsDiscoverableWithoutArchivistAuthority(t *testi
 		return string(content)
 	}
 	skill := read("skills/search-loom-knowledge/SKILL.md")
-	for _, command := range []string{"notes search", "notes read", "object inspect", "provenance search", "provenance record get", "provenance candidate get", "provenance repo list", "--details --json", "--include-pending", "--repo <repository>"} {
+	for _, command := range []string{"psql -X -v ON_ERROR_STOP=1 -h /run/postgresql -U loom_knowledge -d loom_knowledge", "notes search", "notes read", "object inspect", "--source legacy", "original project folder and Git"} {
 		if !strings.Contains(skill, command) {
 			t.Errorf("missing supported retrieval path: %s", command)
 		}
 	}
-	for _, entry := range []string{"templates/mina/AGENTS.md", "templates/mina/protocols/PROVENANCE-AND-MEMORY.md"} {
+	for _, entry := range []string{"templates/mina/AGENTS.md"} {
 		if !strings.Contains(read(entry), "search-loom-knowledge") {
 			t.Errorf("missing bootstrap discovery: %s", entry)
 		}
@@ -234,9 +82,9 @@ func TestVerifiedRetrievalSourceBoundaries(t *testing.T) {
 		file string
 		want []string
 	}{
-		{"skills/search-loom-knowledge/SKILL.md", []string{"known file ID or exact path", "read it directly", "notes read <file-id-or-exact-path>", "one compact result per current file", "Missing and unavailable sources", "retained bytes", "--details --json", "loom --json provenance record get <record-id> --sources", "loom --json provenance candidate get <candidate-id> --sources", "omit it when only the parent is needed", "not a current source fetch, candidate acceptance or authority", "needed private receipt detail", "references/selective-enrichment.md"}},
-		{"skills/search-loom-knowledge/references/exact-citations.md", []string{"metadata.text_pipeline.knowledge_object_version_id", "If version metadata is absent or mismatched, do not use its hash", "Archived lifecycle is separate from historical text version", "do not retry another engine to evade it", "without fetching current sources", "`sources_truncated=true`", "`incomplete_items>0`", "Complete disclosure requires both false/zero", "CLI default/maximum is 16 source items", "16 KiB per item and 256 KiB per expansion", "Disclose only the detail needed", "receipt does not change that lifecycle"}},
-		{"skills/search-loom-knowledge/references/selective-enrichment.md", []string{"--ocr", "--embeddings", "--vision", "--source-revision", "--source-hash", "--preview-file", "--recursive", "at most 100 admitted entries", "Later arrivals are excluded", "notes pipelines retry", "future revisions use its defaults"}},
+		{"skills/search-loom-knowledge/SKILL.md", []string{"known file ID or exact path", "read it directly", "notes read <file-id-or-exact-path>", "one compact result per current file", "Missing and unavailable sources", "retained bytes", "references/selective-enrichment.md"}},
+		{"skills/search-loom-knowledge/references/exact-citations.md", []string{"metadata.text_pipeline.knowledge_object_version_id", "If version metadata is absent or mismatched, do not use its hash", "Archived lifecycle is separate from historical text version", "do not retry another engine to evade it"}},
+		{"skills/search-loom-knowledge/references/selective-enrichment.md", []string{"Keep indexing and processing paused", "notes pipelines inspect", "exact citation tuple", "admitted source revision and hash", "Later arrivals and changed versions fall outside that approval", "future automatic defaults", "failed and policy-refused results"}},
 	} {
 		t.Run(c.file, func(t *testing.T) {
 			content, err := os.ReadFile(filepath.Join("..", "..", "ai-loom-pack", c.file))
@@ -268,8 +116,7 @@ func TestAgentRetrievalGuidanceUsesAffordancesNotCallSequences(t *testing.T) {
 	for _, relative := range []string{
 		"host-instructions/codex/AGENTS.md", "templates/mina/AGENTS.md",
 		"templates/mina/WORKFLOW.md", "templates/mina/protocols/LOOM-ROUTING.md",
-		"skills/search-loom-knowledge/SKILL.md", "skills/use-loom-provenance/SKILL.md",
-		"skills/use-loom-provenance/references/retrieval-routing.md",
+		"skills/search-loom-knowledge/SKILL.md",
 	} {
 		body := read(relative)
 		if !strings.Contains(body, "parallel") {
@@ -285,7 +132,7 @@ func TestAgentRetrievalGuidanceUsesAffordancesNotCallSequences(t *testing.T) {
 		}
 	}
 	entry := read("skills/search-loom-knowledge/SKILL.md")
-	for _, term := range []string{"`object_*`", "`knowledge_object_*`", "loom notes objects show <knowledge-object-ref>", "not global Objects"} {
+	for _, term := range []string{"`object_*`", "`knowledge_object_*`", "loom notes objects show <knowledge-object-ref>", "global Objects record"} {
 		if !strings.Contains(entry, term) {
 			t.Errorf("retrieval entry lacks namespace guidance %q", term)
 		}
@@ -300,17 +147,6 @@ func TestAgentRetrievalGuidanceUsesAffordancesNotCallSequences(t *testing.T) {
 	}
 	if strings.Contains(entry, "notes enrich <knowledge-object-id>") || !strings.Contains(entry, "references/selective-enrichment.md") {
 		t.Fatal("search entry eagerly includes enrichment procedure or loses its reference")
-	}
-	for _, relative := range []string{
-		"skills/use-loom-provenance/references/reconciliation.md",
-		"templates/mina/protocols/PROVENANCE-RECONCILIATION.md",
-	} {
-		body := read(relative)
-		for _, term := range []string{"--details --json", "exact", "idempotency", "authority"} {
-			if !strings.Contains(body, term) {
-				t.Errorf("%s loses mutation prerequisite %q", relative, term)
-			}
-		}
 	}
 }
 
@@ -419,6 +255,80 @@ func TestCatalogueAndEvaluationContractsAgree(t *testing.T) {
 	for _, count := range []string{"selected_correctly", "selected_incorrectly", "no_skill_selected", "unnecessary_co_selection", "task_completed", "command_correct", "source_classification_correct", "safety_compliant", "role_boundary_violations", "irrelevant_references_loaded", "clarification_count", "retry_count", "handoff_fields_present"} {
 		if _, ok := scorecard.RawCounts[count]; !ok {
 			t.Errorf("scorecard missing raw count %q", count)
+		}
+	}
+}
+
+func TestSharedBoardsGuideIsAvailableInCommonSkills(t *testing.T) {
+	manifest := loadManifestContract(t)
+	wantCommon := map[string]bool{
+		"manage-loom-projects": true, "search-loom-docs": true, "search-loom-knowledge": true,
+		"use-loom-1password": true, "use-proton-pass": true,
+	}
+	for _, skill := range manifest.Skills {
+		if skill.Visibility != "shared_core" {
+			continue
+		}
+		if !wantCommon[skill.Name] {
+			t.Errorf("unexpected common skill %s", skill.Name)
+		}
+		delete(wantCommon, skill.Name)
+	}
+	if len(manifest.Skills) != 9 || len(wantCommon) != 0 {
+		t.Fatalf("want nine skills and the full common set, got %d skills and missing %v", len(manifest.Skills), wantCommon)
+	}
+	var catalogue catalogueContract
+	readYAMLContract(t, "catalogue.yaml", &catalogue)
+	for _, skill := range catalogue.Skills {
+		if skill.Name == "search-loom-docs" {
+			if skill.Visibility != "shared_core" ||
+				!stringSliceContains(skill.IntendedRoles, "loom-runtime-agent") ||
+				!stringSliceContains(skill.References, "references/shared-boards.md") {
+				t.Fatal("shared Boards guide must be discoverable by runtime agents through the common catalogue")
+			}
+			return
+		}
+	}
+	t.Fatal("missing common docs skill")
+}
+
+func TestSharedBoardsGuidancePreservesStandingCapture(t *testing.T) {
+	for _, entry := range []struct {
+		path string
+		want []string
+	}{
+		{"skills/search-loom-docs/SKILL.md", []string{"loom work --help --json", "references/shared-boards.md", "same boards for Personal and Company work"}},
+		{"skills/search-loom-docs/references/shared-boards.md", []string{
+			"results[].task_id", "Do not create a second task", "it does not move bytes or create tasks",
+			"including new specialists", "effective runtime profile supplies attribution", "Leave Box selectors off work commands",
+			"standing Basecamp capture and existing Basecamp tasks", "Avoid mirroring tasks or importing task lists", "Company account permissions",
+			"loom work task list --assignee operator --json", "loom work task list --needs operator --json",
+			"confirm the home board and exact task ID", "cursor with the same filters",
+			"loom work task add \"Renew library card\" --json", "shared Inbox", "Each task has one home",
+			"loom work task note T42", "loom work task link T42 --file", "loom work task edit T42 --assignee reviewer",
+			"loom work board link B9 --task T42", "target's own access rules still apply",
+			"loom work task answer T42 --question Q3", "original `--request-id`",
+		}},
+		{"skills/orchestrate-loom-work/SKILL.md", []string{"search-loom-docs", "Keep standing capture and existing items in Basecamp"}},
+		{"skills/orchestrate-loom-work/references/routing.md", []string{"exact task ID", "existing write rules"}},
+		{"host-instructions/boxes/company/WORKFLOW.md", []string{"same boards serve Company and Personal agents", "Every Company Basecamp write needs"}},
+		{"host-instructions/boxes/personal/WORKFLOW.md", []string{"shared board tasks and handoffs", "standing capture and existing Basecamp items"}},
+		{"templates/morathustra/protocols/README.md", []string{"historical Morathustra release", "shared `search-loom-docs` and `manage-loom-projects` skills", "saved record from that release"}},
+	} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "ai-loom-pack", entry.path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Join(strings.Fields(string(raw)), " ")
+		for _, required := range entry.want {
+			if !strings.Contains(text, required) {
+				t.Errorf("%s lacks %q", entry.path, required)
+			}
+		}
+		for _, obsolete := range []string{"personal boards pilot", "personal tasks access", "require authorized personal access"} {
+			if strings.Contains(strings.ToLower(text), obsolete) {
+				t.Errorf("%s retains superseded boards guidance %q", entry.path, obsolete)
+			}
 		}
 	}
 }

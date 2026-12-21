@@ -246,7 +246,7 @@ check_main_json "worker list includes all v0.2 main workers" \
    and ([.data[] | select(.worker_key == "main.indexer_text" and .worker_kind == "indexer_text")] | length) == 1
    and ([.data[] | select(.worker_key == "main.job_runner" and .worker_kind == "job_runner")] | length) == 1
    and ([.data[] | select(.worker_key == "main.job_sweeper" and .worker_kind == "job_sweeper")] | length) == 1
-   and ([.data[] | select(.worker_key == "main.automation_scheduler" and .worker_kind == "automation_scheduler")] | length) == 1
+   and ([.data[] | select(.worker_kind == "automation_scheduler" and .enabled)] | length) == 0
    and ([.data[] | select(.worker_key == "main.automation_dispatcher" and .worker_kind == "automation_dispatcher")] | length) == 1
    and ([.data[] | select(.worker_key == "main.direct_event_ingest" and .worker_kind == "direct_event_ingest")] | length) == 1'
 
@@ -260,7 +260,6 @@ for worker in \
   main.indexer_text \
   main.job_runner \
   main.job_sweeper \
-  main.automation_scheduler \
   main.automation_dispatcher \
   main.direct_event_ingest
 do

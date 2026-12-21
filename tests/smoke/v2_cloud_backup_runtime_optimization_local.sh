@@ -349,7 +349,7 @@ PROVENANCE_DB_URL="postgresql://loom_provenance@/loom_provenance?host=$PG_SOCKET
 ADMIN_DB_URL="postgresql://postgres@/postgres?host=$PG_SOCKET"
 (cd "$ROOT" && go build -o "$LOOM_BIN" ./cmd/loom && go build -o "$LOOMD_BIN" ./cmd/loomd)
 start_daemon
-pass 'real loomd migrated and seeded isolated main/provenance state'
+pass 'real loomd migrated and seeded Core'
 
 log 'proving exact 03:00 and 03:15 Europe/Amsterdam policy transport without applying either schedule'
 verify_daily_dry_run main.main_backup 03:00 'main backup'

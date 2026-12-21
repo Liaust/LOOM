@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/communication"
 	"loom.local/loom/internal/correlation"
 	"loom.local/loom/internal/filetransfer"
@@ -81,10 +80,6 @@ func (c Client) Poll(ctx context.Context, correlationID string, input communicat
 
 func (c Client) Ack(ctx context.Context, correlationID, idempotencyKey string, input communication.AckInput) (response.Envelope[communication.AckResult], error) {
 	return doJSON[communication.AckInput, communication.AckResult](ctx, c, http.MethodPost, "/v1/node-agent/ack", correlationID, idempotencyKey, input)
-}
-
-func (c Client) AdvertiseProvider(ctx context.Context, correlationID, idempotencyKey string, input capabilities.ProviderAdvertisementInput) (response.Envelope[capabilities.ProviderAdvertisementInspection], error) {
-	return doJSON[capabilities.ProviderAdvertisementInput, capabilities.ProviderAdvertisementInspection](ctx, c, http.MethodPost, "/v1/node-agent/providers/advertise", correlationID, idempotencyKey, input)
 }
 
 func (c Client) CapabilityResult(ctx context.Context, correlationID, idempotencyKey string, input routing.RemoteResultInput) (response.Envelope[routing.RemoteResultOutcome], error) {

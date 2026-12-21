@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +22,7 @@ import (
 	"loom.local/loom/internal/artifacts"
 	"loom.local/loom/internal/automation"
 	"loom.local/loom/internal/backupcontracts"
+	"loom.local/loom/internal/boards"
 	"loom.local/loom/internal/bootstrap"
 	"loom.local/loom/internal/box"
 	"loom.local/loom/internal/boxregistry"
@@ -39,6 +39,7 @@ import (
 	"loom.local/loom/internal/hermesschedules"
 	"loom.local/loom/internal/idempotency"
 	"loom.local/loom/internal/identity"
+	"loom.local/loom/internal/inbox"
 	"loom.local/loom/internal/jobs"
 	"loom.local/loom/internal/knowledge"
 	"loom.local/loom/internal/mainstorage"
@@ -48,6 +49,7 @@ import (
 	"loom.local/loom/internal/nodes"
 	"loom.local/loom/internal/notesworkspacesync"
 	"loom.local/loom/internal/objects"
+	"loom.local/loom/internal/observation"
 	"loom.local/loom/internal/policy"
 	"loom.local/loom/internal/projectactivation"
 	"loom.local/loom/internal/projectcontracts"
@@ -57,16 +59,14 @@ import (
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/projectstate"
 	"loom.local/loom/internal/projectwatch"
-	"loom.local/loom/internal/provenance"
 	"loom.local/loom/internal/realtime"
-	"loom.local/loom/internal/repostate"
 	"loom.local/loom/internal/requestctx"
 	"loom.local/loom/internal/response"
 	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/scopes"
 	"loom.local/loom/internal/scripts"
 	"loom.local/loom/internal/search"
-	"loom.local/loom/internal/serviceregistry"
+	"loom.local/loom/internal/searchstore"
 	loomstatus "loom.local/loom/internal/status"
 	"loom.local/loom/internal/storagearchive"
 	"loom.local/loom/internal/storagecatalog"
@@ -85,10 +85,17 @@ type idempotencyService interface {
 }
 
 type Services struct {
+	Boards                          boards.Service
+	Inbox                           inbox.Store
+	WorkAgentsUID                   *uint32
+	WorkOperatorUID                 *uint32
+	RankedNotesAccess               *RankedNotesAccess
+	RankedNotesReader               *searchstore.RankedReader
 	NotesRecovery                   func(context.Context) (notesworkspacesync.EnrollmentInventory, error)
 	NotesRecoveryPrepare            func(context.Context) (notesworkspacesync.EnrollmentInventory, error)
 	DB                              *sql.DB
 	Health                          health.Service
+	ServiceHealth                   *health.ServiceReports
 	Status                          loomstatus.Service
 	Bootstrap                       bootstrap.Service
 	Box                             box.Service
@@ -124,32 +131,51 @@ type Services struct {
 	MainStorage                     mainstorage.Service
 	Scripts                         scripts.Service
 	Jobs                            jobs.Service
+	Activity                        observation.Reader
+	ActivityHostNodeID              string
+	ActivityJobOnly                 bool
+	ActivityRecorderStatus          func() observation.RecorderStatus
+	WorkspaceOverviewBytes          func(int) // Optional nonblocking byte recorder.
 	Maintenance                     maintenance.Service
 	MiniDashboard                   interface {
 		Snapshot(context.Context) (minidashboard.DomainSnapshot, error)
 	}
-	WorkspaceHost             func(context.Context) (minidashboard.HostSnapshot, minidashboard.Metric, error)
-	Artifacts                 artifacts.Service
-	Automation                automation.Service
-	HermesSchedules           *hermesschedules.Observer
-	Capabilities              capabilities.Service
-	ServiceAllowlists         serviceregistry.AllowlistResolver
-	Policy                    policy.Service
-	Routing                   routing.Service
-	Communication             communication.Service
-	Sync                      loomsync.Service
-	WatchedRoots              mainwatchedroots.Service
-	Realtime                  realtime.Service
-	Agents                    agents.Service
-	Modules                   modules.Service
-	Workers                   workers.Service
-	Provenance                provenance.FoundationTransport
-	ProvenanceAuthorizer      ProvenanceAuthorizer
-	ProvenanceRequestResolver ProvenanceRequestResolver
-	EmbeddingRuntime          knowledge.EmbeddingRuntime
-	NotesFileSourceReader     knowledge.FileSourceReader
-	RuntimeConfig             loomconfig.Config
-	AllowCloudConfigOverride  bool
+	WorkspaceHostHistory     func(context.Context, observation.TimeRange) (observation.HostHistory, error)
+	WorkspaceHost            func(context.Context) (minidashboard.HostSnapshot, minidashboard.Metric, error)
+	Artifacts                artifacts.Service
+	Automation               automation.Service
+	HermesSchedules          *hermesschedules.Observer
+	Capabilities             capabilities.Service
+	Policy                   policy.Service
+	Routing                  routing.Service
+	Communication            communication.Service
+	Sync                     loomsync.Service
+	WatchedRoots             mainwatchedroots.Service
+	Realtime                 realtime.Service
+	Agents                   agents.Service
+	Modules                  modules.Service
+	Workers                  workers.Service
+	EmbeddingRuntime         knowledge.EmbeddingRuntime
+	NotesFileSourceReader    knowledge.FileSourceReader
+	RuntimeConfig            loomconfig.Config
+	AllowCloudConfigOverride bool
+
+	RunTextIndex          func(context.Context, requestctx.Context, json.RawMessage) (workers.RunOnceResult, error)
+	RunIntegrityScan      func(context.Context, requestctx.Context, json.RawMessage) (workers.RunOnceResult, error)
+	RunJobSweep           func(context.Context, requestctx.Context) (workers.RunOnceResult, error)
+	NotesWorkspaceReplica string
+	NotesMaintenance      interface {
+		RunAdmission(context.Context, requestctx.Context) (workers.RunOnceResult, error)
+		RunHeavy(context.Context, requestctx.Context) (workers.RunOnceResult, error)
+		RunLegacyEmbedding(context.Context, requestctx.Context) (workers.RunOnceResult, error)
+		RunRootRepair(context.Context, requestctx.Context) (workers.RunOnceResult, error)
+		RunProjection(context.Context, requestctx.Context) (workers.RunOnceResult, error)
+		RunWorkspace(context.Context, requestctx.Context) (workers.RunOnceResult, error)
+	}
+	Protection interface {
+		Package(context.Context, requestctx.Context, maintenance.BackupRunInput, bool) (maintenance.Operation, error)
+		Archive(context.Context, requestctx.Context, maintenance.BackupRunInput, bool) (maintenance.Operation, error)
+	}
 
 	ProjectDeclaration                ProjectDeclarationService
 	ProjectDeclarationRequestResolver ProjectDeclarationRequestResolver
@@ -161,7 +187,9 @@ type Server struct {
 	projectRegistrationStatus func(context.Context, string) (projects.ProjectRegistrationDetail, error)
 	projectArchiveInspection  func(context.Context, string) (storagearchive.ProjectArchiveInspectResult, error)
 	// Private fixture seam; never configured by HTTP input or runtime flags.
-	cloudRestoreCleanupConfig func() (cloudstorage.Config, error)
+	cloudRestoreCleanupConfig   func() (cloudstorage.Config, error)
+	workspaceClientAuthenticate func(context.Context, string) (nodes.WorkspaceClient, error)
+	workspaceClientSlots        *workspaceClientAdmission
 }
 
 func NewServer(services Services, logger *slog.Logger) Server {
@@ -171,14 +199,6 @@ func NewServer(services Services, logger *slog.Logger) Server {
 			LocalNode:          services.RuntimeConfig.NodeID,
 			ProjectDevelopment: storagearchive.ProjectDevelopmentInspector{Archive: services.ProjectArchive},
 		}
-	}
-	if services.ProjectRepos.Provenance == nil {
-		if source, ok := services.ProjectRepos.State.(projectstate.ProvenanceProjectObserver); ok {
-			services.ProjectRepos.Provenance = source
-		}
-	}
-	if services.ProjectRepos.RepositoryState == nil {
-		services.ProjectRepos.RepositoryState = repostate.ProvenanceAdapter{}
 	}
 	if services.ProjectRepos.Authorizer == nil && services.DB != nil {
 		services.ProjectRepos.Authorizer = SQLProjectRepositoryReadAuthorizer{
@@ -197,8 +217,9 @@ func NewServer(services Services, logger *slog.Logger) Server {
 		}
 	}
 	server := Server{
-		services: services,
-		logger:   logger,
+		services:             services,
+		logger:               logger,
+		workspaceClientSlots: &workspaceClientAdmission{active: map[string]int{}},
 	}
 	if services.Projects.DB != nil {
 		server.projectRegistrationStatus = services.Projects.GetProjectRegistrationStatus
@@ -213,6 +234,15 @@ func (s Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/health", s.handleHealth)
 	mux.HandleFunc("/v1/files/roots", s.handleFileRoots)
+	mux.HandleFunc("/v1/workspace-client/", s.handleWorkspaceClient)
+	mux.HandleFunc("/v1/inbox", s.handleLocalInbox)
+	mux.HandleFunc("/v1/inbox/", s.handleLocalInbox)
+	mux.HandleFunc("/v1/boards", s.handleLocalWork)
+	mux.HandleFunc("/v1/boards/", s.handleLocalWork)
+	mux.HandleFunc("/v1/tasks", s.handleLocalWork)
+	mux.HandleFunc("/v1/tasks/", s.handleLocalWork)
+	mux.HandleFunc("/v1/workspace-clients", s.handleWorkspaceClients)
+	mux.HandleFunc("/v1/workspace-clients/", s.handleWorkspaceClients)
 	mux.HandleFunc("/v1/boxes", s.handleBoxes)
 	mux.HandleFunc("/v1/boxes/membership/inventory", s.handleBoxMembershipInventory)
 	mux.HandleFunc("/v1/boxes/membership/projects", s.handleProjectBoxMembership)
@@ -240,6 +270,13 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/files/links", s.handleFileLinks)
 	mux.HandleFunc("/v1/files/history", s.handleFileHistory)
 	mux.HandleFunc("/v1/system/host", s.handleWorkspaceHost)
+	mux.HandleFunc("/v1/system/host/history", s.handleWorkspaceHostHistory)
+	mux.HandleFunc("/v1/system/health", s.handleServiceHealth)
+	if s.services.Maintenance.NativeProtection && s.services.Maintenance.ProtectionCompleted != nil {
+		mux.HandleFunc("POST /v1/maintenance/backup/refresh-health", s.handleRefreshProtectionHealth)
+	}
+	mux.HandleFunc("/v1/activity/interval", s.handleActivityInterval)
+	mux.HandleFunc("/v1/activity/status", s.handleActivityRecorderStatus)
 	for _, route := range []string{"/v1/projects/overview", "/v1/jobs/overview", "/v1/schedules/overview", "/v1/system/runtime", "/v1/system/protection"} {
 		mux.HandleFunc(route, s.handleWorkspaceOverview)
 	}
@@ -262,7 +299,6 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/node-agent/heartbeat", s.handleNodeAgentHeartbeat)
 	mux.HandleFunc("/v1/node-agent/poll", s.handleNodeAgentPoll)
 	mux.HandleFunc("/v1/node-agent/ack", s.handleNodeAgentAck)
-	mux.HandleFunc("/v1/node-agent/providers/advertise", s.handleNodeAgentProviderAdvertise)
 	mux.HandleFunc("/v1/node-agent/capability-result", s.handleNodeAgentCapabilityResult)
 	mux.HandleFunc("/v1/node-agent/sync/batches", s.handleNodeAgentSyncBatches)
 	mux.HandleFunc("/v1/node-agent/sync/object-upload", s.handleNodeAgentSyncObjectUpload)
@@ -299,7 +335,7 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/knowledge/notes/passages/", s.handleKnowledgeNotesPassage)
 	mux.HandleFunc("/v1/knowledge/notes/conflicts", s.handleNotesConflicts)
 	mux.HandleFunc("/v1/knowledge/notes/moves", s.handleNotesSourceMoves)
-	mux.HandleFunc("/v1/knowledge/notes/search", s.handleKnowledgeNotesSearch)
+	mux.HandleFunc("/v1/knowledge/notes/search", s.notesSearchHandler(s.services.RankedNotesReader))
 	mux.HandleFunc("/v1/knowledge/notes/files/search", s.handleKnowledgeFilesSearch)
 	mux.HandleFunc("/v1/knowledge/notes/files/read", s.handleKnowledgeFileRead)
 	mux.HandleFunc("/v1/knowledge/notes/files/reconcile", s.handleKnowledgeFilesReconcile)
@@ -321,21 +357,6 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/knowledge/notes/workers/embedder/run", s.handleKnowledgeNotesEmbedderRun)
 	mux.HandleFunc("/v1/knowledge/notes/workers/coordinator/run", s.handleKnowledgeNotesIndexerRun)
 	mux.HandleFunc("/v1/knowledge/notes/workers/heavy/run", s.handleKnowledgeNotesEmbedderRun)
-	mux.HandleFunc("/v1/provenance/health", s.handleProvenanceHealth)
-	mux.HandleFunc("/v1/provenance/search", s.handleProvenanceSearch)
-	mux.HandleFunc("/v1/provenance/repos", s.handleProvenanceRepositories)
-	mux.HandleFunc("/v1/provenance/repos/", s.handleProvenanceRepository)
-	mux.HandleFunc("/v1/provenance/projects/", s.handleProvenanceProjectProjection)
-	mux.HandleFunc("/v1/provenance/candidates", s.handleProvenanceCandidates)
-	mux.HandleFunc("/v1/provenance/review", s.handleProvenanceReview)
-	mux.HandleFunc("/v1/provenance/candidates/", s.handleProvenanceCandidate)
-	mux.HandleFunc("/v1/provenance/records", s.handleProvenanceRecords)
-	mux.HandleFunc("/v1/provenance/records/", s.handleProvenanceRecord)
-	mux.HandleFunc("/v1/provenance/relationships", s.handleProvenanceRelationships)
-	mux.HandleFunc("/v1/provenance/relationships/", s.handleProvenanceRelationship)
-	mux.HandleFunc("/v1/provenance/cases", s.handleProvenanceCases)
-	mux.HandleFunc("/v1/provenance/cases/", s.handleProvenanceCase)
-	mux.HandleFunc("/v1/provenance/operations", s.handleProvenanceOperations)
 	mux.HandleFunc("/v1/objects", s.handleObjects)
 	mux.HandleFunc("/v1/objects/ingest", s.handleObjectIngest)
 	mux.HandleFunc("/v1/objects/", s.handleObject)
@@ -353,11 +374,11 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/storage/export/rebuild", s.handleStorageExportRebuild)
 	mux.HandleFunc("/v1/storage/retention/status", s.handleStorageRetentionStatus)
 	mux.HandleFunc("/v1/storage/archive", s.handleStorageArchive)
-	mux.HandleFunc("/v1/storage/workspace-archive/plan", s.handleWorkspaceArchivePlan)
+	mux.HandleFunc("/v1/storage/workspace-archive/plan", s.handleRetiredWorkspaceArchivePlan)
 	mux.HandleFunc("/v1/storage/workspace-archive/apply", s.handleWorkspaceArchiveApply)
 	mux.HandleFunc("/v1/storage/workspace-archive/inspect", s.handleWorkspaceArchiveInspect)
 	mux.HandleFunc("/v1/storage/workspace-archive/recover", s.handleWorkspaceArchiveRecover)
-	mux.HandleFunc("/v1/storage/workspace-archive/restore-plan", s.handleWorkspaceArchiveRestorePlan)
+	mux.HandleFunc("/v1/storage/workspace-archive/restore-plan", s.handleRetiredWorkspaceArchivePlan)
 	mux.HandleFunc("/v1/storage/workspace-archive/restore-apply", s.handleWorkspaceArchiveRestoreApply)
 	mux.HandleFunc("/v1/storage/safe-to-delete", s.handleStorageSafeToDelete)
 	mux.HandleFunc("/v1/storage/fetch", s.handleStorageFetch)
@@ -378,7 +399,6 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/indexes/explain", s.handleIndexExplain)
 	mux.HandleFunc("/v1/index/status", s.handleIndexStatus)
 	mux.HandleFunc("/v1/index/rebuild", s.handleIndexRebuild)
-	mux.HandleFunc("/v1/scripts/register", s.handleScriptRegister)
 	mux.HandleFunc("/v1/scripts", s.handleScripts)
 	mux.HandleFunc("/v1/scripts/", s.handleScript)
 	mux.HandleFunc("/v1/jobs", s.handleJobs)
@@ -393,7 +413,6 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/integrations", s.handleIntegrations)
 	mux.HandleFunc("/v1/integrations/", s.handleIntegration)
 	mux.HandleFunc("/v1/integration-auth-profiles/", s.handleIntegrationAuthProfile)
-	mux.HandleFunc("/v1/direct-events/ingest/", s.handleDirectEventIngest)
 	mux.HandleFunc("/v1/direct-events/failures", s.handleDirectEventFailures)
 	mux.HandleFunc("/v1/direct-events/status", s.handleDirectEventStatus)
 	mux.HandleFunc("/v1/direct-events", s.handleDirectEvents)
@@ -409,18 +428,9 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/invocations/failures", s.handleInvocationFailures)
 	mux.HandleFunc("/v1/invocations", s.handleInvocations)
 	mux.HandleFunc("/v1/invocations/", s.handleInvocation)
-	mux.HandleFunc("/v1/provider-advertisements", s.handleProviderAdvertisements)
-	mux.HandleFunc("/v1/provider-advertisements/", s.handleProviderAdvertisement)
-	mux.HandleFunc("/v1/providers", s.handleProviders)
-	mux.HandleFunc("/v1/providers/", s.handleProvider)
 	mux.HandleFunc("/v1/services", s.handleServices)
 	mux.HandleFunc("/v1/services/", s.handleService)
 	mux.HandleFunc("/v1/service-registrations/", s.handleServiceRegistration)
-	mux.HandleFunc("/v1/capabilities/search", s.handleCapabilitySearch)
-	mux.HandleFunc("/v1/capability-runtime-bindings", s.handleCapabilityRuntimeBindings)
-	mux.HandleFunc("/v1/capability-runtime-bindings/", s.handleCapabilityRuntimeBinding)
-	mux.HandleFunc("/v1/capabilities", s.handleCapabilities)
-	mux.HandleFunc("/v1/capabilities/", s.handleCapability)
 	mux.HandleFunc("/v1/modules/register", s.handleModuleRegister)
 	mux.HandleFunc("/v1/modules", s.handleModules)
 	mux.HandleFunc("/v1/modules/", s.handleModule)
@@ -433,6 +443,7 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/maintenance/status", s.handleMaintenanceStatus)
 	mux.HandleFunc("/v1/maintenance/findings", s.handleMaintenanceFindings)
 	mux.HandleFunc("/v1/maintenance/db/status", s.handleMaintenanceDBStatus)
+	mux.HandleFunc("/v1/maintenance/db/overview", s.handleMaintenanceDatabaseOverview)
 	mux.HandleFunc("/v1/maintenance/db/compact", s.handleMaintenanceDBCompact)
 	mux.HandleFunc("/v1/maintenance/backup/status", s.handleMaintenanceBackupStatus)
 	mux.HandleFunc("/v1/maintenance/backup/list", s.handleMaintenanceBackupList)
@@ -451,10 +462,6 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/approvals/", s.handleApproval)
 	mux.HandleFunc("/v1/grants", s.handleGrants)
 	mux.HandleFunc("/v1/grants/", s.handleGrant)
-	mux.HandleFunc("/v1/capability-calls", s.handleCapabilityCalls)
-	mux.HandleFunc("/v1/capability-calls/", s.handleCapabilityCall)
-	mux.HandleFunc("/v1/routes", s.handleRoutes)
-	mux.HandleFunc("/v1/routes/", s.handleRoute)
 	mux.HandleFunc("/v1/communication/health", s.handleCommunicationHealth)
 	mux.HandleFunc("/v1/cloud/status/live", s.handleCloudStatusLive)
 	mux.HandleFunc("/v1/cloud/doctor/live", s.handleCloudDoctorLive)
@@ -1100,32 +1107,6 @@ func (s Server) handleNodeAgentAck(w http.ResponseWriter, r *http.Request) {
 	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, result))
 }
 
-func (s Server) handleNodeAgentProviderAdvertise(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "capabilities", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	var input capabilities.ProviderAdvertisementInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "capabilities", "body", "Request body is not valid provider advertisement JSON.", err)
-		return
-	}
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "capabilities", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	advertisement, err := s.services.Capabilities.AdvertiseProvider(ctx, req, input)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "provider_advertisement.failed", "capabilities", input.Provider.ProviderKey, "Could not ingest provider advertisement.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusCreated, response.Success(correlationID, advertisement))
-}
-
 func (s Server) handleNodeAgentCapabilityResult(w http.ResponseWriter, r *http.Request) {
 	correlationID, ctx := requestMeta(r)
 	if r.Method != http.MethodPost {
@@ -1468,206 +1449,12 @@ func (s Server) handleProjectList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s Server) handleProjectCreate(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-
 	var input projects.CreateInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid project JSON.", err)
-		return
-	}
-
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "project.create", input)
-	if !proceed {
-		return
-	}
-
-	result, err := s.services.Projects.CreateProject(ctx, req, input)
-	if err != nil {
-		idemErr := loomerrors.Wrap("project.create_failed", "projects", input.Slug, "Could not create project.", err)
-		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.create_failed", "projects", input.Slug, "Could not create project.", err)
-		return
-	}
-
-	status := http.StatusOK
-	if result.Created {
-		status = http.StatusCreated
-	}
-	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-	s.completeIdempotency(ctx, idemRecord, "project", result.Project.Project.ProjectID, envelope)
-	response.WriteJSON(w, status, envelope)
-}
-
-func (s Server) handleProjectScaffolds(w http.ResponseWriter, r *http.Request) {
-	correlationID, _ := requestMeta(r)
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "projects", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-
-	var input projectcontracts.ScaffoldOptions
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid project scaffold JSON.", err)
-		return
-	}
-
-	normalized, err := s.normalizeProjectScaffoldOptions(input)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.scaffold_invalid", "projects", input.Name, "Could not prepare project scaffold request.", err)
-		return
-	}
-	result, err := projectcontracts.ScaffoldProject(normalized)
-	if err != nil {
-		if result.SourceState == "source_created" {
-			s.writeProjectCreatePending(w, r, result, "project.scaffold_failed", "Project source was retained, but creation did not finish.", err)
-			return
-		}
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.scaffold_failed", "projects", normalized.Name, "Could not scaffold project.", err)
-		return
-	}
-	if normalized.Mode == projectcontracts.ScaffoldModeDeclaration && !normalized.DryRun {
-		if !s.connectCreatedProject(w, r, &result) {
-			return
-		}
-	}
-	status := http.StatusCreated
-	if normalized.DryRun {
-		status = http.StatusOK
-	}
-	response.WriteJSON(w, status, response.Success(correlationID, result))
-}
-
-func (s Server) normalizeProjectScaffoldOptions(input projectcontracts.ScaffoldOptions) (projectcontracts.ScaffoldOptions, error) {
-	cfg := s.services.RuntimeConfig
-	if strings.TrimSpace(input.Preset) == "" {
-		input.Preset = projectcontracts.PresetMinimal
-	}
-	if strings.TrimSpace(input.OwnerNode) == "" {
-		input.OwnerNode = firstNonEmptyHTTP(strings.TrimSpace(cfg.NodeID), "main")
-	}
-	if strings.TrimSpace(input.Directory) != "" {
-		if input.DirectorySource == "" {
-			input.DirectorySource = projectcontracts.ScaffoldDirectoryExplicit
-		}
-		return input, nil
-	}
-
-	boxRoot := strings.TrimSpace(firstNonEmptyHTTP(input.BoxRoot, cfg.BoxPath))
-	if boxRoot == "" {
-		return projectcontracts.ScaffoldOptions{}, fmt.Errorf("backend LOOM Box path is not configured; pass directory or set LOOM_BOX_PATH")
-	}
-	profile := strings.TrimSpace(firstNonEmptyHTTP(input.BoxProfile, cfg.BoxProfile))
-	if profile == "" {
-		if strings.EqualFold(strings.TrimSpace(cfg.NodeRole), box.ProfileMain) {
-			profile = box.ProfileMain
-		} else {
-			profile = box.ProfileWorkspace
-		}
-	}
-	resolved := box.Resolved{
-		RootPath:         boxRoot,
-		Profile:          profile,
-		OwnerNode:        input.OwnerNode,
-		NodeRole:         cfg.NodeRole,
-		RuntimeStateRoot: cfg.BoxStateRoot,
-	}
-	status := box.Inspect(resolved)
-	if status.State != "ok" {
-		return projectcontracts.ScaffoldOptions{}, fmt.Errorf("backend LOOM Box is %s at %s", status.State, status.RootPath)
-	}
-	input.Directory = status.DefaultProjectPath
-	input.DirectorySource = projectcontracts.ScaffoldDirectoryBox
-	input.BoxDefaultUsed = true
-	input.BoxRoot = status.RootPath
-	input.BoxProfile = status.Profile
-	input.BoxContractPath = status.ContractPath
-	if strings.TrimSpace(status.OwnerNode) != "" {
-		input.OwnerNode = status.OwnerNode
-	}
-	return input, nil
+	s.replayRetiredProjectRequest(w, r, "project.create", &input, nil)
 }
 
 func (s Server) handleProjectFacetAdditions(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "projects", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-
-	var input projectcontracts.AddProjectFacetsOptions
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid project facet JSON.", err)
-		return
-	}
-
-	normalized, err := s.normalizeProjectFacetAddOptions(ctx, input)
-	if err != nil {
-		if s.writeProjectRuntimeArchivedError(w, correlationID, "projects", firstNonEmptyHTTP(input.ProjectRef, input.ProjectRoot), err) {
-			return
-		}
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.facet_add_invalid", "projects", firstNonEmptyHTTP(input.ProjectRef, input.ProjectRoot), "Could not prepare project facet addition.", err)
-		return
-	}
-	result, err := projectcontracts.AddProjectFacets(normalized)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.facet_add_failed", "projects", firstNonEmptyHTTP(normalized.ProjectRef, normalized.ProjectRoot), "Could not add project facets.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, result))
-}
-
-func (s Server) normalizeProjectFacetAddOptions(ctx context.Context, input projectcontracts.AddProjectFacetsOptions) (projectcontracts.AddProjectFacetsOptions, error) {
-	root, err := s.resolveBackendProjectRoot(ctx, input.ProjectRef, input.ProjectRoot)
-	if err != nil {
-		return projectcontracts.AddProjectFacetsOptions{}, err
-	}
-	input.ProjectRoot = root
-	if err := s.ensureBackendProjectMutationAllowed(ctx, input.ProjectRef, input.ProjectRoot, "project_facet", strings.Join(input.Facets, ",")); err != nil {
-		return projectcontracts.AddProjectFacetsOptions{}, err
-	}
-	input = s.withBackendProjectFacetBootstrap(ctx, input)
-	return input, nil
-}
-
-func (s Server) withBackendProjectFacetBootstrap(ctx context.Context, input projectcontracts.AddProjectFacetsOptions) projectcontracts.AddProjectFacetsOptions {
-	discovery, err := projectcontracts.InspectProjectLayout(input.ProjectRoot)
-	if err != nil || discovery.CanonicalPresent || discovery.LegacyPresent {
-		return input
-	}
-	slug := filepath.Base(input.ProjectRoot)
-	name := slug
-	ownerNode := firstNonEmptyHTTP(strings.TrimSpace(s.services.RuntimeConfig.NodeID), "main")
-	if ref := strings.TrimSpace(input.ProjectRef); ref != "" && s.services.Projects.DB != nil {
-		if detail, err := s.services.Projects.GetProjectRegistrationStatus(ctx, ref); err == nil {
-			if value := strings.TrimSpace(detail.Project.Project.Slug); value != "" {
-				slug = value
-			}
-			if value := strings.TrimSpace(detail.Project.Project.Name); value != "" {
-				name = value
-			}
-			if detail.Project.Project.HomeNodeID != nil && s.services.Nodes.DB != nil {
-				if node, err := s.services.Nodes.GetNode(ctx, *detail.Project.Project.HomeNodeID); err == nil && strings.TrimSpace(node.NodeKey) != "" {
-					ownerNode = node.NodeKey
-				}
-			}
-		}
-	}
-	input.BootstrapMissing = true
-	input.BootstrapName = name
-	input.BootstrapSlug = slug
-	input.BootstrapOwnerNodeKey = ownerNode
-	return input
+	s.retiredProjectWrite(w, r)
 }
 
 func (s Server) handleProjectExports(w http.ResponseWriter, r *http.Request) {
@@ -1795,74 +1582,7 @@ func (s Server) projectExportRegistrationReferences(ctx context.Context, ref str
 }
 
 func (s Server) handleProjectLayoutMigrations(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "projects", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	var input projectcontracts.LayoutMigrationOptions
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid project layout migration JSON.", err)
-		return
-	}
-	root, err := s.resolveBackendProjectRoot(ctx, input.ProjectRef, input.ProjectRoot)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.layout_migration_invalid", "projects", firstNonEmptyHTTP(input.ProjectRef, input.ProjectRoot), "Could not resolve project layout migration target.", err)
-		return
-	}
-	input.ProjectRoot = root
-	if input.Apply {
-		if err := s.ensureBackendProjectMutationAllowed(ctx, input.ProjectRef, input.ProjectRoot, "project_layout", "canonical"); err != nil {
-			if s.writeProjectRuntimeArchivedError(w, correlationID, "projects", firstNonEmptyHTTP(input.ProjectRef, input.ProjectRoot), err) {
-				return
-			}
-			s.writeError(w, correlationID, http.StatusBadRequest, "project.layout_migration_blocked", "projects", firstNonEmptyHTTP(input.ProjectRef, input.ProjectRoot), "Project layout migration is not allowed.", err)
-			return
-		}
-	}
-	result, err := projectcontracts.MigrateProjectLayout(input)
-	if err != nil {
-		if strings.Contains(err.Error(), "archived project") {
-			s.writeError(w, correlationID, http.StatusConflict, "project_runtime.archived", "projects", firstNonEmptyHTTP(input.ProjectRef, input.ProjectRoot), "Project is archived; restore or reactivate it before migrating layout.", err)
-			return
-		}
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.layout_migration_failed", "projects", firstNonEmptyHTTP(input.ProjectRef, input.ProjectRoot), "Could not migrate project layout.", err)
-		return
-	}
-	if ref := strings.TrimSpace(input.ProjectRef); ref != "" {
-		result.NextActions = []string{
-			"loom project validate " + ref + " --backend",
-			"loom project diff " + ref + " --backend",
-			"loom project register " + ref + " --backend",
-		}
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, result))
-}
-
-func (s Server) ensureBackendProjectMutationAllowed(ctx context.Context, projectRef, projectRoot, resourceKind, resourceRef string) error {
-	if s.services.Projects.DB == nil {
-		return nil
-	}
-	ref := strings.TrimSpace(projectRef)
-	if ref == "" {
-		root := strings.TrimSpace(projectRoot)
-		if root != "" {
-			ref = filepath.Base(root)
-		}
-	}
-	if ref == "" {
-		return nil
-	}
-	detail, err := s.services.Projects.GetProjectRegistrationStatus(ctx, ref)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("could not inspect project mutation state for %q: %w", ref, err)
-	}
-	return projects.EnsureProjectRegistrationMutable(detail, resourceKind, resourceRef)
+	s.retiredProjectWrite(w, r)
 }
 
 func (s Server) resolveBackendProjectRoot(ctx context.Context, projectRef, projectRoot string) (string, error) {
@@ -2047,67 +1767,8 @@ func (s Server) handleProjectContractAnalyses(w http.ResponseWriter, r *http.Req
 }
 
 func (s Server) handleProjectContractRegistrationsFromBackend(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "projects", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-
 	var input projects.RegisterProjectContractFromBackendInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid backend project contract registration JSON.", err)
-		return
-	}
-	analysis, err := s.analyzeBackendProjectContract(ctx, projectcontracts.BackendAnalysisInput{ProjectRef: input.ProjectRef, ProjectRoot: input.ProjectRoot})
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.contract_analysis_failed", "projects", firstNonEmptyHTTP(input.ProjectRef, input.ProjectRoot), "Could not analyze backend project contract.", err)
-		return
-	}
-	if analysis.Report.Summary.Errors > 0 {
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.contract_invalid", "projects", firstNonEmptyHTTP(analysis.Plan.Project.Slug, input.ProjectRef, input.ProjectRoot), fmt.Sprintf("Project contract validation failed with %d error(s).", analysis.Report.Summary.Errors), nil)
-		return
-	}
-	if input.Strict && analysis.Report.Summary.Warnings > 0 {
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.contract_invalid", "projects", firstNonEmptyHTTP(analysis.Plan.Project.Slug, input.ProjectRef, input.ProjectRoot), fmt.Sprintf("Project contract validation failed strict mode with %d warning(s).", analysis.Report.Summary.Warnings), nil)
-		return
-	}
-	registrationInput, err := buildProjectContractRegistrationInputHTTP(analysis, "loom.project.register.backend")
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.contract_invalid", "projects", firstNonEmptyHTTP(input.ProjectRef, input.ProjectRoot), "Project contract could not be prepared for registration.", err)
-		return
-	}
-
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "project.contract.register.backend", input)
-	if !proceed {
-		return
-	}
-
-	result, err := s.services.Projects.RegisterProjectContract(ctx, req, registrationInput)
-	if err != nil {
-		idemErr := loomerrors.Wrap("project.contract_register_failed", "projects", registrationInput.Project.Slug, "Could not register backend project contract.", err)
-		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.contract_register_failed", "projects", registrationInput.Project.Slug, "Could not register backend project contract.", err)
-		return
-	}
-
-	status := http.StatusOK
-	if result.Created {
-		status = http.StatusCreated
-	}
-	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-	resultRef := result.Detail.Project.Project.ProjectID
-	if result.Detail.Registration != nil {
-		resultRef = result.Detail.Registration.ProjectContractRegistrationID
-	}
-	s.completeIdempotency(ctx, idemRecord, "project_contract_registration", resultRef, envelope)
-	response.WriteJSON(w, status, envelope)
+	s.replayRetiredProjectRequest(w, r, "project.contract.register.backend", &input, nil)
 }
 
 func (s Server) analyzeBackendProjectContract(ctx context.Context, input projectcontracts.BackendAnalysisInput) (projectcontracts.Analysis, error) {
@@ -2152,49 +1813,8 @@ func firstNonEmptyHTTP(values ...string) string {
 }
 
 func (s Server) handleProjectContractRegistrations(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "projects", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-
 	var input projects.RegisterProjectContractInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid project contract registration JSON.", err)
-		return
-	}
-
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "project.contract.register", input)
-	if !proceed {
-		return
-	}
-
-	result, err := s.services.Projects.RegisterProjectContract(ctx, req, input)
-	if err != nil {
-		idemErr := loomerrors.Wrap("project.contract_register_failed", "projects", input.Project.Slug, "Could not register project contract.", err)
-		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.contract_register_failed", "projects", input.Project.Slug, "Could not register project contract.", err)
-		return
-	}
-
-	status := http.StatusOK
-	if result.Created {
-		status = http.StatusCreated
-	}
-	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-	resultRef := result.Detail.Project.Project.ProjectID
-	if result.Detail.Registration != nil {
-		resultRef = result.Detail.Registration.ProjectContractRegistrationID
-	}
-	s.completeIdempotency(ctx, idemRecord, "project_contract_registration", resultRef, envelope)
-	response.WriteJSON(w, status, envelope)
+	s.replayRetiredProjectRequest(w, r, "project.contract.register", &input, nil)
 }
 
 func (s Server) handleProjectContractRegistration(w http.ResponseWriter, r *http.Request) {
@@ -2263,118 +1883,18 @@ func (s Server) handleProject(w http.ResponseWriter, r *http.Request) {
 		s.handleProjectArchive(w, r, strings.Trim(strings.TrimSuffix(ref, "/archive"), "/"))
 		return
 	}
-	if strings.HasSuffix(ref, "/activate") {
-		projectRef := strings.Trim(strings.TrimSuffix(ref, "/activate"), "/")
-		if projectRef == "" {
-			s.writeError(w, correlationID, http.StatusNotFound, "project.ref_required", "projects", "project", "Project reference is required.", nil)
-			return
-		}
-		if r.Method != http.MethodPost {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "projects", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
+	if projectRef, ok := strings.CutSuffix(ref, "/activate"); ok {
 		var input projects.ActivateProjectInput
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-			s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid project activation JSON.", err)
-			return
-		}
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		facet := strings.TrimSpace(input.Facet)
-		idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "project.activate", map[string]string{"project_ref": projectRef, "facet": facet})
-		if !proceed {
-			return
-		}
-		detail, err := s.services.ProjectActivation.Activate(ctx, req, projectRef, input)
-		if err != nil {
-			if code, message := projectRuntimeGuardError(err); code != "" {
-				idemErr := loomerrors.Wrap(code, "projects", projectRef, message, nil)
-				s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-				s.writeProjectRuntimeArchivedError(w, correlationID, "projects", projectRef, err)
-				return
-			}
-			if errors.Is(err, projects.ErrFacetActivationUnsupported) {
-				idemErr := loomerrors.Wrap("project.facet_activation_unsupported", "projects", input.Facet, "Facet activation is implemented in later v0.3 slices.", err)
-				s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-				s.writeError(w, correlationID, http.StatusBadRequest, "project.facet_activation_unsupported", "projects", input.Facet, "Facet activation is implemented in later v0.3 slices.", err)
-				return
-			}
-			summary := "Could not activate project."
-			if facet == "schedules" {
-				summary = "Could not activate project schedule facet: " + err.Error()
-			}
-			if facet == "direct-events" || facet == "direct_events" {
-				summary = "Could not activate project direct-events facet: " + err.Error()
-			}
-			if facet == "workflows" {
-				summary = "Could not activate project workflows facet: " + err.Error()
-			}
-			idemErr := loomerrors.Wrap("project.activate_failed", "projects", projectRef, summary, err)
-			s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-			s.writeError(w, correlationID, http.StatusBadRequest, "project.activate_failed", "projects", projectRef, summary, err)
-			return
-		}
-		envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, detail)
-		resultRef := detail.Project.Project.ProjectID
-		if detail.Registration != nil {
-			resultRef = detail.Registration.ProjectContractRegistrationID
-		}
-		s.completeIdempotency(ctx, idemRecord, "project_contract_registration", resultRef, envelope)
-		response.WriteJSON(w, http.StatusOK, envelope)
+		s.replayRetiredProjectRequest(w, r, "project.activate", &input, func() any {
+			return map[string]string{"project_ref": strings.Trim(projectRef, "/"), "facet": strings.TrimSpace(input.Facet)}
+		})
 		return
 	}
-	if strings.HasSuffix(ref, "/deactivate") {
-		projectRef := strings.Trim(strings.TrimSuffix(ref, "/deactivate"), "/")
-		if projectRef == "" {
-			s.writeError(w, correlationID, http.StatusNotFound, "project.ref_required", "projects", "project", "Project reference is required.", nil)
-			return
-		}
-		if r.Method != http.MethodPost {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "projects", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
+	if projectRef, ok := strings.CutSuffix(ref, "/deactivate"); ok {
 		var input projects.DeactivateProjectInput
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-			s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid project deactivation JSON.", err)
-			return
-		}
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		facet := strings.TrimSpace(input.Facet)
-		idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "project.deactivate", map[string]string{"project_ref": projectRef, "facet": facet, "dry_run": fmt.Sprintf("%t", input.DryRun)})
-		if !proceed {
-			return
-		}
-		result, err := s.services.ProjectActivation.Deactivate(ctx, req, projectRef, input)
-		if err != nil {
-			if errors.Is(err, projects.ErrFacetActivationUnsupported) {
-				idemErr := loomerrors.Wrap("project.facet_deactivation_unsupported", "projects", input.Facet, "Facet deactivation is not supported.", err)
-				s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-				s.writeError(w, correlationID, http.StatusBadRequest, "project.facet_deactivation_unsupported", "projects", input.Facet, "Facet deactivation is not supported.", err)
-				return
-			}
-			idemErr := loomerrors.Wrap("project.deactivate_failed", "projects", projectRef, "Could not deactivate project facet.", err)
-			s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-			s.writeError(w, correlationID, http.StatusBadRequest, "project.deactivate_failed", "projects", projectRef, "Could not deactivate project facet.", err)
-			return
-		}
-		envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-		resultRef := result.Detail.Project.Project.ProjectID
-		if result.Detail.Registration != nil {
-			resultRef = result.Detail.Registration.ProjectContractRegistrationID
-		}
-		s.completeIdempotency(ctx, idemRecord, "project_contract_registration", resultRef, envelope)
-		response.WriteJSON(w, http.StatusOK, envelope)
+		s.replayRetiredProjectRequest(w, r, "project.deactivate", &input, func() any {
+			return map[string]string{"project_ref": strings.Trim(projectRef, "/"), "facet": strings.TrimSpace(input.Facet), "dry_run": fmt.Sprintf("%t", input.DryRun)}
+		})
 		return
 	}
 
@@ -2397,55 +1917,8 @@ func (s Server) handleProject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s Server) handleProjectArchive(w http.ResponseWriter, r *http.Request, projectRef string) {
-	correlationID, ctx := requestMeta(r)
-	if projectRef == "" {
-		s.writeError(w, correlationID, http.StatusNotFound, "project.ref_required", "projects", "project", "Project reference is required.", nil)
-		return
-	}
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "projects", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	var input storagearchive.ProjectArchiveInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid project archive JSON.", err)
-		return
-	}
-	archiveOwner, err := s.lifecycleProjectRuntime(ctx)
-	if err != nil {
-		s.writeLifecycleBoxError(w, correlationID, err)
-		return
-	}
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "project.archive", map[string]string{
-		"project_ref": projectRef,
-		"source_ref":  input.SourceRef,
-		"target_path": input.TargetPath,
-		"dry_run":     fmt.Sprintf("%t", input.DryRun),
-	})
-	if !proceed {
-		return
-	}
-	result, err := archiveOwner.ArchiveProject(ctx, req, projectRef, input)
-	if err != nil {
-		idemErr := loomerrors.Wrap("project.archive_failed", "projects", projectRef, "Could not archive project.", err)
-		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.archive_failed", "projects", projectRef, "Could not archive project.", err)
-		return
-	}
-	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-	resultRef := result.Project.Project.Project.ProjectID
-	if result.RuntimeManifest.ProjectRuntimeArchiveID != "" {
-		resultRef = result.RuntimeManifest.ProjectRuntimeArchiveID
-	}
-	s.completeIdempotency(ctx, idemRecord, "project_runtime_archive", resultRef, envelope)
-	response.WriteJSON(w, http.StatusOK, envelope)
+	correlationID, _ := requestMeta(r)
+	writeProjectFilingRetired(w, correlationID)
 }
 
 func (s Server) handleProjectArchiveInspect(w http.ResponseWriter, r *http.Request, projectRef string) {
@@ -2472,34 +1945,8 @@ func (s Server) handleProjectArchiveInspect(w http.ResponseWriter, r *http.Reque
 }
 
 func (s Server) handleProjectArchiveRestore(w http.ResponseWriter, r *http.Request, projectRef string) {
-	correlationID, ctx := requestMeta(r)
-	if projectRef == "" {
-		s.writeError(w, correlationID, http.StatusNotFound, "project.ref_required", "projects", "project", "Project reference is required.", nil)
-		return
-	}
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "projects", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	var input storagearchive.ProjectArchiveRestoreInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid project archive restore JSON.", err)
-		return
-	}
-	input.DryRun = true
-	archiveOwner, err := s.lifecycleProjectRuntime(ctx)
-	if err != nil {
-		s.writeLifecycleBoxError(w, correlationID, err)
-		return
-	}
-	result, err := archiveOwner.PlanProjectArchiveRestore(ctx, projectRef, input)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.archive_restore_failed", "projects", projectRef, "Could not plan project archive restore.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, result))
+	correlationID, _ := requestMeta(r)
+	writeProjectFilingRetired(w, correlationID)
 }
 
 func (s Server) handleProjectArchiveRuntimeMigration(w http.ResponseWriter, r *http.Request, projectRef string) {
@@ -2556,45 +2003,10 @@ func (s Server) handleProjectWatchPlan(w http.ResponseWriter, r *http.Request, p
 }
 
 func (s Server) handleProjectWatchPolicyApply(w http.ResponseWriter, r *http.Request, projectRef string) {
-	correlationID, ctx := requestMeta(r)
-	if projectRef == "" {
-		s.writeError(w, correlationID, http.StatusNotFound, "project.ref_required", "projects", "project", "Project reference is required.", nil)
-		return
-	}
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "projects", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
 	var input projects.ApplyProjectWatchPolicyInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "projects", "body", "Request body is not valid project watch policy JSON.", err)
-		return
-	}
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "project.watch_policy.apply", map[string]any{"project_ref": projectRef, "input": input})
-	if !proceed {
-		return
-	}
-	result, err := s.services.ProjectWatch.ApplyDesiredState(ctx, req, projectRef, input)
-	if err != nil {
-		idemErr := loomerrors.Wrap("project.watch_policy_apply_failed", "projects", projectRef, "Could not apply project watch policy.", err)
-		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-		s.writeError(w, correlationID, http.StatusBadRequest, "project.watch_policy_apply_failed", "projects", projectRef, "Could not apply project watch policy.", err)
-		return
-	}
-	resultRef := projectRef
-	if result.Detail.Registration != nil {
-		resultRef = result.Detail.Registration.ProjectContractRegistrationID
-	}
-	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-	s.completeIdempotency(ctx, idemRecord, "project_watch_policy", resultRef, envelope)
-	response.WriteJSON(w, http.StatusOK, envelope)
+	s.replayRetiredProjectRequest(w, r, "project.watch_policy.apply", &input, func() any {
+		return map[string]any{"project_ref": projectRef, "input": input}
+	})
 }
 
 func (s Server) handleProjectSyncStatus(w http.ResponseWriter, r *http.Request, projectRef string) {
@@ -3017,46 +2429,6 @@ func (s Server) handleIndexRebuild(w http.ResponseWriter, r *http.Request) {
 	response.WriteJSON(w, http.StatusOK, envelope)
 }
 
-func (s Server) handleScriptRegister(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "scripts", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-
-	var input scripts.RegisterInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "scripts", "body", "Request body is not valid script registration JSON.", err)
-		return
-	}
-
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "script.register", input)
-	if !proceed {
-		return
-	}
-	result, err := s.services.Scripts.RegisterScript(ctx, req, input)
-	if err != nil {
-		idemErr := loomerrors.Wrap("script.register_failed", "scripts", input.ManifestPath, "Could not register script.", err)
-		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-		s.writeError(w, correlationID, http.StatusBadRequest, "script.register_failed", "scripts", input.ManifestPath, "Could not register script.", err)
-		return
-	}
-	status := http.StatusOK
-	if result.ScriptCreated || result.VersionCreated {
-		status = http.StatusCreated
-	}
-	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-	s.completeIdempotency(ctx, idemRecord, "script", result.Script.ScriptID, envelope)
-	response.WriteJSON(w, status, envelope)
-}
-
 func (s Server) handleScripts(w http.ResponseWriter, r *http.Request) {
 	correlationID, ctx := requestMeta(r)
 	if r.Method != http.MethodGet {
@@ -3090,72 +2462,6 @@ func (s Server) handleScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.HasSuffix(ref, "/run") {
-		if r.Method != http.MethodPost {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "scripts", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		scriptRef := strings.Trim(strings.TrimSuffix(ref, "/run"), "/")
-		var input jobs.CreateScriptRunInput
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "jobs", "body", "Request body is not valid script run JSON.", err)
-			return
-		}
-		input.ScriptRef = scriptRef
-
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "script.run", input)
-		if !proceed {
-			return
-		}
-		mode := jobs.NormalizeScriptRunMode(strings.TrimSpace(input.ExecutionMode))
-		if mode == "" {
-			err := fmt.Errorf("execution_mode must be one of %s, %s, or %s", jobs.ScriptRunEnqueueOnly, jobs.ScriptRunWaitUntilStarted, jobs.ScriptRunWaitForCompletion)
-			idemErr := loomerrors.Wrap("job.invalid_execution_mode", "jobs", scriptRef, "Script run execution mode is invalid.", err)
-			s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-			s.writeError(w, correlationID, http.StatusBadRequest, "job.invalid_execution_mode", "jobs", scriptRef, "Script run execution mode is invalid.", err)
-			return
-		}
-		input.ExecutionMode = mode
-		job, err := s.services.Jobs.CreateScriptRun(ctx, req, input)
-		if err != nil {
-			idemErr := loomerrors.Wrap("job.create_failed", "jobs", scriptRef, "Could not create script run job.", err)
-			s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-			s.writeError(w, correlationID, http.StatusBadRequest, "job.create_failed", "jobs", scriptRef, "Could not create script run job.", err)
-			return
-		}
-		waitResult := jobs.WaitResultQueued
-		if mode == jobs.ScriptRunWaitUntilStarted {
-			_, waitResult, err = s.services.Jobs.WaitForJobStatus(ctx, job.JobID, []string{jobs.StatusRunning}, jobs.WaitOptions{Timeout: scriptRunWaitTimeout(input.WaitTimeoutSecs)})
-		}
-		if mode == jobs.ScriptRunWaitForCompletion {
-			_, waitResult, err = s.services.Jobs.WaitForJobTerminal(ctx, job.JobID, jobs.WaitOptions{Timeout: scriptRunWaitTimeout(input.WaitTimeoutSecs)})
-		}
-		if err != nil {
-			idemErr := loomerrors.Wrap("job.wait_failed", "jobs", job.JobID, "Could not wait for script job.", err)
-			s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-			s.writeError(w, correlationID, http.StatusInternalServerError, "job.wait_failed", "jobs", job.JobID, "Could not wait for script job.", err)
-			return
-		}
-		result, err := s.services.Jobs.ScriptRunResult(ctx, job.JobID, mode, waitResult)
-		if err != nil {
-			idemErr := loomerrors.Wrap("job.inspect_failed", "jobs", job.JobID, "Could not inspect script job.", err)
-			s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-			s.writeError(w, correlationID, http.StatusInternalServerError, "job.inspect_failed", "jobs", job.JobID, "Could not inspect script job.", err)
-			return
-		}
-		envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-		s.completeIdempotency(ctx, idemRecord, "job", result.Job.Job.JobID, envelope)
-		response.WriteJSON(w, http.StatusCreated, envelope)
-		return
-	}
-
 	if r.Method != http.MethodGet {
 		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "scripts", r.URL.Path, "Method is not allowed.", nil)
 		return
@@ -3166,16 +2472,6 @@ func (s Server) handleScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, detail))
-}
-
-func scriptRunWaitTimeout(seconds int) time.Duration {
-	if seconds <= 0 {
-		return 120 * time.Second
-	}
-	if seconds > 24*60*60 {
-		seconds = 24 * 60 * 60
-	}
-	return time.Duration(seconds) * time.Second
 }
 
 func (s Server) handleJobs(w http.ResponseWriter, r *http.Request) {
@@ -3213,10 +2509,6 @@ func (s Server) handleJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if ref == "status" {
 		s.handleJobStatus(w, r, correlationID, ctx)
-		return
-	}
-	if ref == "run-next" {
-		s.handleJobRunNext(w, r, correlationID, ctx)
 		return
 	}
 	if strings.HasSuffix(ref, "/acknowledge") {
@@ -3260,58 +2552,6 @@ func (s Server) handleJob(w http.ResponseWriter, r *http.Request) {
 		job, err := s.services.Jobs.ArchiveJobAttention(ctx, req, input)
 		if err != nil {
 			s.writeError(w, correlationID, http.StatusBadRequest, "job.attention_archive_failed", "jobs", jobRef, "Could not archive job attention.", err)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, job))
-		return
-	}
-	if strings.HasSuffix(ref, "/cancel") {
-		if r.Method != http.MethodPost {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "jobs", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		jobRef := strings.Trim(strings.TrimSuffix(ref, "/cancel"), "/")
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		job, err := s.services.Jobs.CancelJob(ctx, req, jobs.CancelJobInput{JobRef: jobRef})
-		if err != nil {
-			if s.writeProjectRuntimeArchivedError(w, correlationID, "jobs", jobRef, err) {
-				return
-			}
-			s.writeError(w, correlationID, http.StatusBadRequest, "job.cancel_failed", "jobs", jobRef, "Could not cancel job.", err)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, job))
-		return
-	}
-	if strings.HasSuffix(ref, "/retry") {
-		if r.Method != http.MethodPost {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "jobs", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		jobRef := strings.Trim(strings.TrimSuffix(ref, "/retry"), "/")
-		var input jobs.RetryJobInput
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-			s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "jobs", "body", "Request body is not valid job retry JSON.", err)
-			return
-		}
-		input.JobRef = jobRef
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request_context.unavailable", "runtime", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		job, err := s.services.Jobs.RetryJob(ctx, req, input)
-		if err != nil {
-			if s.writeProjectRuntimeArchivedError(w, correlationID, "jobs", jobRef, err) {
-				return
-			}
-			s.writeError(w, correlationID, http.StatusBadRequest, "job.retry_failed", "jobs", jobRef, "Could not retry job.", err)
 			return
 		}
 		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, job))
@@ -3402,42 +2642,6 @@ func (s Server) handleJobStatus(w http.ResponseWriter, r *http.Request, correlat
 		return
 	}
 	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, status))
-}
-
-func (s Server) handleJobRunNext(w http.ResponseWriter, r *http.Request, correlationID string, ctx context.Context) {
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "jobs", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	var input workers.RunOnceInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "jobs", "body", "Request body is not valid job runner JSON.", err)
-		return
-	}
-	if input.IdempotencyKey == "" {
-		input.IdempotencyKey = strings.TrimSpace(r.Header.Get(idempotency.Header))
-	}
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "jobs", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "jobs.run_next", input)
-	if !proceed {
-		return
-	}
-	result, err := s.services.Workers.RunOnce(ctx, req, "main.job_runner", input)
-	if err != nil && result.Run.WorkerRunID == "" {
-		idemErr := loomerrors.Wrap("jobs.run_next_failed", "jobs", "main.job_runner", "Could not run next queued job.", err)
-		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-		s.writeError(w, correlationID, http.StatusBadRequest, "jobs.run_next_failed", "jobs", "main.job_runner", "Could not run next queued job.", err)
-		return
-	}
-	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-	s.completeIdempotency(ctx, idemRecord, "worker_run", result.Run.WorkerRunID, envelope)
-	response.WriteJSON(w, http.StatusOK, envelope)
 }
 
 func (s Server) jobListFilterFromRequest(w http.ResponseWriter, r *http.Request, correlationID string, defaultLimit int) (jobs.ListFilter, bool) {
@@ -3579,389 +2783,6 @@ func (s Server) handleArtifact(w http.ResponseWriter, r *http.Request) {
 	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, detail))
 }
 
-func (s Server) handleProviderAdvertisements(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodGet {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "provider_advertisements", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	limit, err := parseLimit(r, 50)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_limit", "provider_advertisements", "limit", "Limit must be a positive integer.", err)
-		return
-	}
-	query := r.URL.Query()
-	advertisements, err := s.services.Capabilities.ListProviderAdvertisements(ctx, capabilities.ProviderAdvertisementFilter{
-		Limit:       limit,
-		NodeRef:     query.Get("node"),
-		ProviderRef: query.Get("provider"),
-		Status:      query.Get("status"),
-	})
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "provider_advertisements.list_failed", "capabilities", "provider-advertisements", "Could not list provider advertisements.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, advertisements))
-}
-
-func (s Server) handleProviderAdvertisement(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	ref := pathRef(r.URL.Path, "/v1/provider-advertisements/")
-	if ref == "" {
-		s.writeError(w, correlationID, http.StatusNotFound, "provider_advertisement.ref_required", "capabilities", "provider_advertisement", "Provider advertisement reference is required.", nil)
-		return
-	}
-	if strings.HasSuffix(ref, "/approve") {
-		if r.Method != http.MethodPost {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "provider_advertisements", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		adRef := strings.Trim(strings.TrimSuffix(ref, "/approve"), "/")
-		var input capabilities.ApproveProviderAdvertisementInput
-		if r.Body != nil {
-			decoder := json.NewDecoder(r.Body)
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-				s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "capabilities", "body", "Request body is not valid approval JSON.", err)
-				return
-			}
-		}
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "capabilities", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		detail, err := s.services.Capabilities.ApproveProviderAdvertisement(ctx, req, adRef, input)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "provider_advertisement.approve_failed", "capabilities", adRef, "Could not approve provider advertisement.", err)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, detail))
-		return
-	}
-	if strings.HasSuffix(ref, "/reject") {
-		if r.Method != http.MethodPost {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "provider_advertisements", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		adRef := strings.Trim(strings.TrimSuffix(ref, "/reject"), "/")
-		var input capabilities.RejectProviderAdvertisementInput
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "capabilities", "body", "Request body is not valid rejection JSON.", err)
-			return
-		}
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "capabilities", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		detail, err := s.services.Capabilities.RejectProviderAdvertisement(ctx, req, adRef, input)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "provider_advertisement.reject_failed", "capabilities", adRef, "Could not reject provider advertisement.", err)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, detail))
-		return
-	}
-	if r.Method != http.MethodGet {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "provider_advertisements", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	detail, err := s.services.Capabilities.InspectProviderAdvertisement(ctx, ref)
-	if err != nil {
-		s.writeLookupError(w, correlationID, "capabilities", ref, "Provider advertisement was not found.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, detail))
-}
-
-func (s Server) handleProviders(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodGet {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "providers", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	limit, err := parseLimit(r, 50)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_limit", "providers", "limit", "Limit must be a positive integer.", err)
-		return
-	}
-	query := r.URL.Query()
-	providers, err := s.services.Capabilities.ListProviders(ctx, capabilities.ProviderFilter{
-		Limit:                 limit,
-		NodeRef:               query.Get("node"),
-		ScopeRef:              query.Get("scope"),
-		ProjectRef:            query.Get("project"),
-		ProviderType:          query.Get("type"),
-		Status:                query.Get("status"),
-		Health:                query.Get("health"),
-		RequireActiveEndpoint: parseBoolQuery(query, "require_active_endpoint"),
-	})
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "providers.list_failed", "capabilities", "providers", "Could not list providers.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, providers))
-}
-
-func (s Server) handleProvider(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	ref := pathRef(r.URL.Path, "/v1/providers/")
-	if ref == "" {
-		s.writeError(w, correlationID, http.StatusNotFound, "provider.ref_required", "capabilities", "provider", "Provider reference is required.", nil)
-		return
-	}
-	if strings.HasSuffix(ref, "/health") {
-		if r.Method != http.MethodGet {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "providers", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		providerRef := strings.Trim(strings.TrimSuffix(ref, "/health"), "/")
-		detail, err := s.services.Capabilities.InspectProvider(ctx, providerRef)
-		if err != nil {
-			s.writeLookupError(w, correlationID, "capabilities", providerRef, "Provider was not found.", err)
-			return
-		}
-		if detail.Health == nil {
-			s.writeError(w, correlationID, http.StatusNotFound, "provider_health.not_found", "capabilities", providerRef, "Provider health was not found.", sql.ErrNoRows)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, *detail.Health))
-		return
-	}
-	if r.Method != http.MethodGet {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "providers", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	detail, err := s.services.Capabilities.InspectProvider(ctx, ref)
-	if err != nil {
-		s.writeLookupError(w, correlationID, "capabilities", ref, "Provider was not found.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, detail))
-}
-
-func (s Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodGet {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "capabilities", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	limit, err := parseLimit(r, 50)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_limit", "capabilities", "limit", "Limit must be a positive integer.", err)
-		return
-	}
-	query := r.URL.Query()
-	authLevel, err := parseOptionalIntQuery(query, "authorization_level")
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_authorization_level", "capabilities", "authorization_level", "Authorization level must be an integer.", err)
-		return
-	}
-	capabilityList, err := s.services.Capabilities.ListCapabilities(ctx, capabilities.CapabilityFilter{
-		Limit:              limit,
-		ProviderRef:        query.Get("provider"),
-		ClassRef:           query.Get("class"),
-		NodeRef:            query.Get("node"),
-		ScopeRef:           query.Get("scope"),
-		ProjectRef:         query.Get("project"),
-		Form:               query.Get("form"),
-		Status:             query.Get("status"),
-		Risk:               query.Get("risk"),
-		AuthorizationLevel: authLevel,
-	})
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "capabilities.list_failed", "capabilities", "list", "Could not list capabilities.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, capabilityList))
-}
-
-func (s Server) handleCapability(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	ref := pathRef(r.URL.Path, "/v1/capabilities/")
-	if ref == "" {
-		s.writeError(w, correlationID, http.StatusNotFound, "capability.ref_required", "capabilities", "capability", "Capability reference is required.", nil)
-		return
-	}
-	if strings.HasSuffix(ref, "/usage-docs") {
-		if r.Method != http.MethodGet {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "capabilities", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		capabilityRef := strings.Trim(strings.TrimSuffix(ref, "/usage-docs"), "/")
-		docs, err := s.services.Capabilities.InspectUsageDocuments(ctx, capabilityRef)
-		if err != nil {
-			s.writeLookupError(w, correlationID, "capabilities", capabilityRef, "Capability usage documents were not found.", err)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, docs))
-		return
-	}
-	if r.Method != http.MethodGet {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "capabilities", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	detail, err := s.services.Capabilities.InspectCapability(ctx, ref)
-	if err != nil {
-		s.writeLookupError(w, correlationID, "capabilities", ref, "Capability was not found.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, detail))
-}
-
-func (s Server) handleCapabilitySearch(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodPost {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "capabilities", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-
-	var input capabilities.CapabilitySearchInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "capabilities", "body", "Request body is not valid capability search JSON.", err)
-		return
-	}
-	results, err := s.services.Capabilities.SearchCapabilities(ctx, input)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "capabilities.search_failed", "capabilities", input.Query, "Could not search capabilities.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, results))
-}
-
-func (s Server) handleCapabilityRuntimeBindings(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		s.handleCapabilityRuntimeBindingList(w, r)
-	case http.MethodPost:
-		s.handleCapabilityRuntimeBindingRegister(w, r)
-	default:
-		correlationID := correlation.Normalize(r.Header.Get(correlation.Header))
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "capabilities", r.URL.Path, "Method is not allowed.", nil)
-	}
-}
-
-func (s Server) handleCapabilityRuntimeBindingList(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	limit, err := parseLimit(r, 50)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_limit", "capabilities", "limit", "Limit must be a positive integer.", err)
-		return
-	}
-	query := r.URL.Query()
-	bindings, err := s.services.Capabilities.ListRuntimeBindings(ctx, capabilities.RuntimeBindingFilter{
-		Limit:              limit,
-		CapabilityRef:      query.Get("capability"),
-		EndpointVersionRef: query.Get("endpoint_version"),
-		ProviderRef:        query.Get("provider"),
-		RuntimeKind:        query.Get("runtime_kind"),
-		Status:             query.Get("status"),
-	})
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "runtime_bindings.list_failed", "capabilities", "runtime_bindings", "Could not list runtime bindings.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, bindings))
-}
-
-func (s Server) handleCapabilityRuntimeBindingRegister(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	var input capabilities.RegisterRuntimeBindingInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "capabilities", "body", "Request body is not valid runtime binding JSON.", err)
-		return
-	}
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "capabilities", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	binding, err := s.services.Capabilities.RegisterRuntimeBinding(ctx, req, input)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "runtime_binding.register_failed", "capabilities", input.EndpointVersionRef, "Could not register runtime binding.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusCreated, response.Success(correlationID, binding))
-}
-
-func (s Server) handleCapabilityRuntimeBinding(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if ref, action, ok := runtimeBindingActionRef(r.URL.Path); ok {
-		switch action {
-		case "validate":
-			if r.Method != http.MethodGet {
-				s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "capabilities", r.URL.Path, "Method is not allowed.", nil)
-				return
-			}
-			result, err := s.services.Routing.ValidateRuntimeBinding(ctx, ref)
-			if err != nil {
-				s.writeLookupError(w, correlationID, "capabilities", ref, "Runtime binding was not found.", err)
-				return
-			}
-			response.WriteJSON(w, http.StatusOK, response.Success(correlationID, result))
-			return
-		case "test":
-			if r.Method != http.MethodPost {
-				s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "capabilities", r.URL.Path, "Method is not allowed.", nil)
-				return
-			}
-			var input routing.RuntimeBindingTestInput
-			decoder := json.NewDecoder(r.Body)
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&input); err != nil {
-				s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "capabilities", "body", "Request body is not valid runtime binding test JSON.", err)
-				return
-			}
-			req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-			if err != nil {
-				s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "capabilities", "bootstrap", "Could not resolve request context.", err)
-				return
-			}
-			result, err := s.services.Routing.TestRuntimeBinding(ctx, req, ref, input)
-			if err != nil {
-				s.writeLookupError(w, correlationID, "capabilities", ref, "Runtime binding was not found.", err)
-				return
-			}
-			response.WriteJSON(w, http.StatusOK, response.Success(correlationID, result))
-			return
-		}
-	}
-	if r.Method != http.MethodGet {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "capabilities", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	ref := pathRef(r.URL.Path, "/v1/capability-runtime-bindings/")
-	if ref == "" {
-		s.writeError(w, correlationID, http.StatusNotFound, "runtime_binding.ref_required", "capabilities", "runtime_binding", "Runtime binding reference is required.", nil)
-		return
-	}
-	binding, err := s.services.Capabilities.InspectRuntimeBinding(ctx, ref)
-	if err != nil {
-		s.writeLookupError(w, correlationID, "capabilities", ref, "Runtime binding was not found.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, binding))
-}
-
-func runtimeBindingActionRef(path string) (string, string, bool) {
-	trimmed := strings.Trim(strings.TrimPrefix(path, "/v1/capability-runtime-bindings/"), "/")
-	if trimmed == "" {
-		return "", "", false
-	}
-	ref, action, ok := strings.Cut(trimmed, "/")
-	if !ok || strings.TrimSpace(ref) == "" || strings.TrimSpace(action) == "" {
-		return "", "", false
-	}
-	return ref, action, true
-}
-
 func (s Server) handleModuleRegister(w http.ResponseWriter, r *http.Request) {
 	correlationID, ctx := requestMeta(r)
 	if r.Method != http.MethodPost {
@@ -4094,7 +2915,28 @@ func (s Server) handleModuleInstallation(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if strings.HasSuffix(ref, "/enable") && !strings.Contains(ref, "/capabilities/") {
+	parts := strings.Split(ref, "/")
+	switch {
+	case len(parts) == 2 && (parts[1] == "providers" || parts[1] == "capabilities"):
+		if r.Method != http.MethodGet {
+			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "modules", r.URL.Path, "Method is not allowed.", nil)
+			return
+		}
+		s.writeError(w, correlationID, http.StatusGone, "modules.capability_discovery_retired", "modules", parts[0], "Inspect the native module installation or use the module through its owner.", nil)
+		return
+	case len(parts) == 4 && parts[1] == "capabilities" && parts[2] != "" && (parts[3] == "expose" || parts[3] == "disable"):
+		if r.Method != http.MethodPost {
+			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "modules", r.URL.Path, "Method is not allowed.", nil)
+			return
+		}
+		s.writeError(w, correlationID, http.StatusGone, "modules.capability_exposure_retired", "modules", parts[2], "Use the module through its native owner.", nil)
+		return
+	case len(parts) > 2:
+		s.writeError(w, correlationID, http.StatusNotFound, "modules.not_found", "modules", ref, "Module installation operation was not found.", nil)
+		return
+	}
+
+	if strings.HasSuffix(ref, "/enable") {
 		installationRef := strings.Trim(strings.TrimSuffix(ref, "/enable"), "/")
 		if r.Method != http.MethodPost {
 			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "modules", r.URL.Path, "Method is not allowed.", nil)
@@ -4114,7 +2956,7 @@ func (s Server) handleModuleInstallation(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if strings.HasSuffix(ref, "/disable") && !strings.Contains(ref, "/capabilities/") {
+	if strings.HasSuffix(ref, "/disable") {
 		installationRef := strings.Trim(strings.TrimSuffix(ref, "/disable"), "/")
 		if r.Method != http.MethodPost {
 			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "modules", r.URL.Path, "Method is not allowed.", nil)
@@ -4147,54 +2989,6 @@ func (s Server) handleModuleInstallation(w http.ResponseWriter, r *http.Request)
 		}
 		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, detail))
 		return
-	}
-
-	if installationRef, capabilityRef, action, ok := parseModuleCapabilityAction(ref); ok {
-		if r.Method != http.MethodPost {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "modules", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "modules", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		switch action {
-		case "expose":
-			var input modules.ExposeModuleCapabilityInput
-			decoder := json.NewDecoder(r.Body)
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-				s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "modules", "body", "Request body is not valid module capability exposure JSON.", err)
-				return
-			}
-			input.InstallationRef = installationRef
-			input.CapabilityRef = capabilityRef
-			result, err := s.services.Modules.ExposeModuleCapability(ctx, req, input)
-			if err != nil {
-				s.writeError(w, correlationID, http.StatusBadRequest, "modules.capability_expose_failed", "modules", capabilityRef, "Could not expose module capability.", err)
-				return
-			}
-			response.WriteJSON(w, http.StatusOK, response.Success(correlationID, result))
-			return
-		case "disable":
-			var input modules.DisableModuleCapabilityInput
-			decoder := json.NewDecoder(r.Body)
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-				s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "modules", "body", "Request body is not valid module capability disable JSON.", err)
-				return
-			}
-			input.InstallationRef = installationRef
-			input.CapabilityRef = capabilityRef
-			result, err := s.services.Modules.DisableModuleCapability(ctx, req, input)
-			if err != nil {
-				s.writeError(w, correlationID, http.StatusBadRequest, "modules.capability_disable_failed", "modules", capabilityRef, "Could not disable module capability.", err)
-				return
-			}
-			response.WriteJSON(w, http.StatusOK, response.Success(correlationID, result))
-			return
-		}
 	}
 
 	if strings.HasSuffix(ref, "/backup-exports") {
@@ -4242,36 +3036,6 @@ func (s Server) handleModuleInstallation(w http.ResponseWriter, r *http.Request)
 			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "modules", r.URL.Path, "Method is not allowed.", nil)
 			return
 		}
-	}
-
-	if strings.HasSuffix(ref, "/providers") {
-		installationRef := strings.Trim(strings.TrimSuffix(ref, "/providers"), "/")
-		if r.Method != http.MethodGet {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "modules", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		providers, err := s.services.Modules.ListInstallationProviders(ctx, installationRef)
-		if err != nil {
-			s.writeLookupError(w, correlationID, "modules", installationRef, "Module installation providers were not found.", err)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, providers))
-		return
-	}
-
-	if strings.HasSuffix(ref, "/capabilities") {
-		installationRef := strings.Trim(strings.TrimSuffix(ref, "/capabilities"), "/")
-		if r.Method != http.MethodGet {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "modules", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		capabilityList, err := s.services.Modules.ListInstallationCapabilities(ctx, installationRef)
-		if err != nil {
-			s.writeLookupError(w, correlationID, "modules", installationRef, "Module installation capabilities were not found.", err)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, capabilityList))
-		return
 	}
 
 	if r.Method != http.MethodGet {
@@ -4335,6 +3099,10 @@ func (s Server) handleWorkersRepairStale(w http.ResponseWriter, r *http.Request)
 	correlationID, ctx := requestMeta(r)
 	if r.Method != http.MethodPost {
 		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "workers", r.URL.Path, "Method is not allowed.", nil)
+		return
+	}
+	if s.services.Protection != nil {
+		s.writeError(w, correlationID, http.StatusGone, "workers.retired", "workers", "repair-stale", "Worker history is read-only.", nil)
 		return
 	}
 	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
@@ -4404,11 +3172,69 @@ func (s Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "workers", "bootstrap", "Could not resolve request context.", err)
 			return
 		}
+		if strings.HasPrefix(workerRef, "worker_instance_") {
+			if legacy, inspectErr := s.services.Workers.InspectWorker(ctx, workerRef); inspectErr == nil {
+				workerRef = legacy.Instance.WorkerKey
+			}
+		}
+		if s.services.Protection != nil && (workerRef == "main.main_backup" || workerRef == "main.cloud_snapshot_upload") {
+			start := s.services.Protection.Package
+			operationName := "maintenance.backup.run"
+			if workerRef == "main.cloud_snapshot_upload" {
+				start = s.services.Protection.Archive
+				operationName = "cloud.snapshot.run"
+			}
+			idemRecord, proceed := s.beginRecoverableIdempotency(w, r, ctx, correlationID, req, operationName, input)
+			if !proceed {
+				return
+			}
+			operation, err := start(ctx, req, maintenance.BackupRunInput{
+				Reason: input.Reason, IdempotencyKey: input.IdempotencyKey, Metadata: input.Metadata,
+			}, false)
+			s.writeProtectionAttempt(w, ctx, correlationID, idemRecord, operation, err)
+			return
+		}
 		idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "worker.run_once", input)
 		if !proceed {
 			return
 		}
-		result, err := s.services.Workers.RunOnce(ctx, req, workerRef, input)
+		var result workers.RunOnceResult
+		resultKind := "worker_run"
+		if workerRef == "main.indexer_text" && s.services.RunTextIndex != nil {
+			resultKind = "text_index_attempt"
+			var config json.RawMessage
+			legacy, lookupErr := s.services.Workers.InspectWorker(ctx, workerRef)
+			switch {
+			case lookupErr != nil && !errors.Is(lookupErr, workers.ErrNotFound):
+				err = lookupErr
+			case lookupErr == nil && (legacy.Instance.Paused || !legacy.Instance.Enabled || legacy.Instance.CurrentRunID != nil):
+				err = fmt.Errorf("%w: text indexing is held or a previous attempt is active", workers.ErrConflict)
+			default:
+				config = legacy.Instance.ConfigJSON
+				result, err = s.services.RunTextIndex(ctx, req, config)
+			}
+		} else if runNotes := s.notesMaintenanceCall(workerRef); runNotes != nil {
+			resultKind = "notes_maintenance"
+			result, err = runNotes(ctx, req)
+		} else if workerRef == "main.object_store_integrity_sample" && s.services.RunIntegrityScan != nil {
+			resultKind = "object_store_scan"
+			result, err = s.services.RunIntegrityScan(ctx, req, input.Metadata)
+		} else if workerRef == "main.job_sweeper" && s.services.RunJobSweep != nil {
+			resultKind = "job_sweep"
+			result, err = s.services.RunJobSweep(ctx, req)
+		} else if workerRef == "main.worker_selfcheck" && s.services.DB != nil {
+			resultKind = "database_selfcheck"
+			started := time.Now().UTC()
+			err = s.services.DB.PingContext(ctx)
+			if err == nil {
+				finished := time.Now().UTC()
+				result.Run = workers.WorkerRun{WorkerRunID: correlationID, WorkerKind: workers.KindSelfcheck,
+					RunStatus: workers.RunStatusSucceeded, TriggerKind: workers.TriggerManual, StartedAt: started,
+					FinishedAt: &finished, ResultSummaryJSON: json.RawMessage(`{"status":"ok"}`), CountersJSON: json.RawMessage(`{"db_checks":1}`)}
+			}
+		} else {
+			result, err = s.services.Workers.RunOnce(ctx, req, workerRef, input)
+		}
 		if err != nil && result.Run.WorkerRunID == "" {
 			status := http.StatusBadRequest
 			if errors.Is(err, workers.ErrConflict) {
@@ -4426,7 +3252,7 @@ func (s Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-		s.completeIdempotency(ctx, idemRecord, "worker_run", result.Run.WorkerRunID, envelope)
+		s.completeIdempotency(ctx, idemRecord, resultKind, result.Run.WorkerRunID, envelope)
 		response.WriteJSON(w, http.StatusOK, envelope)
 		return
 	}
@@ -4467,6 +3293,10 @@ func (s Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			input = normalizedInput
+			if s.services.Protection != nil {
+				s.writeError(w, correlationID, http.StatusGone, "workers.retired", "workers", workerRef, "Worker policy history is read-only.", nil)
+				return
+			}
 			req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
 			if err != nil {
 				s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "workers", workerRef, "Could not resolve request context.", err)
@@ -4683,6 +3513,25 @@ func (s Server) handleMaintenanceBackupRun(w http.ResponseWriter, r *http.Reques
 	if workerInput.Reason == "" {
 		workerInput.Reason = "manual backup request"
 	}
+	notesCapture := input.NotesNight != "" || input.NotesCaptureID != "" || input.NotesSourceSHA != ""
+	if notesCapture && s.services.Protection == nil {
+		s.writeError(w, correlationID, http.StatusConflict, "maintenance.native_protection_required", "maintenance", "backup", "The scheduled Notes package requires native Main protection.", nil)
+		return
+	}
+	if s.services.Protection != nil {
+		input.Reason = workerInput.Reason
+		var requestBody any = workerInput
+		if notesCapture {
+			requestBody = input
+		}
+		idemRecord, proceed := s.beginRecoverableIdempotency(w, r, ctx, correlationID, req, "maintenance.backup.run", requestBody)
+		if !proceed {
+			return
+		}
+		operation, err := s.services.Protection.Package(ctx, req, input, notesCapture)
+		s.writeProtectionAttempt(w, ctx, correlationID, idemRecord, operation, err)
+		return
+	}
 	idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "maintenance.backup.run", workerInput)
 	if !proceed {
 		return
@@ -4830,7 +3679,14 @@ func (s Server) handleMaintenanceObjectStoreScan(w http.ResponseWriter, r *http.
 	if !proceed {
 		return
 	}
-	result, err := s.services.Workers.RunOnce(ctx, req, "main.object_store_integrity_sample", workerInput)
+	var result workers.RunOnceResult
+	resultKind := "worker_run"
+	if s.services.RunIntegrityScan != nil {
+		resultKind = "object_store_scan"
+		result, err = s.services.RunIntegrityScan(ctx, req, workerInput.Metadata)
+	} else {
+		result, err = s.services.Workers.RunOnce(ctx, req, "main.object_store_integrity_sample", workerInput)
+	}
 	if err != nil && result.Run.WorkerRunID == "" {
 		status := http.StatusBadRequest
 		if errors.Is(err, workers.ErrConflict) {
@@ -4845,7 +3701,7 @@ func (s Server) handleMaintenanceObjectStoreScan(w http.ResponseWriter, r *http.
 		return
 	}
 	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-	s.completeIdempotency(ctx, idemRecord, "worker_run", result.Run.WorkerRunID, envelope)
+	s.completeIdempotency(ctx, idemRecord, resultKind, result.Run.WorkerRunID, envelope)
 	response.WriteJSON(w, http.StatusOK, envelope)
 }
 
@@ -4878,35 +3734,12 @@ func objectStoreScanMetadata(input maintenance.ObjectStoreScanInput) (json.RawMe
 }
 
 func (s Server) handlePolicyExplain(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
+	correlationID, _ := requestMeta(r)
 	if r.Method != http.MethodPost {
 		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "policy", r.URL.Path, "Method is not allowed.", nil)
 		return
 	}
-
-	var input policy.DecisionInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "policy", "body", "Request body is not valid policy explanation JSON.", err)
-		return
-	}
-
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "policy", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	explanation, err := s.services.Policy.Explain(ctx, req, input)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "policy.explain_failed", "policy", input.Operation, "Could not explain policy decision.", err)
-		return
-	}
-	if explanation.Decision.ReasonCode == "policy.unsupported_operation" {
-		s.writeError(w, correlationID, http.StatusBadRequest, "policy.unsupported_operation", "policy", input.Operation, "Operation is not a supported policy target.", nil)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, explanation))
+	s.writeError(w, correlationID, http.StatusGone, "policy.discovery_retired", "policy", r.URL.Path, "Use the owning service. Recorded policy decisions remain available.", nil)
 }
 
 func (s Server) handlePolicyDecisions(w http.ResponseWriter, r *http.Request) {
@@ -5104,170 +3937,6 @@ func (s Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, grant))
-}
-
-func (s Server) handleCapabilityCalls(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodPost:
-		s.handleCapabilityCallCreate(w, r)
-	case http.MethodGet:
-		s.handleCapabilityCallList(w, r)
-	default:
-		correlationID := correlation.Normalize(r.Header.Get(correlation.Header))
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "routing", r.URL.Path, "Method is not allowed.", nil)
-	}
-}
-
-func (s Server) handleCapabilityCallCreate(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	var input routing.CapabilityCallInput
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "routing", "body", "Request body is not valid capability call JSON.", err)
-		return
-	}
-	req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "routing", "bootstrap", "Could not resolve request context.", err)
-		return
-	}
-	idemRecord, proceed := s.beginIdempotency(w, r, ctx, correlationID, req, "capability.call", input)
-	if !proceed {
-		return
-	}
-
-	outcome, err := s.services.Routing.Call(ctx, req, input, idemRecord.Key)
-	if err != nil {
-		idemErr := loomerrors.Wrap("capability_call.failed", "routing", input.Target, "Could not call capability.", err)
-		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-		if s.writeProjectRuntimeArchivedError(w, correlationID, "routing", input.Target, err) {
-			return
-		}
-		s.writeError(w, correlationID, http.StatusBadRequest, "capability_call.failed", "routing", input.Target, "Could not call capability.", err)
-		return
-	}
-	if outcome.ApprovalID != "" {
-		if _, err := s.services.Realtime.CreateApprovalNotification(ctx, req, realtime.ApprovalNotificationInput{
-			ApprovalRef:       outcome.ApprovalID,
-			RouteRef:          outcome.Route.RouteID,
-			CapabilityCallRef: outcome.CapabilityCall.CapabilityCallID,
-			PolicyDecisionRef: outcome.PolicyDecisionID,
-			ScopeRef:          pointerValue(outcome.CapabilityCall.ScopeID),
-		}); err != nil {
-			idemErr := loomerrors.Wrap("realtime.approval_notification_failed", "realtime", outcome.ApprovalID, "Capability call required approval but notification creation failed.", err)
-			s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
-			s.writeError(w, correlationID, http.StatusInternalServerError, "realtime.approval_notification_failed", "realtime", outcome.ApprovalID, "Capability call required approval but notification creation failed.", err)
-			return
-		}
-	}
-	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, outcome)
-	s.completeIdempotency(ctx, idemRecord, "capability_call", outcome.CapabilityCall.CapabilityCallID, envelope)
-	response.WriteJSON(w, http.StatusCreated, envelope)
-}
-
-func (s Server) handleCapabilityCallList(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	limit, err := parseLimit(r, 50)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_limit", "routing", "limit", "Limit must be a positive integer.", err)
-		return
-	}
-	query := r.URL.Query()
-	calls, err := s.services.Routing.ListCapabilityCalls(ctx, routing.CapabilityCallFilter{
-		Limit:                 limit,
-		Status:                query.Get("status"),
-		ActorRef:              query.Get("actor"),
-		OriginNodeRef:         query.Get("origin_node"),
-		ScopeRef:              query.Get("scope"),
-		TargetNodeRef:         query.Get("target_node"),
-		ProviderRef:           query.Get("provider"),
-		CapabilityEndpointRef: query.Get("capability"),
-		PolicyDecisionRef:     query.Get("policy_decision"),
-		ApprovalRef:           query.Get("approval"),
-		GrantRef:              query.Get("grant"),
-		JobRef:                query.Get("job"),
-		CorrelationID:         query.Get("correlation"),
-		IdempotencyKey:        query.Get("idempotency_key"),
-	})
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "capability_calls.list_failed", "routing", "capability_calls", "Could not list capability calls.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, calls))
-}
-
-func (s Server) handleCapabilityCall(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodGet {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "routing", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	ref := pathRef(r.URL.Path, "/v1/capability-calls/")
-	if ref == "" {
-		s.writeError(w, correlationID, http.StatusNotFound, "capability_call.ref_required", "routing", "capability_call", "Capability call reference is required.", nil)
-		return
-	}
-	call, err := s.services.Routing.GetCapabilityCall(ctx, ref)
-	if err != nil {
-		s.writeLookupError(w, correlationID, "routing", ref, "Capability call was not found.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, call))
-}
-
-func (s Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodGet {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "routing", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	limit, err := parseLimit(r, 50)
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_limit", "routing", "limit", "Limit must be a positive integer.", err)
-		return
-	}
-	query := r.URL.Query()
-	routes, err := s.services.Routing.ListRoutes(ctx, routing.RouteFilter{
-		Limit:                 limit,
-		Status:                query.Get("status"),
-		ActorRef:              query.Get("actor"),
-		OriginNodeRef:         query.Get("origin_node"),
-		OriginScopeRef:        query.Get("scope"),
-		RuntimeNodeRef:        query.Get("runtime_node"),
-		TargetNodeRef:         query.Get("target_node"),
-		ProviderRef:           query.Get("provider"),
-		CapabilityEndpointRef: query.Get("capability"),
-		PolicyDecisionRef:     query.Get("policy_decision"),
-		ApprovalRef:           query.Get("approval"),
-		GrantRef:              query.Get("grant"),
-		JobRef:                query.Get("job"),
-		CorrelationID:         query.Get("correlation"),
-	})
-	if err != nil {
-		s.writeError(w, correlationID, http.StatusBadRequest, "routes.list_failed", "routing", "routes", "Could not list routes.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, routes))
-}
-
-func (s Server) handleRoute(w http.ResponseWriter, r *http.Request) {
-	correlationID, ctx := requestMeta(r)
-	if r.Method != http.MethodGet {
-		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "routing", r.URL.Path, "Method is not allowed.", nil)
-		return
-	}
-	ref := pathRef(r.URL.Path, "/v1/routes/")
-	if ref == "" {
-		s.writeError(w, correlationID, http.StatusNotFound, "route.ref_required", "routing", "route", "Route reference is required.", nil)
-		return
-	}
-	route, err := s.services.Routing.GetRoute(ctx, ref)
-	if err != nil {
-		s.writeLookupError(w, correlationID, "routing", ref, "Route was not found.", err)
-		return
-	}
-	response.WriteJSON(w, http.StatusOK, response.Success(correlationID, route))
 }
 
 func (s Server) handleCommunicationHealth(w http.ResponseWriter, r *http.Request) {
@@ -6086,111 +4755,23 @@ func (s Server) handleAgentWorkContext(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if workContextRef, toolRef, ok := agentWorkContextToolCallRef(r); ok {
-		if r.Method != http.MethodPost {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "agents", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		var input agents.AgentToolCallInput
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "agents", "body", "Request body is not valid agent tool call JSON.", err)
-			return
-		}
-		input.WorkContextRef = workContextRef
-		input.ToolRef = toolRef
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "agents", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		outcome, err := s.services.Agents.CallTool(ctx, req, input)
-		if errors.Is(err, agents.ErrToolNotAvailable) {
-			s.writeError(w, correlationID, http.StatusNotFound, "agents.tool_not_available", "agents", toolRef, "Tool is not available in this work context.", err)
-			return
-		}
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "agents.tool_call_failed", "agents", toolRef, "Could not call agent-visible tool.", err)
-			return
-		}
-		response.WriteJSON(w, http.StatusCreated, response.Success(correlationID, outcome))
-		return
-	}
-	if workContextRef, ok := agentWorkContextToolsSearchRef(r); ok {
-		if r.Method != http.MethodPost {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "agents", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		var input agents.ToolSearchInput
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "agents", "body", "Request body is not valid agent tool search JSON.", err)
-			return
-		}
-		input.WorkContextRef = workContextRef
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "agents", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		result, err := s.services.Agents.SearchTools(ctx, req, input)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "agents.tool_search_failed", "agents", workContextRef, "Could not search agent-visible tools.", err)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, result))
-		return
-	}
-	if workContextRef, toolRef, ok := agentWorkContextToolInspectRef(r); ok {
-		if r.Method != http.MethodGet {
-			s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "agents", r.URL.Path, "Method is not allowed.", nil)
-			return
-		}
-		query := r.URL.Query()
-		maxSections, err := parseOptionalIntQuery(query, "max_sections")
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_max_sections", "agents", "max_sections", "max_sections must be an integer.", err)
-			return
-		}
-		maxChars, err := parseOptionalIntQuery(query, "max_chars_per_section")
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_max_chars_per_section", "agents", "max_chars_per_section", "max_chars_per_section must be an integer.", err)
-			return
-		}
-		input := agents.ToolInspectInput{
-			WorkContextRef:     workContextRef,
-			ToolRef:            toolRef,
-			Query:              query.Get("query"),
-			UsageSectionLabel:  query.Get("usage_section_label"),
-			MaxSections:        maxSections,
-			MaxCharsPerSection: maxChars,
-		}
-		req, err := requestctx.ResolveBootstrap(ctx, s.services.DB, correlationID)
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusInternalServerError, "request.context_failed", "agents", "bootstrap", "Could not resolve request context.", err)
-			return
-		}
-		result, err := s.services.Agents.InspectTool(ctx, req, input)
-		if errors.Is(err, agents.ErrToolNotAvailable) {
-			s.writeError(w, correlationID, http.StatusNotFound, "agents.tool_not_available", "agents", toolRef, "Tool is not available in this work context.", err)
-			return
-		}
-		if err != nil {
-			s.writeError(w, correlationID, http.StatusBadRequest, "agents.tool_inspect_failed", "agents", toolRef, "Could not inspect agent-visible tool.", err)
-			return
-		}
-		response.WriteJSON(w, http.StatusOK, response.Success(correlationID, result))
+	const prefix = "/v1/agents/work-contexts/"
+	segment := strings.TrimRight(strings.TrimPrefix(r.URL.EscapedPath(), prefix), "/")
+	if strings.Contains(segment, "/") {
+		http.NotFound(w, r)
 		return
 	}
 	if r.Method != http.MethodGet {
 		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "agents", r.URL.Path, "Method is not allowed.", nil)
 		return
 	}
-	ref := pathRef(r.URL.Path, "/v1/agents/work-contexts/")
-	if ref == "" {
+	if segment == "" {
 		s.writeError(w, correlationID, http.StatusNotFound, "agents.work_context_ref_required", "agents", "work_context", "Agent work context reference is required.", nil)
+		return
+	}
+	ref, err := url.PathUnescape(segment)
+	if err != nil {
+		http.NotFound(w, r)
 		return
 	}
 	detail, err := s.services.Agents.GetWorkContext(ctx, ref)
@@ -6815,13 +5396,6 @@ func parseOptionalIntQuery(values url.Values, key string) (int, error) {
 	return value, nil
 }
 
-func pointerValue(value *string) string {
-	if value == nil {
-		return ""
-	}
-	return *value
-}
-
 func realtimeActionRef(path, prefix, action string) (string, bool) {
 	suffix := "/" + action
 	trimmed := strings.TrimSuffix(strings.TrimRight(path, "/"), suffix)
@@ -6829,23 +5403,6 @@ func realtimeActionRef(path, prefix, action string) (string, bool) {
 		return "", false
 	}
 	return pathRef(trimmed, prefix), true
-}
-
-func agentWorkContextToolsSearchRef(r *http.Request) (string, bool) {
-	path := strings.TrimRight(r.URL.EscapedPath(), "/")
-	const prefix = "/v1/agents/work-contexts/"
-	const suffix = "/tools/search"
-	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
-		return "", false
-	}
-	ref := strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
-	if ref == "" || strings.Contains(ref, "/") {
-		return "", false
-	}
-	if decoded, err := url.PathUnescape(ref); err == nil {
-		ref = decoded
-	}
-	return ref, ref != ""
 }
 
 func agentWorkContextWorklogRef(r *http.Request) (string, bool) {
@@ -6863,60 +5420,6 @@ func agentWorkContextWorklogRef(r *http.Request) (string, bool) {
 		ref = decoded
 	}
 	return ref, ref != ""
-}
-
-func agentWorkContextToolCallRef(r *http.Request) (string, string, bool) {
-	path := strings.TrimRight(r.URL.EscapedPath(), "/")
-	const prefix = "/v1/agents/work-contexts/"
-	const marker = "/tools/"
-	const suffix = "/call"
-	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
-		return "", "", false
-	}
-	inner := strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
-	markerIndex := strings.Index(inner, marker)
-	if markerIndex < 0 {
-		return "", "", false
-	}
-	workContextRef := inner[:markerIndex]
-	toolRef := inner[markerIndex+len(marker):]
-	if workContextRef == "" || toolRef == "" || strings.Contains(workContextRef, "/") {
-		return "", "", false
-	}
-	if decoded, err := url.PathUnescape(workContextRef); err == nil {
-		workContextRef = decoded
-	}
-	if decoded, err := url.PathUnescape(toolRef); err == nil {
-		toolRef = decoded
-	}
-	return workContextRef, toolRef, workContextRef != "" && toolRef != ""
-}
-
-func agentWorkContextToolInspectRef(r *http.Request) (string, string, bool) {
-	path := strings.TrimRight(r.URL.EscapedPath(), "/")
-	const prefix = "/v1/agents/work-contexts/"
-	const marker = "/tools/"
-	const suffix = "/inspect"
-	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
-		return "", "", false
-	}
-	inner := strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
-	markerIndex := strings.Index(inner, marker)
-	if markerIndex < 0 {
-		return "", "", false
-	}
-	workContextRef := inner[:markerIndex]
-	toolRef := inner[markerIndex+len(marker):]
-	if workContextRef == "" || toolRef == "" || strings.Contains(workContextRef, "/") {
-		return "", "", false
-	}
-	if decoded, err := url.PathUnescape(workContextRef); err == nil {
-		workContextRef = decoded
-	}
-	if decoded, err := url.PathUnescape(toolRef); err == nil {
-		toolRef = decoded
-	}
-	return workContextRef, toolRef, workContextRef != "" && toolRef != ""
 }
 
 func pathRef(path, prefix string) string {
@@ -6939,25 +5442,6 @@ func splitDropzoneSessionAction(ref string) (string, string) {
 		return sessionID, ""
 	}
 	return sessionID, strings.TrimSpace(parts[1])
-}
-
-func parseModuleCapabilityAction(ref string) (installationRef, capabilityRef, action string, ok bool) {
-	marker := "/capabilities/"
-	idx := strings.Index(ref, marker)
-	if idx < 0 {
-		return "", "", "", false
-	}
-	installationRef = strings.Trim(ref[:idx], "/")
-	rest := strings.Trim(ref[idx+len(marker):], "/")
-	capabilityRef, action, ok = strings.Cut(rest, "/")
-	if !ok {
-		return "", "", "", false
-	}
-	action = strings.Trim(action, "/")
-	if installationRef == "" || capabilityRef == "" || (action != "expose" && action != "disable") || strings.Contains(action, "/") {
-		return "", "", "", false
-	}
-	return installationRef, capabilityRef, action, true
 }
 
 func (s Server) writeLookupError(w http.ResponseWriter, correlationID, domain, target, summary string, err error) {
@@ -7017,111 +5501,4 @@ func (s Server) writeErrorWithIdempotency(w http.ResponseWriter, correlationID, 
 		return
 	}
 	response.WriteJSON(w, status, response.Failure(correlationID, err))
-}
-
-func ServeUnix(ctx context.Context, socketPath string, handler http.Handler, logger *slog.Logger) error {
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
-		return err
-	}
-	if err := removeStaleSocket(socketPath); err != nil {
-		return err
-	}
-
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(socketPath, 0o660); err != nil {
-		_ = listener.Close()
-		return err
-	}
-
-	server := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ConnContext:       unixFileTransportContext,
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		err := server.Serve(listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		errCh <- err
-	}()
-
-	logger.Info("loomd listening",
-		slog.String("component", "httpapi"),
-		slog.String("socket_path", socketPath),
-	)
-
-	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			return err
-		}
-		err := <-errCh
-		_ = os.Remove(socketPath)
-		return err
-	case err := <-errCh:
-		_ = os.Remove(socketPath)
-		return err
-	}
-}
-
-func ServeTCP(ctx context.Context, listenAddr string, handler http.Handler, logger *slog.Logger) error {
-	listener, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		return err
-	}
-
-	server := &http.Server{
-		Handler:           markTCPTransport(handler),
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    16 * 1024,
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		err := server.Serve(listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		errCh <- err
-	}()
-
-	logger.Info("loomd listening",
-		slog.String("component", "httpapi"),
-		slog.String("listen_addr", listener.Addr().String()),
-	)
-
-	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			return err
-		}
-		return <-errCh
-	case err := <-errCh:
-		return err
-	}
-}
-
-func removeStaleSocket(socketPath string) error {
-	info, err := os.Lstat(socketPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSocket == 0 {
-		return &os.PathError{Op: "remove", Path: socketPath, Err: errors.New("existing path is not a Unix socket")}
-	}
-	return os.Remove(socketPath)
 }

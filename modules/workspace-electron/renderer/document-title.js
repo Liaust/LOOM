@@ -15,7 +15,7 @@ class Title extends WidgetType {
   ignoreEvent(){return true;}
   toDOM(){
     const row=document.createElement('div');row.className='inline-title';
-    const input=document.createElement('input');input.className='document-title';input.value=fileTitle(this.path);input.setAttribute('aria-label','File title');input.dataset.tooltip='Rename file on Enter';input.readOnly=!this.canEdit;input.spellcheck=false;
+    const input=document.createElement('input');input.className='document-title';input.value=fileTitle(this.path);input.setAttribute('aria-label','File title');input.dataset.tooltip='Rename file on Enter';input.readOnly=!this.canEdit;input.spellcheck=false;input.autocapitalize='none';input.setAttribute('autocorrect','off');input.enterKeyHint='done';
     let busy=false;input.onkeydown=async event=>{
       event.stopPropagation();
       if(event.key==='Escape'){event.preventDefault();input.value=fileTitle(this.owner.path);input.blur();}

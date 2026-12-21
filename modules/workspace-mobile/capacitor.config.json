@@ -1,0 +1,16 @@
+{
+  "appId": "org.example.loom.ios",
+  "appName": "Loom",
+  "webDir": "dist",
+  "backgroundColor": "#241714",
+  "loggingBehavior": "none",
+  "plugins": {
+    "Keyboard": { "resize": "none", "style": "DARK" }
+  },
+  "ios": {
+    "contentInset": "never",
+    "backgroundColor": "#241714",
+    "preferredContentMode": "mobile",
+    "scrollEnabled": false
+  }
+}

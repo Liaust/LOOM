@@ -8,6 +8,13 @@ const stem=relative=>relative.replace(/\.(md|markdown|mdown|mkdn?)$/i,''),unique
 export class NoteGraph {
   constructor(notes,remote,{online=()=>true,localOnly=false}={}){Object.assign(this,{notes,remote,online,localOnly});this.metadata=new Map();this.epochs=new Map();this.catalogRequests=new Map();}
   invalidate(root){this.epochs.set(root,(this.epochs.get(root)||0)+1);}
+  noteChanged(event){
+    const record=this.notes.byID?.get(event.binding_id)||this.notes.records.get(key(event.root,event.path));
+    // Downloaded Markdown already overlays current text/properties/links below.
+    // Receipt/typing notifications must not refill the whole Main catalogue.
+    if(record&&record.root===event.root&&record.path===event.path&&markdown(record.path)&&!record.directory&&!event.previousPath&&typeof record.text==='string')return false;
+    this.invalidate(event.root);return true;
+  }
   init(){this.notes.db.exec('CREATE TABLE IF NOT EXISTS navigation_cache(key TEXT PRIMARY KEY,record TEXT NOT NULL,at INTEGER NOT NULL,bytes INTEGER NOT NULL)');return this;}
   cached(key){const row=this.notes.db.prepare('SELECT record,at FROM navigation_cache WHERE key=?').get(key);return row?{...JSON.parse(row.record),cached_at:row.at}:null;}
   remember(key,value,prune=true){const raw=JSON.stringify(value),bytes=Buffer.byteLength(raw);if(bytes>1024*1024)return;this.notes.db.prepare('INSERT INTO navigation_cache VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET record=excluded.record,at=excluded.at,bytes=excluded.bytes').run(key,raw,Date.now(),bytes);if(prune)this.prune();}

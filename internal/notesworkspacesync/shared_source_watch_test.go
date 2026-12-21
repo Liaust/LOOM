@@ -2,11 +2,73 @@ package notesworkspacesync
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"loom.local/loom/internal/nodeagent/watchedroots"
 )
+
+func TestSharedSourceWatchVerifiedFileChangeReconnect(t *testing.T) {
+	i, scope, now := inventoryFixture(t)
+	inventoryWrite(t, scope, "before.md", "notes")
+	scope.WatchKey = "notes"
+	store := watchedroots.NewStore(t.TempDir())
+	config := watchedroots.NormalizeRootConfig(watchedroots.RootConfig{RootKey: "notes", Include: []string{"**"}, Watch: watchedroots.WatchConfig{Enabled: true, Backend: watchedroots.WatchBackendAuto, DebounceWindow: "10ms"}})
+	owner, err := watchedroots.StartNativeWatch(t.Context(), store, watchedroots.ValidatedRoot{Config: config, ConfigHash: watchedroots.ConfigHash(config), RootPath: scope.Root, RootReachable: true}, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	runtime := &Runtime{OpenSourceWatch: func(actual InventoryScope, _ func(context.Context, string) error) (SourceWatch, error) {
+		return StartSharedSourceWatch(t.Context(), store.DataDir, actual, func(ctx context.Context, relative string) error {
+			return i.Hint(ctx, scope, relative, time.Now())
+		})
+	}}
+	defer runtime.CloseSourceWatches()
+	scopes := map[string]InventoryScope{"notes": scope}
+	read := func(cursor string) VerifiedFileChangePage {
+		t.Helper()
+		if err := runtime.prepareInventories(t.Context(), i, scopes); err != nil {
+			t.Fatal(err)
+		}
+		page, err := verifiedFileChangePage(t.Context(), inventoryState(t, i, scope), scope, "box", cursor, sharedSourceFeedStamp(store, scope.WatchKey), func(change VerifiedFileChange) (string, bool, error) {
+			fingerprint, err := verifyObservedChange(scope, change)
+			return fingerprint, true, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+	if err := runtime.prepareInventories(t.Context(), i, scopes); err != nil {
+		t.Fatal(err)
+	}
+	inventorySeed(t, i, scope, now, 32)
+	start := read("start")
+	if start.NextCursor == "" || start.Status != "ready" {
+		t.Fatal(start)
+	}
+	if err := os.Rename(filepath.Join(scope.Root, "before.md"), filepath.Join(scope.Root, "after.md")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		page := read(start.NextCursor)
+		seen := map[string]bool{}
+		for _, change := range page.Changes {
+			seen[change.Path] = change.Present
+		}
+		if present, found := seen["before.md"]; len(seen) == 2 && found && !present && seen["after.md"] {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("shared owner did not replay the rename", page)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 func TestSharedSourceWatchUsesOwnerHintsAndSurvivesAcknowledgement(t *testing.T) {
 	i, scope, now := inventoryFixture(t)

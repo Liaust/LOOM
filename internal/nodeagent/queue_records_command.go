@@ -36,21 +36,7 @@ func newQueueRecordsCommand(opts *rootOptions) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		var result any
-		err = s.withRecordAccess(func(s Store) error {
-			if s.queueDB == nil {
-				result = map[string]any{"format": "legacy-json"}
-				return nil
-			}
-			return s.queueDB.View(func(tx *bolt.Tx) error {
-				counts := map[string]int{}
-				for _, c := range recordCollections {
-					counts[c] = recordBucket(tx, c, "rows").Stats().KeyN
-				}
-				result = map[string]any{"format": queueRecordsFormat, "path": s.queueRecordsPath(), "counts": counts, "migration": json.RawMessage(bytes.Clone(tx.Bucket([]byte("meta")).Get([]byte("migration")))), "legacy_fenced": string(tx.Bucket([]byte("meta")).Get([]byte("fenced"))) == "yes"}
-				return nil
-			})
-		})
+		result, err := s.queueRecordsStatus(cmd.Context())
 		if err != nil {
 			return err
 		}

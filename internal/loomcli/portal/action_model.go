@@ -94,22 +94,11 @@ const (
 	PortalExecutorObjectInspect           = "object.inspect"
 	PortalExecutorRecordInspect           = "record.inspect"
 	PortalExecutorScheduleInspect         = "automation.schedule.inspect"
-	PortalExecutorScheduleFireNow         = "automation.schedule.fire_now"
-	PortalExecutorSchedulePause           = "automation.schedule.pause"
-	PortalExecutorScheduleResume          = "automation.schedule.resume"
 	PortalExecutorScheduleFireInspect     = "automation.schedule_fire.inspect"
 	PortalExecutorDirectEndpointInspect   = "automation.direct_event_endpoint.inspect"
 	PortalExecutorDirectEventInspect      = "automation.direct_event.inspect"
 	PortalExecutorDirectEventRawPayload   = "automation.direct_event.raw_payload"
 	PortalExecutorInvocationInspect       = "automation.invocation.inspect"
-	PortalExecutorProviderInspect         = "capability.provider.inspect"
-	PortalExecutorProviderHealth          = "capability.provider.health"
-	PortalExecutorProviderAdInspect       = "capability.provider_advertisement.inspect"
-	PortalExecutorCapabilityInspect       = "capability.inspect"
-	PortalExecutorCapabilityUsageDocs     = "capability.usage_docs"
-	PortalExecutorCapabilityCallInspect   = "capability.call.inspect"
-	PortalExecutorCapabilityCall          = "capability.call"
-	PortalExecutorRuntimeBindingInspect   = "capability.runtime_binding.inspect"
 	PortalExecutorProjectInspect          = "project.inspect"
 	PortalExecutorProjectValidateLocal    = "project.validate_local"
 	PortalExecutorProjectValidateBackend  = "project.validate_backend"
@@ -161,8 +150,6 @@ const (
 	PortalExecutorJobInspect              = "job.inspect"
 	PortalExecutorJobLogsInspect          = "job.logs.inspect"
 	PortalExecutorJobOutputsInspect       = "job.outputs.inspect"
-	PortalExecutorJobRetry                = "job.retry"
-	PortalExecutorJobCancel               = "job.cancel"
 	PortalExecutorJobAttentionAcknowledge = "job.attention.acknowledge"
 	PortalExecutorJobAttentionArchive     = "job.attention.archive"
 	PortalExecutorNodeInspect             = "node.inspect"
@@ -355,22 +342,11 @@ func portalExecutorDependencyDecision(kind string) (ExecutionDependency, bool) {
 		PortalExecutorObjectInspect,
 		PortalExecutorRecordInspect,
 		PortalExecutorScheduleInspect,
-		PortalExecutorScheduleFireNow,
-		PortalExecutorSchedulePause,
-		PortalExecutorScheduleResume,
 		PortalExecutorScheduleFireInspect,
 		PortalExecutorDirectEndpointInspect,
 		PortalExecutorDirectEventInspect,
 		PortalExecutorDirectEventRawPayload,
 		PortalExecutorInvocationInspect,
-		PortalExecutorProviderInspect,
-		PortalExecutorProviderHealth,
-		PortalExecutorProviderAdInspect,
-		PortalExecutorCapabilityInspect,
-		PortalExecutorCapabilityUsageDocs,
-		PortalExecutorCapabilityCallInspect,
-		PortalExecutorCapabilityCall,
-		PortalExecutorRuntimeBindingInspect,
 		PortalExecutorProjectInspect,
 		PortalExecutorProjectValidateBackend,
 		PortalExecutorProjectRegisterBackend,
@@ -417,8 +393,6 @@ func portalExecutorDependencyDecision(kind string) (ExecutionDependency, bool) {
 		PortalExecutorJobInspect,
 		PortalExecutorJobLogsInspect,
 		PortalExecutorJobOutputsInspect,
-		PortalExecutorJobRetry,
-		PortalExecutorJobCancel,
 		PortalExecutorJobAttentionAcknowledge,
 		PortalExecutorJobAttentionArchive,
 		PortalExecutorNodeInspect,
@@ -628,9 +602,6 @@ func stringInSlice(value string, values []string) bool {
 }
 
 func (a PortalAction) RequiresConfirmation() bool {
-	if (a.Executor.Kind == PortalExecutorProjectArchive || a.Executor.Kind == PortalExecutorProjectArchiveRestore) && a.Executor.Payload["physical_archive"] == "true" {
-		return a.InputValues["physical_review"] != ""
-	}
 	if a.Executor.Kind == PortalExecutorProjectArchiveInspect && a.InputValues["physical_recovery"] != "" {
 		return true
 	}

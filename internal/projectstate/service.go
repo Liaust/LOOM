@@ -26,24 +26,54 @@ type systemClock struct{}
 
 func (systemClock) Now() time.Time { return time.Now().UTC() }
 
+// ObserveProjectDevelopment reads current development files after the caller
+// authorizes the project. Reject a registration that moved since that check.
+func (s Service) ObserveProjectDevelopment(ctx context.Context, projectID, authorizedRoot string) (ProjectDevelopmentState, error) {
+	if s.Reader == nil || strings.TrimSpace(s.LocalNode) == "" {
+		return ProjectDevelopmentState{}, ErrInvalidObservationConfiguration
+	}
+	model, err := s.Reader.ReadProjectRepositoryState(ctx, projectID)
+	if err != nil {
+		return ProjectDevelopmentState{}, err
+	}
+	if model.Project.ProjectID != projectID || (model.Project.Status == "archived") != (authorizedRoot == "") {
+		return ProjectDevelopmentState{}, ErrProjectStateUnavailable
+	}
+	if authorizedRoot != "" && model.Source != nil && model.Source.ProjectRoot != authorizedRoot {
+		return ProjectDevelopmentState{}, ErrProjectStateUnavailable
+	}
+	return s.readProjectDevelopment(ctx, model, false), nil
+}
+
+func (s Service) readProjectDevelopment(ctx context.Context, model projects.ProjectRepositoryReadModel, observeGit bool) ProjectDevelopmentState {
+	if model.Source == nil {
+		state := emptyProjectDevelopment(ProjectDevelopmentInput{ProjectID: model.Project.ProjectID})
+		state.Posture = ProjectDevelopmentNotRegistered
+		state.ReasonCode = "project_source_not_registered"
+		return state
+	}
+	inspector := s.ProjectDevelopment
+	if inspector == nil {
+		inspector = FileProjectDevelopmentInspector{}
+	}
+	return inspector.Inspect(ctx, ProjectDevelopmentInput{
+		ProjectRoot:    model.Source.ProjectRoot,
+		ProjectID:      model.Project.ProjectID,
+		OwnerNode:      model.Source.OwnerNode,
+		LocalNode:      strings.TrimSpace(s.LocalNode),
+		Lifecycle:      model.Project.Status,
+		SourceRevision: model.Source.SourceRevision,
+		ObserveGit:     observeGit,
+	})
+}
+
 func (s Service) ObserveProject(ctx context.Context, ref string) (ProjectProjection, error) {
-	projection, _, err := s.observeProject(ctx, ref)
-	return projection, err
-}
-
-// observeProject retains the exact bounded registry snapshot used for observation.
-// The provenance bridge consumes it directly instead of mixing a later reread.
-func (s Service) observeProject(ctx context.Context, ref string) (ProjectProjection, projects.ProjectRepositoryReadModel, error) {
-	return s.observeProjectMode(ctx, ref, true)
-}
-
-func (s Service) observeProjectMode(ctx context.Context, ref string, inspectRepositories bool) (ProjectProjection, projects.ProjectRepositoryReadModel, error) {
 	if s.Reader == nil {
-		return ProjectProjection{}, projects.ProjectRepositoryReadModel{}, fmt.Errorf("%w: reader is required", ErrInvalidObservationConfiguration)
+		return ProjectProjection{}, fmt.Errorf("%w: reader is required", ErrInvalidObservationConfiguration)
 	}
 	localNode := strings.TrimSpace(s.LocalNode)
 	if localNode == "" {
-		return ProjectProjection{}, projects.ProjectRepositoryReadModel{}, fmt.Errorf("%w: local node is required", ErrInvalidObservationConfiguration)
+		return ProjectProjection{}, fmt.Errorf("%w: local node is required", ErrInvalidObservationConfiguration)
 	}
 	clock := s.Clock
 	if clock == nil {
@@ -53,9 +83,9 @@ func (s Service) observeProjectMode(ctx context.Context, ref string, inspectRepo
 	model, err := s.Reader.ReadProjectRepositoryState(ctx, ref)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return ProjectProjection{}, projects.ProjectRepositoryReadModel{}, fmt.Errorf("%w: project not found", ErrProjectStateUnavailable)
+			return ProjectProjection{}, fmt.Errorf("%w: project not found", ErrProjectStateUnavailable)
 		}
-		return ProjectProjection{}, projects.ProjectRepositoryReadModel{}, fmt.Errorf("%w: %v", ErrProjectStateUnavailable, err)
+		return ProjectProjection{}, fmt.Errorf("%w: %v", ErrProjectStateUnavailable, err)
 	}
 	projection := ProjectProjection{
 		SchemaVersion: SchemaVersion,
@@ -73,9 +103,6 @@ func (s Service) observeProjectMode(ctx context.Context, ref string, inspectRepo
 		Members:    []RepositoryProjection{},
 		ObservedAt: now,
 	}
-	projection.Development = emptyProjectDevelopment(ProjectDevelopmentInput{ProjectID: model.Project.ProjectID})
-	projection.Development.Posture = ProjectDevelopmentNotRegistered
-	projection.Development.ReasonCode = "project_source_not_registered"
 	for _, facet := range model.Facets {
 		projection.Facets = append(projection.Facets, FacetProjection{
 			Key:         facet.FacetKey,
@@ -88,11 +115,12 @@ func (s Service) observeProjectMode(ctx context.Context, ref string, inspectRepo
 	}
 	sort.Slice(projection.Facets, func(i, j int) bool { return projection.Facets[i].Key < projection.Facets[j].Key })
 	if model.Source == nil {
+		projection.Development = s.readProjectDevelopment(ctx, model, false)
 		projection.Observation = summarizeObservations(projection.Members)
-		return projection, model, nil
+		return projection, nil
 	}
 	if _, err := repositoryMembershipSource(model.Source); err != nil {
-		return ProjectProjection{}, projects.ProjectRepositoryReadModel{}, err
+		return ProjectProjection{}, err
 	}
 	registeredAt := model.Source.RegisteredAt.UTC()
 	projection.Source = SourceProjection{
@@ -105,19 +133,7 @@ func (s Service) observeProjectMode(ctx context.Context, ref string, inspectRepo
 		SourceRevision:               model.Source.SourceRevision,
 		RegisteredAt:                 &registeredAt,
 	}
-	projectDevelopment := s.ProjectDevelopment
-	if projectDevelopment == nil {
-		projectDevelopment = FileProjectDevelopmentInspector{}
-	}
-	projection.Development = projectDevelopment.Inspect(ctx, ProjectDevelopmentInput{
-		ProjectRoot:    model.Source.ProjectRoot,
-		ProjectID:      model.Project.ProjectID,
-		OwnerNode:      model.Source.OwnerNode,
-		LocalNode:      localNode,
-		Lifecycle:      model.Project.Status,
-		SourceRevision: model.Source.SourceRevision,
-		ObserveGit:     inspectRepositories,
-	})
+	projection.Development = s.readProjectDevelopment(ctx, model, true)
 
 	paths := s.Paths
 	if paths == nil {
@@ -133,7 +149,7 @@ func (s Service) observeProjectMode(ctx context.Context, ref string, inspectRepo
 	}
 	location := RepositoryReadLocation{Source: model.Source}
 	var locationErr error
-	if inspectRepositories && model.Source.OwnerNode == localNode {
+	if model.Source.OwnerNode == localNode {
 		location, locationErr = s.repositoryReadLocation(ctx, model)
 	}
 	members := append([]projects.ProjectRepositoryReadMember(nil), model.Members...)
@@ -159,11 +175,6 @@ func (s Service) observeProjectMode(ctx context.Context, ref string, inspectRepo
 			observedAt := now
 			item.ObservedAt = &observedAt
 			item.Problems = append(item.Problems, Problem{Code: "remote_unavailable", Severity: ProblemSeverityWarning, Summary: "Repository owner node is not observable through the current local backend."})
-			projection.Members = append(projection.Members, item)
-			continue
-		}
-		if !inspectRepositories {
-			item.ReasonCode = "repository_not_sampled"
 			projection.Members = append(projection.Members, item)
 			continue
 		}
@@ -234,11 +245,11 @@ func (s Service) observeProjectMode(ctx context.Context, ref string, inspectRepo
 	}
 	if location.Revalidate != nil {
 		if err := location.Revalidate(ctx); err != nil {
-			return ProjectProjection{}, projects.ProjectRepositoryReadModel{}, fmt.Errorf("%w: archive_source_changed", ErrProjectStateUnavailable)
+			return ProjectProjection{}, fmt.Errorf("%w: archive_source_changed", ErrProjectStateUnavailable)
 		}
 	}
 	projection.Observation = summarizeObservations(projection.Members)
-	return projection, model, nil
+	return projection, nil
 }
 
 func summarizeObservations(members []RepositoryProjection) ObservationSummary {

@@ -1,118 +1,65 @@
 ---
-title: "Installation"
-description: "Understand the manual developer-preview installation path and the configuration a new operator must supply."
-audience: [operator, developer]
-tags: [loom, installation, nix, configuration]
+title: "Build and First Run"
+description: "Check a fresh source build and identify what a configured LOOM workspace needs."
+audience: [user, operator, developer]
+tags: [loom, operations, configuration]
 status: draft
-verified_at: "2026-11-11"
-source_scope: ["go.mod", "flake.nix", "nix/README.md", "internal/loomcli/setup.go", "internal/loomdapp/root.go"]
-related: ["[[Getting Started]]", "[[Configuration]]", "[[Local Development]]", "[[Updating And Rebuilding]]", "[[Main And Mac Operations]]"]
+verified_at: null
+source_scope: ["go.mod", "cmd/loom", "cmd/loomd", "migrations", "modules/workspace-electron/package.json"]
+related: ["[[Getting Started]]", "[[Documentation CLI]]", "[[Health and Recovery]]"]
+aliases: ["Installation"]
 ---
 
-# Installation
+# Build and first run
 
-## Developer Preview, Not A One-Command Appliance
+## Check the source
 
-The public source can be built and inspected without access to the maintainer's
-machines. A functioning deployment still needs an operator to configure storage,
-PostgreSQL, identity, network, credentials and services. Guided CLI installation
-is planned over the existing setup primitives; it is not available as a complete
-download-and-configure wizard today.
-
-The reference service host is x86_64 Linux with NixOS. macOS is used as a
-development/workspace client. The flake exposes additional package/development
-systems, but that does not establish full runtime support on every platform.
-Several optional binary packages are x86_64-linux-only.
-
-## Inspect Or Build The CLI
-
-Use Go matching `go.mod` (currently 1.25.7 or newer):
+Use the Go version specified by [go.mod](../../go.mod) or a compatible newer
+version. From the root of the v0.10.0 source checkout:
 
 ```sh
-go run ./cmd/loom --help
-go run ./cmd/loom docs --docs-dir docs search "configuration"
-go build -o ./bin/loom ./cmd/loom
+go build -mod=readonly ./cmd/loom ./cmd/loomd
+go run ./cmd/loom --version
+go run ./cmd/loomd serve --help
+go run ./cmd/loom --json docs --docs-dir docs status
 ```
 
-These commands do not provision services. `go run` can download Go dependencies
-and the selected Go toolchain. With Nix installed, `nix develop` supplies the
-development shell; it may download its pinned inputs and packages. You do not
-need a VM, remote build executor, or a replica installation just to read or
-change the source.
+These are local build and discovery checks. `serve --help` does not start
+the daemon. The documentation status should show a nonempty corpus and no
+parse, duplicate-name, or link issues. There is no database or account needed
+for these checks. The build command checks both targets without installing them.
 
-## Configure Your Host
-
-Read [nix/README.md](../../nix/README.md). The checked-in `hardware-main` is a
-fully enabled **evaluation example**, not a safe configuration to apply unchanged.
-Its public account IDs, disk labels, keys and addresses are synthetic. Keep your
-actual machine-specific configuration in an operator-owned module outside this
-public source.
-
-Before activation, supply and review:
-
-1. The actual hardware configuration and mounts. Box/archive operations that
-   require atomic moves need the same filesystem. Do not repurpose a disk or
-   existing directory merely because an example uses that path.
-2. Node identity, service users, database configuration and private API access.
-3. Private network peers and client pairing. Public ingress is separate and
-   should remain off until its domain, TLS and routing are configured.
-4. Credential references and protected bootstrap files for selected integrations.
-   OAuth tokens and private keys must not enter the Nix store or Git.
-5. The required source roots, workers and recovery policy. A mounted folder is
-   not automatically indexed, synchronized or backed up.
-6. Optional agent runtime, model/gateway authentication and Mac pairing. None is
-   necessary for source inspection or the core CLI.
-
-The `loom setup` command family provides existing plan/apply/status/doctor and
-workspace setup surfaces. Inspect release-matched help and the printed plan;
-these are not a substitute for supplying the operator's real machine inputs.
-
-## Build The Desktop Client
-
-Use Node.js 24 or newer, npm and the Go toolchain declared in this release:
+To build the Electron renderer and run its tests, use Node.js 24 and npm:
 
 ```sh
 cd modules/workspace-electron
 npm ci
 npm test
-npm start
+npm run build
 ```
 
-Prestart/pretest build the small native filesystem helper. The renderer build
-contains no user files, SSH keys or database. The client forwards a Main Unix
-socket through the operator's existing private SSH identity; it does not expose
-a public listener or authenticate an arbitrary host. Connection variables are
-documented in the client README. Obsidian is not required; retain any old vault
-and plugin state rather than treat this independent client as a migration.
+A successful build does not verify a desktop connection, authorize a mobile
+device, or produce a signed download. A Go development build can report a
+development version rather than the release tag.
 
-Development builds are unsigned and cannot receive native signed updates.
-Signed/notarized packaging needs the operator's own Apple setup. Select an
-update repository explicitly with `LOOM_WORKSPACE_UPDATE_REPOSITORY=owner/repository`;
-this source release promises no ready signed feed. See [[Desktop Workspace]]
-before selecting large offline working sets.
+## Before opening a workspace
 
-## Verify The Installed Context
+Set up the daemon on a host you control with an empty PostgreSQL database,
+the migrations from the same checkout, a new data directory, and a writable
+Box (a configured root for your working files). Use an explicit, private
+connection to the daemon, not a public listener. Configure the client with
+that connection and with access only to the fixture Box. Inspect
+`loomd serve --help` and `loom --help` for the settings available in your
+build; do not copy someone else's host configuration.
 
-On the machine or configured client, inspect:
+The source checks above do not provision a working desktop and server pair.
+Do not point this build at an existing v0.9.0 database or Box. An in-place
+upgrade is not supported by this guide.
 
-```sh
-loom version
-loom status
-loom health
-```
-
-Confirm the node, selected backend, migrations, paths and required services.
-Then test one small actual workflow on data you own. Check source enrollment,
-processing and recovery independently; a green daemon does not prove every
-optional worker or application is configured.
-
-Use the existing update/rollback path described in [[Updating And Rebuilding]].
-Preserve relevant recovery before destructive changes, but do not create a full
-backup transfer or restore drill for every ordinary patch.
-
-## What Is Still Missing
-
-There is no general fresh-machine acceptance claim, automatic hardware wizard,
-cross-platform service installer, or supported prebuilt release bundle yet.
-Installation gaps are useful bug reports: include the intended topology and
-bounded error, without private configuration or credentials.
+Follow the [Mac source instructions](../../modules/workspace-electron/README.md)
+for the native helper and SSH alias, or the [iPhone source instructions](../../modules/workspace-mobile/README.md)
+for the simulator and device pairing. Once your operator has
+configured access, run `loom health --json` on the configured CLI to check
+daemon readiness, then follow [Getting started](../user-guide/getting-started.md).
+Confirm that you can see the intended fixture files before capturing or
+editing anything.

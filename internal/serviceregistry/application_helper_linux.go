@@ -560,66 +560,58 @@ func (h *ApplicationHostSystem) GenerationPublished(g ApplicationGeneration) boo
 }
 
 func (h *ApplicationHostSystem) Observe(ctx context.Context, g ApplicationGeneration) (ApplicationProcessObservation, error) {
-	p := ApplicationProcessObservation{State: "unknown"}
-	raw, e := h.command(ctx, h.Config.Systemctl, "show", g.Owner.Unit(), "--property=ActiveState,MainPID,InvocationID,ControlGroup")
+	unknown := ApplicationProcessObservation{State: "unknown"}
+	unit := g.Owner.Unit()
+	raw, e := h.command(ctx, h.Config.Systemctl, "show", "--all", "--property="+applicationProcessProperties, "--", unit)
 	if e != nil {
+		return unknown, e
+	}
+	p, e := applicationDecodeProcessEvidence(raw, unit)
+	if e != nil || p.State != "active" {
 		return p, e
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		switch k {
-		case "ActiveState":
-			p.State = v
-		case "MainPID":
-			p.PID, _ = strconv.Atoi(v)
-		case "InvocationID":
-			p.InvocationID = v
-		case "ControlGroup":
-			p.ControlGroup = v
-		}
-	}
-	if p.State != "active" || p.PID <= 0 {
-		return p, nil
 	}
 	proc := filepath.Join("/proc", strconv.Itoa(p.PID))
 	p.Executable, e = os.Readlink(filepath.Join(proc, "exe"))
 	if e != nil {
-		return p, applicationError("process.identity")
+		return unknown, applicationError("process.identity")
 	}
 	status, e := os.ReadFile(filepath.Join(proc, "status"))
 	if e != nil {
-		return p, applicationError("process.identity")
+		return unknown, applicationError("process.identity")
 	}
+	uidFound := false
 	for _, line := range strings.Split(string(status), "\n") {
 		if strings.HasPrefix(line, "Uid:") {
 			fields := strings.Fields(line)
 			if len(fields) != 5 {
-				return p, applicationError("process.uid")
+				return unknown, applicationError("process.uid")
 			}
 			uid, e := strconv.ParseUint(fields[2], 10, 32)
 			if e != nil {
-				return p, applicationError("process.uid")
+				return unknown, applicationError("process.uid")
 			}
 			p.UID = uint32(uid)
+			uidFound = true
+			break
 		}
+	}
+	if !uidFound {
+		return unknown, applicationError("process.uid")
 	}
 	cgroup, e := os.ReadFile(filepath.Join(proc, "cgroup"))
 	if e != nil || !strings.Contains(string(cgroup), "0::"+p.ControlGroup+"\n") {
-		return p, applicationError("process.cgroup")
+		return unknown, applicationError("process.cgroup")
 	}
 	// Only the generation marker is selected; other environment bytes are never
 	// returned, persisted, logged or used as credential input.
 	f, e := os.Open(filepath.Join(proc, "environ"))
 	if e != nil {
-		return p, applicationError("process.generation")
+		return unknown, applicationError("process.generation")
 	}
 	environment, e := io.ReadAll(io.LimitReader(f, 128*1024))
 	f.Close()
 	if e != nil {
-		return p, applicationError("process.generation")
+		return unknown, applicationError("process.generation")
 	}
 	for _, item := range bytes.Split(environment, []byte{0}) {
 		if bytes.HasPrefix(item, []byte("LOOM_APPLICATION_GENERATION=")) {
@@ -798,8 +790,8 @@ func RestoreApplicationHelper(configPath string, fixture bool) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
-	observations, err := runtime.RestoreCommitted(ctx)
-	if writeErr := json.NewEncoder(os.Stdout).Encode(observations); writeErr != nil {
+	observations, summary, err := runtime.restoreCommitted(ctx)
+	if writeErr := writeApplicationBootOutput(os.Stdout, os.Stderr, observations, summary); writeErr != nil {
 		return writeErr
 	}
 	return err

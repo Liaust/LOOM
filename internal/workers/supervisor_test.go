@@ -44,13 +44,13 @@ func TestNewSupervisorDefaultsPollInterval(t *testing.T) {
 	}
 }
 
-func TestSupervisorSchedulerTickKeyUsesExactDurableDeadline(t *testing.T) {
+func TestSupervisorQueueTickKeyUsesExactDurableDeadline(t *testing.T) {
 	due := time.Unix(120, 123456789).UTC()
-	worker := WorkerInstance{WorkerInstanceID: "scheduler", WorkerKind: KindAutomationScheduler, NextRunAfter: &due}
+	worker := WorkerInstance{WorkerInstanceID: "queue", WorkerKind: KindKnowledgeIndexer, NextRunAfter: &due}
 	policy := TickPolicy{Mode: TickModeInterval, IntervalSeconds: 60}
 	first := supervisorTickIdempotencyKey(worker, policy, due)
 	if replay := supervisorTickIdempotencyKey(worker, policy, due.Add(time.Hour)); replay != first {
-		t.Fatalf("same scheduler deadline changed key: %q != %q", first, replay)
+		t.Fatalf("same queue deadline changed key: %q != %q", first, replay)
 	}
 	for _, delay := range []time.Duration{time.Nanosecond, 2 * time.Second, 20 * time.Second} {
 		next := due.Add(delay)
@@ -61,91 +61,13 @@ func TestSupervisorSchedulerTickKeyUsesExactDurableDeadline(t *testing.T) {
 	}
 }
 
-func TestSupervisorSchedulerWakeDeadline(t *testing.T) {
-	now := time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
-	idle := now.Add(time.Minute)
-	base := WorkerInstance{
-		WorkerKind: KindAutomationScheduler, Locality: LocalityMainOwned,
-		LifecycleStatus: LifecycleActive, Enabled: true,
-		TickPolicyJSON: json.RawMessage(`{"mode":"interval","interval_seconds":60}`),
-		ConfigJSON:     json.RawMessage(`{}`), NextRunAfter: &idle,
-	}
-	for _, tc := range []struct {
-		name   string
-		change func(*WorkerInstance)
-		wait   time.Duration
-		skip   bool
-	}{
-		{"discover earlier schedule", func(*WorkerInstance) {}, 0, false},
-		{"failure delay", func(w *WorkerInstance) { w.ConsecutiveFails = 1 }, 0, true},
-		{"explicit backoff", func(w *WorkerInstance) { at := now.Add(10 * time.Second); w.BackoffUntil = &at }, 10 * time.Second, false},
-		{"already earlier deadline", func(w *WorkerInstance) { w.NextRunAfter = &now }, 0, true},
-		{"no initial deadline", func(w *WorkerInstance) { w.NextRunAfter = nil }, 0, false},
-		{"manual", func(w *WorkerInstance) { w.TickPolicyJSON = json.RawMessage(`{"mode":"manual"}`) }, 0, true},
-		{"daily", func(w *WorkerInstance) {
-			w.TickPolicyJSON = json.RawMessage(`{"mode":"daily_local","local_time":"03:15","timezone":"UTC"}`)
-		}, 0, true},
-		{"disabled", func(w *WorkerInstance) { w.Enabled = false }, 0, true},
-		{"paused", func(w *WorkerInstance) { w.Paused = true }, 0, true},
-		{"retired", func(w *WorkerInstance) { w.LifecycleStatus = LifecycleRetired }, 0, true},
-		{"active run no overlap", func(w *WorkerInstance) { id := "running"; w.CurrentRunID = &id }, 0, true},
-		{"other kind", func(w *WorkerInstance) { w.WorkerKind = KindAutomationDispatcher }, 0, true},
-		{"other locality", func(w *WorkerInstance) { w.Locality = "node_local" }, 0, true},
-		{"invalid policy", func(w *WorkerInstance) { w.TickPolicyJSON = json.RawMessage(`{`) }, 0, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			worker := base
-			tc.change(&worker)
-			next := schedulerWakeDeadline(worker, now, &now)
-			if tc.skip {
-				if next != nil {
-					t.Fatalf("wake changed a protected deadline: %v", next)
-				}
-				return
-			}
-			if next == nil || !next.Equal(now.Add(tc.wait)) {
-				t.Fatalf("wake deadline = %v, want %v", next, now.Add(tc.wait))
-			}
-		})
-	}
-	worker := base
-	worker.LastSuccessAt = &now
-	future := now.Add(time.Nanosecond)
-	if next := schedulerWakeDeadline(worker, now, &future); next == nil || !next.Equal(future) {
-		t.Fatalf("future actual deadline was delayed: %v", next)
-	}
-	if next := schedulerWakeDeadline(worker, now, nil); next != nil {
-		t.Fatalf("missing proposal changed deadline: %v", next)
-	}
-}
-
-func TestSupervisorSchedulerWakeHintAndReconnect(t *testing.T) {
-	wakes := NewQueueWakes()
-	wakes.SignalLocal(KindAutomationScheduler)
-	select {
-	case <-wakes.channel("control"):
-	default:
-		t.Fatal("scheduler hint did not wake background lane")
-	}
-	if len(wakes.jobs) != 0 || len(wakes.notes) != 0 {
-		t.Fatal("scheduler hint woke unrelated lanes")
-	}
-	if !wakes.take("control")[KindAutomationScheduler] {
-		t.Fatal("scheduler kind was lost")
-	}
-	wakes.catchUp()
-	if !wakes.take("control")["*"] {
-		t.Fatal("reconnect did not request scheduler rediscovery")
-	}
-}
-
 func TestQueueWakeEligibilityProtectsPoliciesAndFailures(t *testing.T) {
 	now := time.Now().UTC()
 	future := now.Add(time.Minute)
-	base := WorkerInstance{WorkerKind: KindJobRunner, Locality: LocalityMainOwned,
+	base := WorkerInstance{WorkerKind: KindKnowledgeIndexer, Locality: LocalityMainOwned,
 		LifecycleStatus: LifecycleActive, Enabled: true, NextRunAfter: &future,
 		TickPolicyJSON: json.RawMessage(`{"mode":"interval","interval_seconds":60}`)}
-	for _, kind := range []string{KindJobRunner, KindKnowledgeIndexer, KindKnowledgeHeavy, KindAutomationDispatcher} {
+	for _, kind := range []string{KindKnowledgeIndexer, KindKnowledgeHeavy} {
 		instance := base
 		instance.WorkerKind = kind
 		if !queueWakeEligible(instance, now) {
@@ -165,6 +87,7 @@ func TestQueueWakeEligibilityProtectsPoliciesAndFailures(t *testing.T) {
 		func(w *WorkerInstance) { w.ConsecutiveFails = 1 },
 		func(w *WorkerInstance) { w.LifecycleStatus = LifecycleRetired },
 		func(w *WorkerInstance) { w.WorkerKind = KindMainBackup },
+		func(w *WorkerInstance) { w.WorkerKind = KindApplicationBuilder },
 		func(w *WorkerInstance) { w.TickPolicyJSON = json.RawMessage(`{"mode":"manual"}`) },
 		func(w *WorkerInstance) {
 			w.TickPolicyJSON = json.RawMessage(`{"mode":"daily_local","local_time":"03:00","timezone":"UTC"}`)
@@ -175,5 +98,47 @@ func TestQueueWakeEligibilityProtectsPoliciesAndFailures(t *testing.T) {
 		if queueWakeEligible(instance, now) {
 			t.Fatalf("wake bypassed protection: %+v", instance)
 		}
+	}
+}
+
+func TestQueueWakesTakeAbsorbsKicksForAlreadyPendingHints(t *testing.T) {
+	wakes := NewQueueWakes()
+	wakes.SignalLocal(KindJobSweeper)
+	select {
+	case <-wakes.channel("control"):
+	default:
+		t.Fatal("job sweeper hint did not wake control")
+	}
+
+	// Producers can run after the lane receives a kick but before it takes
+	// the pending kinds. Both these hints belong to that take.
+	wakes.SignalLocal(KindPolicyExpiry)
+	wakes.catchUp()
+	pending := wakes.take("control")
+	if !pending[KindJobSweeper] || !pending[KindPolicyExpiry] || !pending["*"] {
+		t.Fatalf("coalesced hints lost: %v", pending)
+	}
+	select {
+	case <-wakes.channel("control"):
+		t.Fatal("coalesced hints left an empty kick")
+	default:
+	}
+	select {
+	case <-wakes.channel("knowledge"):
+		if !wakes.take("knowledge")["*"] {
+			t.Fatal("control take consumed the knowledge catch-up")
+		}
+	default:
+		t.Fatal("knowledge catch-up was lost")
+	}
+
+	wakes.SignalLocal(KindPolicyExpiry)
+	select {
+	case <-wakes.channel("control"):
+		if !wakes.take("control")[KindPolicyExpiry] {
+			t.Fatal("late policy expiry hint was lost")
+		}
+	default:
+		t.Fatal("late policy expiry hint had no kick")
 	}
 }

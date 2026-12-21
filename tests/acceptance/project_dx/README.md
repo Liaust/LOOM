@@ -1,10 +1,5 @@
 # Focused G2a acceptance
 
-> Historical experimental harness, not a contributor prerequisite or the current
-> development policy. The referenced private planning records are not part of
-> this public baseline. Prefer focused package checks and direct use of the
-> system; do not reconstruct an agent environment to make an ordinary patch.
-
 This fixture checks the source behavior selected in the committed
 `.project/features/developer-experience-acceptance/g2a_cold_agent_plan.md`.
 It is a prerequisite for four cold-agent observations, not a claim that a Go

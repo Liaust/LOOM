@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"loom.local/loom/internal/maintenance"
+	"loom.local/loom/internal/migrations"
 )
 
 const (
@@ -121,13 +122,27 @@ type ReleaseState struct {
 }
 
 type MigrationPlan struct {
-	Status              string `json:"status"`
-	CurrentVersion      int64  `json:"current_version"`
-	ActiveLatestVersion int64  `json:"active_latest_version"`
-	TargetLatestVersion int64  `json:"target_latest_version"`
-	Pending             int64  `json:"pending"`
-	WillApply           bool   `json:"will_apply"`
-	Error               string `json:"error,omitempty"`
+	Status              string             `json:"status"`
+	CurrentVersion      int64              `json:"current_version"`
+	ActiveLatestVersion int64              `json:"active_latest_version"`
+	TargetLatestVersion int64              `json:"target_latest_version"`
+	Pending             int64              `json:"pending"`
+	WillApply           bool               `json:"will_apply"`
+	Error               string             `json:"error,omitempty"`
+	Evidence            *MigrationEvidence `json:"evidence,omitempty" yaml:"evidence,omitempty"`
+}
+
+// MigrationEvidence describes release files. It cannot attest to the SQL
+// previously executed by the database or the contents of a built package.
+type MigrationEvidence struct {
+	RecordedVersionsMatched bool                         `json:"recorded_versions_matched,omitempty" yaml:"recorded_versions_matched,omitempty"`
+	CurrentVersionKnown     bool                         `json:"current_version_known" yaml:"current_version_known"`
+	ActiveInventoryComplete bool                         `json:"active_inventory_complete" yaml:"active_inventory_complete"`
+	PendingCountKnown       bool                         `json:"pending_count_known" yaml:"pending_count_known"`
+	AppliedHistory          string                       `json:"applied_history" yaml:"applied_history"`
+	StagedDigest            string                       `json:"staged_digest,omitempty" yaml:"staged_digest,omitempty"`
+	StagedFiles             []migrations.SQLFileIdentity `json:"staged_files,omitempty" yaml:"staged_files,omitempty"`
+	activeFiles             []migrations.SQLFileIdentity
 }
 
 type NixPlan struct {
@@ -258,22 +273,27 @@ type BackupVerificationInput struct {
 
 type BackupVerifier func(context.Context, BackupVerificationInput) (maintenance.BackupVerification, error)
 
+// MigrationLedgerReader matches the live recorded history to the supplied
+// ordered active inventory using the runtime's configured database connection.
+type MigrationLedgerReader func(context.Context, []migrations.SQLFileIdentity) (int64, error)
+
 type ApplyInput struct {
-	Spec               UpdateSpec
-	Runtime            RuntimeIdentity
-	Yes                bool
-	DryRun             bool
-	AllowNonProduction bool
-	SkipBackup         bool
-	SkipRebuild        bool
-	SkipHealthCheck    bool
-	BackupPath         string
-	BackupRef          string
-	BackupVerifier     BackupVerifier
-	MaintenancePolicy  MaintenancePausePolicy
-	Maintenance        MaintenanceCoordinator
-	Now                func() time.Time
-	Runner             CommandRunner
+	Spec                UpdateSpec
+	Runtime             RuntimeIdentity
+	Yes                 bool
+	DryRun              bool
+	AllowNonProduction  bool
+	SkipBackup          bool
+	SkipRebuild         bool
+	SkipHealthCheck     bool
+	BackupPath          string
+	BackupRef           string
+	BackupVerifier      BackupVerifier
+	ReadMigrationLedger MigrationLedgerReader
+	MaintenancePolicy   MaintenancePausePolicy
+	Maintenance         MaintenanceCoordinator
+	Now                 func() time.Time
+	Runner              CommandRunner
 }
 
 type ApplyResult struct {

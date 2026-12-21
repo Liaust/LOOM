@@ -57,7 +57,14 @@ test('custom category drilldown preserves existing filters, typed values and sav
  const f=fixture(t,{mode:'categories',restore:{groupBy:'rank',filters:{history:false,category:'concepts'}},items:[note('Notes/A.md',{kind:'concept',rank:0}),note('Notes/B.md',{kind:'concept',rank:'0'}),note('Notes/C.md',{kind:'concept'}),note('Notes/D.md',{kind:'person',rank:0})]});await f.view.ready;
  const rows=f.view.dom.querySelectorAll('.category-row');assert.equal(rows.length,3);const zero=rows.find(row=>row.children[0].textContent==='0');zero.onclick();
  assert.equal(f.view.mode,'table');assert.deepEqual(f.view.filters,{history:false,category:'concepts',property:'rank',propertyMissing:false,propertyValue:0});assert.equal(f.view.dom.querySelectorAll('.knowledge-note').length,1);assert.equal(f.view.snapshot().groupBy,'rank');
- const clear=f.view.dom.querySelectorAll('button').find(b=>b.getAttribute('aria-label')?.startsWith('Clear filter:'));await clear.onclick(event());assert.deepEqual(f.view.filters,{history:false,category:'concepts'});
+ const clear=f.view.dom.querySelectorAll('button').find(b=>b.getAttribute('aria-label')?.startsWith('Clear filter: rank:'));await clear.onclick(event());assert.deepEqual(f.view.filters,{history:false,category:'concepts'});
+});
+test('empty restored categories expose matched versus loaded counts and can be reset',async t=>{
+ const f=fixture(t,{restore:{filters:{category:'people'}},items:[note('Notes/A.md'),note('Notes/B.md')]});await f.view.ready;
+ const text=n=>[n.textContent,...n.children.map(text)].join(' ');
+ assert.match(text(f.view.dom.querySelector('.knowledge-summary')),/0 matching files of 2 loaded/);
+ const clear=f.view.dom.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Clear filter: Category: people');assert.ok(clear);await clear.onclick(event());
+ assert.equal(f.view.dom.querySelectorAll('.knowledge-note').length,2);assert.equal(f.view.filters.category,undefined);
 });
 test('empty cached first paint does not reset a restored table page',async t=>{
  const f=fixture(t,{items:Array.from({length:230},(_,i)=>note(`Notes/${i}.md`)),restore:{page:2}});assert.equal(f.view.page,2);await f.view.ready;assert.equal(f.view.page,2);assert.equal(f.view.dom.querySelectorAll('.knowledge-note').length,30);

@@ -1,6 +1,6 @@
 """Pinned Hermes baseline plus required patched remote contracts; synthetic peers only.
 
-Run with the pinned Hermes Python environment and HERMES_NATIVE_SOURCE. Missing/wrong dependencies
+Run with the interpreter in dependency_lock.json. Missing/wrong dependencies
 are errors, never skips. Expected failures describe upstream/remote-absent
 behavior only. Every corresponding remote-mode assertion is a required pass. The --fixture-driver process
 below is a tiny synthetic MCP peer, not a Cua implementation.
@@ -88,10 +88,8 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--fixture-driver"]:
     fixture_driver(sys.argv[2:])
     raise SystemExit(0)
 
-LOCK = json.loads((REPO / "nix/locks/mac-computer-use.json").read_text())
-if not os.environ.get("HERMES_NATIVE_SOURCE"):
-    raise RuntimeError("Set HERMES_NATIVE_SOURCE to the pinned Hermes source before running native tests")
-SOURCE = Path(os.environ["HERMES_NATIVE_SOURCE"])
+LOCK = json.loads((REPO / ".project/features/main-mac-agent-computer-use/dependency_lock.json").read_text())
+SOURCE = Path(os.environ.get("HERMES_NATIVE_SOURCE", LOCK["hermes"]["source_path"]))
 REMOTE_MODE = os.environ.get("LOOM_NATIVE_TEST_MODE") == "remote"
 IMMUTABLE_SOURCE = SOURCE
 for relative, digest in LOCK["hermes"]["file_sha256"].items():
@@ -101,7 +99,7 @@ for name, version in LOCK["hermes"]["dependencies"].items():
     try:
         observed = importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError as exc:
-        raise RuntimeError(f"Required {name} missing; use the pinned Hermes Python environment") from exc
+        raise RuntimeError(f"Required {name} missing; use {LOCK['hermes']['interpreter']}") from exc
     if observed != version:
         raise RuntimeError(f"Pinned environment mismatch: {name}={observed}, expected {version}")
 

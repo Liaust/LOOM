@@ -15,6 +15,7 @@ func TestProjectScaffoldCandidatePackageSources(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			writeLegacyScaffoldPackages(t, source.ProjectRoot, "scripts/hello_world")
 			original := filepath.Join(source.ProjectRoot, "scripts", "hello_world")
 			if err := os.Rename(original, filepath.Join(source.ProjectRoot, "scripts", "user_package")); err != nil {
 				t.Fatal(err)
@@ -43,6 +44,7 @@ func TestProjectScaffoldCandidatePackageSources(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			writeLegacyScaffoldPackages(t, candidate.ProjectRoot, "scripts/hello_world")
 			loaded, err := LoadProject(candidate.ProjectRoot)
 			if err != nil {
 				t.Fatal(err)
@@ -105,6 +107,7 @@ func TestProjectScaffoldCandidateOriginalPackagePathEscape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeLegacyScaffoldPackages(t, source.ProjectRoot, "scripts/hello_world")
 	path := filepath.Join(source.ProjectRoot, "scripts/hello_world/loom.script.yaml")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -140,10 +143,12 @@ func TestProjectScaffoldCandidateWorkflowReferencesExistingScript(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeLegacyScaffoldPackages(t, source.ProjectRoot, "scripts/hello_world")
 	candidate, err := ScaffoldProject(ScaffoldOptions{Name: "Cross Root", OwnerNode: "main", Facets: []string{"workflows"}, Directory: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeLegacyScaffoldPackages(t, candidate.ProjectRoot, "workflows/example_workflow")
 	manifest := filepath.Join(candidate.ProjectRoot, "workflows/example_workflow/loom.workflow.yaml")
 	raw, err := os.ReadFile(manifest)
 	if err != nil {
@@ -177,6 +182,7 @@ func TestProjectScaffoldCandidateExistingWorkflowReferencesNewScript(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeLegacyScaffoldPackages(t, source.ProjectRoot, "workflows/example_workflow")
 	manifest := filepath.Join(source.ProjectRoot, "workflows/example_workflow/loom.workflow.yaml")
 	raw, err := os.ReadFile(manifest)
 	if err != nil {
@@ -190,6 +196,7 @@ func TestProjectScaffoldCandidateExistingWorkflowReferencesNewScript(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeLegacyScaffoldPackages(t, candidate.ProjectRoot, "scripts/hello_world")
 	loaded, err := LoadProject(candidate.ProjectRoot)
 	if err != nil {
 		t.Fatal(err)
@@ -228,6 +235,7 @@ func TestProjectScaffoldCandidatePackageCollision(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			writeLegacyScaffoldPackages(t, candidate.ProjectRoot, "scripts/hello_world")
 			loaded, err := LoadProject(candidate.ProjectRoot)
 			if err != nil {
 				t.Fatal(err)

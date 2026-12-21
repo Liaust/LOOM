@@ -154,11 +154,15 @@ func (r ObjectStoreIntegrityRuntime) RunOnce(ctx context.Context, run workers.Ru
 	if r.Now != nil {
 		now = r.Now().UTC()
 	}
+	workerRunID := run.Run.WorkerRunID
+	if run.Instance.WorkerInstanceID == "" {
+		workerRunID = ""
+	}
 
 	operation, err := r.Maintenance.CreateOperation(ctx, maintenance.CreateOperationInput{
 		OperationKey:     "object_store_integrity:" + run.Run.WorkerRunID,
 		WorkerInstanceID: run.Instance.WorkerInstanceID,
-		WorkerRunID:      run.Run.WorkerRunID,
+		WorkerRunID:      workerRunID,
 		OperationKind:    maintenance.OperationKindObjectStoreSampleScan,
 		Status:           maintenance.OperationRunning,
 		SubjectKind:      "object_store",
@@ -176,7 +180,7 @@ func (r ObjectStoreIntegrityRuntime) RunOnce(ctx context.Context, run workers.Ru
 		runCtx, cancel = context.WithTimeout(ctx, time.Duration(config.MaxRuntimeMS)*time.Millisecond)
 		defer cancel()
 	}
-	summary, scanErr := r.scan(runCtx, run, operation, config, targetBlobRef, now)
+	summary, scanErr := r.scan(runCtx, operation, config, targetBlobRef, now)
 	if scanErr != nil {
 		errorJSON := errorObject("object_store_integrity.failed", scanErr, filepath.Clean(r.ObjectStoreRoot))
 		_, _ = r.Maintenance.CompleteOperation(ctx, maintenance.CompleteOperationInput{
@@ -290,7 +294,7 @@ func (r ObjectStoreIntegrityRuntime) parseConfig(raw json.RawMessage) (objectSto
 	return config, nil
 }
 
-func (r ObjectStoreIntegrityRuntime) scan(ctx context.Context, run workers.RunContext, operation maintenance.Operation, config objectStoreIntegrityConfig, targetBlobRef string, now time.Time) (objectStoreScanSummary, error) {
+func (r ObjectStoreIntegrityRuntime) scan(ctx context.Context, operation maintenance.Operation, config objectStoreIntegrityConfig, targetBlobRef string, now time.Time) (objectStoreScanSummary, error) {
 	candidates, err := r.loadCandidates(ctx, config, targetBlobRef)
 	if err != nil {
 		return objectStoreScanSummary{}, err
@@ -323,7 +327,7 @@ func (r ObjectStoreIntegrityRuntime) scan(ctx context.Context, run workers.RunCo
 			if err := r.markBlobStatus(ctx, candidate.BlobID, "missing"); err != nil {
 				return objectStoreScanSummary{}, err
 			}
-			if err := r.openBlobFinding(ctx, operation, run.Run.WorkerRunID, candidate, check); err != nil {
+			if err := r.openBlobFinding(ctx, operation, candidate, check); err != nil {
 				return objectStoreScanSummary{}, err
 			}
 			summary.Missing++
@@ -332,7 +336,7 @@ func (r ObjectStoreIntegrityRuntime) scan(ctx context.Context, run workers.RunCo
 			if err := r.markBlobStatus(ctx, candidate.BlobID, "corrupt"); err != nil {
 				return objectStoreScanSummary{}, err
 			}
-			if err := r.openBlobFinding(ctx, operation, run.Run.WorkerRunID, candidate, check); err != nil {
+			if err := r.openBlobFinding(ctx, operation, candidate, check); err != nil {
 				return objectStoreScanSummary{}, err
 			}
 			summary.Corrupt++
@@ -532,7 +536,11 @@ func (r ObjectStoreIntegrityRuntime) markBlobStatus(ctx context.Context, blobID,
 	return err
 }
 
-func (r ObjectStoreIntegrityRuntime) openBlobFinding(ctx context.Context, operation maintenance.Operation, workerRunID string, candidate objectStoreBlobCandidate, check objectStoreBlobCheck) error {
+func (r ObjectStoreIntegrityRuntime) openBlobFinding(ctx context.Context, operation maintenance.Operation, candidate objectStoreBlobCandidate, check objectStoreBlobCheck) error {
+	workerRunID := ""
+	if operation.WorkerRunID != nil {
+		workerRunID = *operation.WorkerRunID
+	}
 	details := mustWorkerJSON(map[string]any{
 		"schema_version":            "object_store_integrity.finding.v0.2",
 		"maintenance_operation_id":  operation.MaintenanceOperationID,
@@ -585,6 +593,9 @@ func (r ObjectStoreIntegrityRuntime) resolveBlobFindings(ctx context.Context, op
 }
 
 func objectStoreBlobFindingKey(workerInstanceID, kind, blobID string) string {
+	if workerInstanceID == "" {
+		workerInstanceID = "object_store_integrity"
+	}
 	return workerInstanceID + ":" + kind + ":blob:" + blobID
 }
 

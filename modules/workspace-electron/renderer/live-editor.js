@@ -11,7 +11,7 @@ import { frontmatter } from './frontmatter.js';
 import {titleExtension} from './document-title.js';
 import {syntaxTheme,languageSupport} from './syntax-themes.js';
 import {autocompletion} from '@codemirror/autocomplete';
-import {noteCompletionSource} from './note-completions.js';
+import {noteCompletionSource,completionAppearance} from './note-completions.js';
 import {search,searchKeymap,openSearchPanel} from '@codemirror/search';
 import {languages} from '@codemirror/language-data';
 import {richMarkdown} from './rich-markdown.js';
@@ -80,10 +80,10 @@ function wrapSelection(view, marker) {
 }
 
 export class LiveEditor {
-  constructor({ text, path, editable, sourceMode = false, selection, onChange, onSave, follow, asset, releaseAsset=()=>{},attachmentLinked=()=>{},attach,existingAttachment,external,form,icon, notice=()=>{},rename=()=>{},theme='one-dark',suggest=async()=>({items:[]}),openTag=()=>{} }) {
+  constructor({ text, path, editable, sourceMode = false, selection, onChange, onSave, follow, asset, assetURLAllowed=url=>url?.startsWith('loom-file://'), releaseAsset=()=>{},attachmentLinked=()=>{},attach,existingAttachment,external,form,icon, notice=()=>{},rename=()=>{},theme='one-dark',suggest=async()=>({items:[]}),openTag=()=>{} }) {
     this.format = new Compartment(); this.access = new Compartment();this.language=new Compartment();this.theme=new Compartment();this.themeID=theme; this.assets = new Map();
     this.follow = follow; this.assetLoader = asset;this.icon=icon;this.notice=notice;this.rename=rename;this.suggest=suggest;this.openTag=openTag;this.editable=editable;this.id=Math.random().toString(36).slice(2);
-    Object.assign(this,{releaseAsset,attachmentLinked,attach,existingAttachment,external,form});this.assetEvents=new EventTarget();this.imports=new Map();
+    Object.assign(this,{assetURLAllowed,releaseAsset,attachmentLinked,attach,existingAttachment,external,form});this.assetEvents=new EventTarget();this.imports=new Map();
     this.view = new EditorView({ state: EditorState.create({ doc: text, extensions: [
       EditorView.cspNonce.of(__LOOM_EDITOR_NONCE__),
       EditorState.lineSeparator.of(text.includes('\r\n')?'\r\n':'\n'),
@@ -147,9 +147,9 @@ export class LiveEditor {
     const rich = isMarkdown(path) && !sourceMode;
     const attributes = [EditorView.editorAttributes.of({ class: `live-editor ${rich ? 'markdown-editor' : 'technical-editor'}`, 'data-language': editorLanguage(path) }),
       EditorView.contentAttributes.of({ 'aria-label': rich ? 'Markdown editor' : 'Source editor' })];
-    const presentation = rich ? [markdown({ extensions: [GFM],codeLanguages:languages }), EditorView.lineWrapping, propertiesExtension(this),richMarkdown(this),attachmentEmbeds(this),liveMarkdown(this),autocompletion({override:[noteCompletionSource(this)],icons:false,activateOnTypingDelay:150}),
+    const presentation = rich ? [markdown({ extensions: [GFM],codeLanguages:languages }), EditorView.lineWrapping, propertiesExtension(this),richMarkdown(this),attachmentEmbeds(this),liveMarkdown(this),autocompletion({...completionAppearance,override:[noteCompletionSource(this)],icons:false,activateOnTypingDelay:150}),
       Prec.high(keymap.of([...markdownKeymap, { key: 'Mod-b', run: view => wrapSelection(view, '**') }, { key: 'Mod-i', run: view => wrapSelection(view, '*') }]))] : [lineNumbers(), ...(isMarkdown(path) ? [markdown({ extensions: [GFM] })] : [])];
-    return [...attributes,titleExtension(this,path), ...presentation,...(!rich?[autocompletion()]:[])];
+    return [...attributes,titleExtension(this,path), ...presentation,...(!rich?[autocompletion(completionAppearance)]:[])];
   }
   configure(path, editable, sourceMode) {
     if (this.path !== path || this.sourceMode !== sourceMode || this.editable !== editable) {

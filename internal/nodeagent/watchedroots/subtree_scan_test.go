@@ -67,7 +67,7 @@ func TestSubtreeBudgetRetainsCursorWithoutRootRescan(t *testing.T) {
 	if err := store.AddDirtyHint("notes", DirtyHint{RelativePath: "new", HintKind: DirtyHintSubtree}); err != nil {
 		t.Fatal(err)
 	}
-	var after string
+	var steps int64
 	complete := false
 	for i := 0; i < 5; i++ {
 		result, err := Reconcile(t.Context(), store, ScanRequest{Mode: ScanModeAuto, Root: root})
@@ -78,10 +78,10 @@ func TestSubtreeBudgetRetainsCursorWithoutRootRescan(t *testing.T) {
 			t.Fatal("scoped budget became a full-root repair", result)
 		}
 		if scan, ok := result.Checkpoint.SubtreeScans["new"]; ok {
-			if scan.After == after {
-				t.Fatal("subtree restarted same prefix", scan)
+			if result.Persistence["scan_progress_steps"] <= steps || result.Counts.Files > 1 {
+				t.Fatal("indexed subtree restarted or exceeded its source budget", scan)
 			}
-			after = scan.After
+			steps = result.Persistence["scan_progress_steps"]
 		} else {
 			complete = true
 			break

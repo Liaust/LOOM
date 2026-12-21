@@ -1,19 +1,16 @@
 schema_version: loom.ai_skill_catalogue.v1
 pack: ai-loom-pack
-version: 0.6.4
+version: 0.8.0
 roles:
   - project-agent
   - morathustra
   - mina
-  - archivist
   - loom-runtime-agent
   - loom-developer
 visibility_classes:
   - shared_core
   - shared_development
   - morathustra_operations
-  - archivist_operations
-  - shared_provenance
 safety_classes:
   - inspect
   - plan
@@ -23,19 +20,21 @@ invariants:
   - id: external-not-runtime
     rule: Native harness deployment or use of a skill never creates a LOOM actor, access session, work context, or authorization grant.
   - id: project-local-baseline
-    rule: Project agents follow root AGENTS.md, project-wide .project context and .loom declarations; preserve relevant legacy guidance without making it a compulsory preamble.
+    rule: Project agents follow root AGENTS.md, relevant project-wide .project context and any .loom declarations. Ordinary folders and filing need no registration or status change. Preserve legacy guidance for retained records.
   - id: source-before-view
     rule: Agents edit canonical sources and never mutate generated loom-storage views.
   - id: authority-is-external
     rule: Skills provide instructions and never grant execution authority.
   - id: native-harness-owns-lifecycle
-    rule: Each worktree has one native lifecycle owner. Codex owns its sessions and worktrees; Hermes owns its agent sessions and routines. ORCA is retired. LOOM owns worker/service policy.
-  - id: proton-owns-values
-    rule: Credential values stay in approved stores or protected bootstrap settings. Project contracts store references, including supported pass:// bindings, never secret values.
+    rule: Each worktree has one native lifecycle owner. Codex owns its sessions and worktrees; Hermes owns its sessions and routines; OpenClaw owns its sessions and goals. Herdr observes them without a required launch step. ORCA is retired.
+  - id: native-connections-and-execution
+    rule: Use the selected profile's native skills and CLI, MCP and SSH connections. A connection declaration is not a grant. Programs, service managers and native timers own execution without mandatory LOOM capabilities, jobs or Provenance routing.
+  - id: shared-boards-and-task-capture
+    rule: MINA, Tyler, Codex and OpenClaw specialists use one shared Boards space for Personal and Company work. The runtime profile supplies attribution. Keep standing capture and existing Basecamp tasks under their current account rules. Use exact IDs to continue or link a shared task, and avoid mirroring or bulk import.
+  - id: credentials-stay-private
+    rule: Enrolled profiles use LOOM Access read-only and LOOM Managed for shared agent secrets. Existing approved logins and Proton Pass bindings are preserved. Existing OpenBao grants still apply. Project contracts hold references, never secret values.
   - id: no-secret-retention
-    rule: Secrets never enter Git, .loom files, LOOM Notes, Basecamp, handoffs, logs, or agent memory.
-  - id: provenance-is-sole-semantic-ledger
-    rule: Archivist workspace files hold instructions and bounded evidence only; qualified semantic state remains in LOOM Provenance.
+    rule: Secrets never enter Git, .loom files, Notes, Knowledge, Basecamp, prompts, handoffs, logs, or agent memory.
   - id: morathustra-single-soul
     rule: The retained Morathustra/Hermes template uses its historical .hermes/SOUL.md; its existence does not activate that retired Main runtime or pass its identity to workers.
   - id: mina-single-soul
@@ -43,72 +42,82 @@ invariants:
   - id: hermes-skills-have-separate-owners
     rule: Native Hermes-created skills live in .hermes/skills; workspace .agents/skills and skills/installed remain separately owned external sources. Preserve live skills and memory; never duplicate names, template-sync learned state or treat tool availability as authority.
   - id: conversation-is-not-semantic-truth
-    rule: Hermes supplies conversational continuity; LOOM Provenance remains the qualified semantic ledger and sources remain authoritative.
-  - id: archivist-is-manual-only
-    rule: Archivist uses supported read-only Objects and Notes retrieval, keeps control actions on LOOM provenance, project, and worker surfaces, and never creates recurring execution or a parallel lifecycle registry.
+    rule: Hermes supplies conversational continuity. Source artifacts remain authoritative.
 skills:
   - name: search-loom-knowledge
-    version: 0.1.0
+    version: 0.2.1
     status: candidate
     visibility: shared_core
     intended_roles: [project-agent, morathustra, mina, loom-developer]
     positive_triggers:
+      - Look up maintained facts and relationships through direct SQL in the dedicated Knowledge database.
       - Discover unknown source locations, cross-collection material, or indexed PDF/image extraction.
-      - Retrieve relevant qualified decisions, history, or semantic repository context.
-      - Distinguish Notes sources, Objects custody, and Provenance lifecycle state.
+      - Find previous decisions and their evidence in the owning project sources.
+      - Distinguish current Notes sources, published versions and retained Objects custody.
     negative_triggers:
       - Find or read a known file, code symbol, or literal text with ordinary filesystem tools.
+      - Turn saving or filing a note into mandatory curation or resume paused processing.
       - Research how a LOOM command is documented.
-      - Register or reconcile claims, or run an Archivist worker.
     safety_class: inspect
     references: [references/exact-citations.md, references/selective-enrichment.md]
-    overlaps: [search-loom-docs, use-loom-provenance]
+    overlaps: [search-loom-docs]
     evaluation: {scenarios: 0, status: not-run}
     history:
+      - {version: 0.2.1, status: candidate, change: "Keep board tasks and Basecamp commitments with their current owners."}
+      - {version: 0.2.0, status: candidate, change: "Route current Notes help and retain historical processing evidence without admission commands."}
       - {version: 0.1.0, status: candidate, change: Repair actual MINA search routing and exact citation discovery without adding worker authority.}
   - name: search-loom-docs
-    version: 0.1.0
+    version: 0.3.0
     status: candidate
     visibility: shared_core
-    intended_roles: [project-agent, morathustra, mina, loom-developer]
+    intended_roles: [project-agent, morathustra, mina, loom-runtime-agent, loom-developer]
     positive_triggers:
       - Find the authoritative LOOM documentation for a command or workflow.
       - Determine whether described LOOM behavior is current, deferred, or historical.
+      - Find how to file a Box Inbox capture without duplicating an existing task.
+      - Find how to use shared Boards, continue a task by ID, or hand work to another agent.
     negative_triggers:
       - Read a known file or run a known supported command.
-      - Perform a project lifecycle mutation.
+      - Perform an action that requires the operation owner or a production decision.
       - Diagnose a live multi-node incident.
     safety_class: inspect
-    references: [references/docs-workflow.md]
+    references: [references/docs-workflow.md, references/shared-boards.md]
     overlaps: [manage-loom-projects, investigate-loom-incidents]
     evaluation: {scenarios: 0, status: not-run}
     history:
+      - {version: 0.3.0, status: candidate, change: "Lead with everyday commands; distinguish Box captures from shared board tasks."}
+      - {version: 0.2.1, status: candidate, change: "Distribute the shared Boards guide through the common skill directory."}
+      - {version: 0.2.0, status: candidate, change: "Document v2.2 help and Personal discovery alongside the Basecamp writer boundary."}
       - {version: 0.1.0, status: candidate, change: Initial complete candidate authored for cold-context evaluation.}
   - name: manage-loom-projects
-    version: 0.2.0
+    version: 0.3.1
     status: candidate
     visibility: shared_core
     intended_roles: [project-agent, morathustra, mina, loom-developer]
     positive_triggers:
-      - Scaffold, validate, plan, register, activate, diagnose, archive, or hand off a LOOM project.
-      - Manage project contracts and facets within one project lifecycle.
+      - Work in an ordinary project folder or find its native application owner.
+      - Find the native owner for a project service or schedule.
+      - File a managed original in Files or interpret a saved recovery record.
     negative_triggers:
+      - Make routine folder creation, edits or filing depend on registration, lifecycle changes or generic execution.
       - Operate Box storage outside a project.
       - Create or manage a native coding-harness worktree or task session.
     safety_class: safe-run
-    references: [references/project-commands.md, references/project-lifecycle.md, references/managed-applications.md, references/managed-application-recipes.md]
+    references: [references/project-commands.md, references/project-lifecycle.md, references/notes-pipeline.md, references/project-schedules.md, references/managed-applications.md, references/managed-application-recipes.md]
     overlaps: [search-loom-docs, orchestrate-loom-work]
     evaluation: {scenarios: 0, status: not-run}
     history:
+      - {version: 0.3.1, status: candidate, change: "Route shared handoffs to Boards while preserving existing Basecamp destinations."}
+      - {version: 0.3.0, status: candidate, change: "Use native folders and service owners with clearly scoped retained project evidence."}
       - {version: 0.1.0, status: candidate, change: Initial complete candidate authored for cold-context evaluation.}
       - {version: 0.2.0, status: candidate, change: Native Codex lifecycle ownership and current Main agent scheduling; retained Hermes guidance is historical.}
   - name: operate-loom-storage
-    version: 0.1.0
+    version: 0.2.0
     status: candidate
     visibility: morathustra_operations
     intended_roles: [morathustra, mina]
     positive_triggers:
-      - Inspect or operate Box, Lane, Dropzone, storage, backup, or cloud workflows.
+      - Inspect or operate Box, Lane, storage, backup, or cloud workflows.
       - Verify custody and safe-view differences before deleting source data.
     negative_triggers:
       - Rebuild a node or inspect service health only.
@@ -118,14 +127,15 @@ skills:
     overlaps: [operate-loom-nodes, investigate-loom-incidents]
     evaluation: {scenarios: 0, status: not-run}
     history:
+      - {version: 0.2.0, status: candidate, change: "Lead with supported Files and backup reads, with exact saved recovery and deletion gates."}
       - {version: 0.1.0, status: candidate, change: Initial complete candidate authored for cold-context evaluation.}
   - name: operate-loom-nodes
-    version: 0.1.0
+    version: 0.2.0
     status: candidate
     visibility: morathustra_operations
     intended_roles: [morathustra, mina]
     positive_triggers:
-      - Inspect nodes, network, services, jobs, workers, capabilities, or runtime health.
+      - Inspect node reachability, retained service or job evidence, and native workload ownership.
       - Plan a bounded node operation while respecting rebuild and production gates.
     negative_triggers:
       - Manage a single project contract.
@@ -135,9 +145,10 @@ skills:
     overlaps: [operate-loom-storage, investigate-loom-incidents]
     evaluation: {scenarios: 0, status: not-run}
     history:
+      - {version: 0.2.0, status: candidate, change: "Use v2.2 health, node and Activity reads before retained job evidence."}
       - {version: 0.1.0, status: candidate, change: Initial complete candidate authored for cold-context evaluation.}
   - name: investigate-loom-incidents
-    version: 0.1.0
+    version: 0.3.0
     status: candidate
     visibility: morathustra_operations
     intended_roles: [morathustra, mina]
@@ -152,35 +163,61 @@ skills:
     overlaps: [operate-loom-storage, operate-loom-nodes, orchestrate-loom-work]
     evaluation: {scenarios: 0, status: not-run}
     history:
+      - {version: 0.3.0, status: candidate, change: "Use supported incident history and keep retained receipts tied to known IDs."}
+      - {version: 0.2.0, status: candidate, change: Prefer focused service evidence and verify the affected operation.}
       - {version: 0.1.0, status: candidate, change: Initial complete candidate authored for cold-context evaluation.}
   - name: orchestrate-loom-work
-    version: 0.3.0
+    version: 0.5.1
     status: candidate
     visibility: morathustra_operations
     intended_roles: [morathustra, mina]
     positive_triggers:
-      - Inventory cross-project work, map dependencies, route tasks, and prepare narrow handoffs.
+      - Find canonical task state, map dependencies and prepare narrow handoffs.
+      - Continue shared board work or prepare a handoff for another agent.
       - Decide whether work belongs with a project agent or the LOOM repository developer.
+      - Follow an authorized specialist through its native OpenClaw session or goal.
     negative_triggers:
       - Perform an ordinary edit in a known project without a coordination need.
       - Replace the running harness's native chat or worktree lifecycle with a LOOM registry.
+      - Move standing capture, mirror Basecamp tasks or bypass Company account rules.
     safety_class: plan
     references: [references/routing.md]
     overlaps: [manage-loom-projects, investigate-loom-incidents]
     evaluation: {scenarios: 0, status: not-run}
     history:
+      - {version: 0.5.1, status: candidate, change: "Route shared work and handoffs for all agents to the existing board task."}
+      - {version: 0.5.0, status: candidate, change: "Discover authorised Personal pilot work and keep ordinary capture in Basecamp."}
+      - {version: 0.4.0, status: candidate, change: Distinguish read-only progress briefings from authorized follow-through.}
       - {version: 0.3.0, status: candidate, change: Identity-neutral current-task coordination and native Codex/optional ORCA ownership; remove obsolete harness and forced-delegation rules.}
       - {version: 0.2.0, status: candidate, change: Route Hermes conversational context and single-SOUL boundaries without passing private identity to project workers.}
       - {version: 0.1.0, status: candidate, change: Initial complete candidate authored for cold-context evaluation.}
+  - name: use-loom-1password
+    version: 0.1.0
+    status: candidate
+    visibility: shared_core
+    intended_roles: [project-agent, morathustra, mina, loom-runtime-agent, loom-developer]
+    positive_triggers:
+      - Find, create, use or rotate a credential in an enabled 1Password profile.
+      - Hand off a login or request a change without copying a password.
+    negative_triggers:
+      - Use an already signed-in tool, or a specific existing OpenBao or Proton binding.
+      - Access personal vaults, change grants or enable browser sign-in.
+    safety_class: sensitive
+    references: [references/issued-keys.md]
+    overlaps: [use-proton-pass, manage-loom-projects]
+    evaluation: {scenarios: 0, status: not-run}
+    history:
+      - {version: 0.1.0, status: candidate, change: Shared vault conventions for native op.}
   - name: use-proton-pass
     version: 0.1.0
     status: candidate
     visibility: shared_core
     intended_roles: [project-agent, morathustra, mina, loom-developer]
     positive_triggers:
-      - Use an approved Proton Pass credential for a bounded non-interactive command.
+      - Use an existing approved Proton Pass credential for a bounded non-interactive command.
       - Record or inspect a non-secret ID-based pass:// credential reference.
     negative_triggers:
+      - Store a new LOOM secret or work around a missing OpenBao grant.
       - Print a secret value for an interactive agent tool.
       - Create, rotate, delete, or broaden credential authority without approval.
     safety_class: sensitive
@@ -189,22 +226,3 @@ skills:
     evaluation: {scenarios: 0, status: not-run}
     history:
       - {version: 0.1.0, status: candidate, change: Initial complete candidate authored for cold-context evaluation.}
-  - name: use-loom-provenance
-    version: 0.3.0
-    status: candidate
-    visibility: shared_provenance
-    intended_roles: [project-agent, morathustra, mina, archivist, loom-runtime-agent, loom-developer]
-    positive_triggers:
-      - Find qualified current semantic state, a repository implied by user context, or an unresolved provenance case.
-      - Capture a durable source-backed decision, preference, correction or outcome as a pending candidate; inspect related evidence or conflicts.
-    negative_triggers:
-      - Retrieve source wording from Notes or inspect only technical object, project, node, storage, or credential state.
-      - Run the Archivist, enable a schedule, access a database directly, or bypass the supported provenance lifecycle service.
-    safety_class: sensitive
-    references: [references/retrieval-routing.md, references/registration.md, references/reconciliation.md]
-    overlaps: [search-loom-docs, manage-loom-projects, orchestrate-loom-work]
-    evaluation: {scenarios: 0, status: not-run}
-    history:
-      - {version: 0.1.0, status: candidate, change: Initial manual-only Archivist retrieval and reconciliation guidance.}
-      - {version: 0.2.0, status: candidate, change: Shared Main retrieval and pending capture; worker controls stay in Archivist protocols.}
-      - {version: 0.3.0, status: candidate, change: Normal candidate registration CLI and effective review reads with selective source-backed capture and explicit Main-ledger routing.}

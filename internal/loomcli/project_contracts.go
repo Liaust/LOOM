@@ -28,345 +28,10 @@ import (
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/projectwatch"
 	"loom.local/loom/internal/response"
-	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/storagearchive"
 )
 
 func addProjectContractCommands(cmd *cobra.Command, opts *options) {
-	scaffoldOpts := projectcontracts.ScaffoldOptions{}
-	var scaffoldFacets string
-	var scaffoldBackend bool
-	var scaffoldRegister bool
-	scaffoldCmd := &cobra.Command{
-		Use:   "scaffold <name>",
-		Short: "Scaffold a local LOOM project folder without registering it",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			input := scaffoldOpts
-			input.Name = args[0]
-			if cmd.Name() == "create" {
-				input.Mode = projectcontracts.ScaffoldModeDeclaration
-				input.Preset = ""
-			}
-			if scaffoldRegister && !scaffoldBackend {
-				return fmt.Errorf("--register requires --backend")
-			}
-			if strings.TrimSpace(scaffoldFacets) != "" {
-				input.Facets = splitScaffoldFacets(scaffoldFacets)
-			}
-			if scaffoldBackend {
-				if !cmd.Flags().Changed("directory") {
-					input.Directory = ""
-					input.DirectorySource = ""
-				} else {
-					input.DirectorySource = projectcontracts.ScaffoldDirectoryExplicit
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				commandCtx, err := resolveCommandContext(opts)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", "client", "Could not connect to LOOM backend.", err))
-				}
-				envelope, err := commandCtx.Client.ScaffoldProject(ctx, commandCtx.CorrelationID, input)
-				if err != nil {
-					if envelope.Data.SourceState == "source_created" {
-						if opts.jsonOutput {
-							_ = json.NewEncoder(cmd.OutOrStdout()).Encode(envelope.Data)
-						} else {
-							projectcontracts.RenderScaffold(cmd.OutOrStdout(), envelope.Data, false)
-						}
-					}
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("project.scaffold_failed", "projects", input.Name, "Could not scaffold project through backend.", err))
-				}
-				envelope.Data.ExecutionLocation = "configured_backend"
-				var registration *projects.RegisterProjectContractResult
-				if scaffoldRegister && !input.DryRun && input.Mode != projectcontracts.ScaffoldModeDeclaration {
-					registerEnvelope, err := commandCtx.Client.RegisterProjectContractFromBackend(ctx, commandCtx.CorrelationID, projects.RegisterProjectContractFromBackendInput{
-						ProjectRef:  envelope.Data.Slug,
-						ProjectRoot: envelope.Data.ProjectRoot,
-					})
-					if err != nil {
-						// Creation already completed. Preserve that result before reporting the
-						// separate registration failure; a retry must not imply no files exist.
-						if opts.jsonOutput {
-							_ = json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
-								Scaffold          projectcontracts.ScaffoldResult `json:"scaffold"`
-								RegistrationState string                          `json:"registration_state"`
-							}{envelope.Data, "failed"})
-						} else {
-							projectcontracts.RenderScaffold(cmd.OutOrStdout(), envelope.Data, false)
-						}
-						return renderError(cmd, opts, correlationID, loomerrors.Wrap("project.register_failed", "projects", firstNonEmptyCLI(envelope.Data.Slug, input.Name), "Project was scaffolded, but backend registration failed.", err))
-					}
-					registration = &registerEnvelope.Data
-				}
-				if opts.jsonOutput {
-					if registration != nil {
-						if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
-							Scaffold     projectcontracts.ScaffoldResult        `json:"scaffold"`
-							Registration projects.RegisterProjectContractResult `json:"registration"`
-						}{
-							Scaffold:     envelope.Data,
-							Registration: *registration,
-						}); encodeErr != nil {
-							return encodeErr
-						}
-						return nil
-					}
-					if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(envelope.Data); encodeErr != nil {
-						return encodeErr
-					}
-				} else {
-					projectcontracts.RenderScaffold(cmd.OutOrStdout(), envelope.Data, input.DryRun)
-					if registration != nil {
-						fmt.Fprintln(cmd.OutOrStdout())
-						renderProjectRegistrationResult(cmd, *registration)
-					} else if scaffoldRegister && input.DryRun {
-						fmt.Fprintln(cmd.OutOrStdout(), "\nRegistration: skipped (dry run)")
-					}
-					fmt.Fprintf(cmd.OutOrStdout(), "\nBackend: %s\n", firstNonEmptyCLI(commandCtx.Config.MainURL, commandCtx.Config.SocketPath))
-					renderResponseMeta(cmd, opts, envelope.Meta)
-				}
-				return nil
-			}
-			if cmd.Flags().Changed("directory") {
-				input.DirectorySource = projectcontracts.ScaffoldDirectoryExplicit
-			} else {
-				var err error
-				input, err = applyBoxDefaultScaffoldDirectory(opts, input)
-				if err != nil {
-					if !opts.jsonOutput {
-						fmt.Fprintln(cmd.ErrOrStderr(), err.Error())
-					}
-					return err
-				}
-			}
-			result, err := projectcontracts.ScaffoldProject(input)
-			result.ExecutionLocation = "caller_local"
-			if err != nil {
-				if opts.jsonOutput && result.ProjectRoot != "" {
-					_ = json.NewEncoder(cmd.OutOrStdout()).Encode(result)
-				}
-				return err
-			}
-			if opts.jsonOutput {
-				if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(result); encodeErr != nil {
-					return encodeErr
-				}
-			} else if result.ProjectRoot != "" {
-				projectcontracts.RenderScaffold(cmd.OutOrStdout(), result, input.DryRun)
-			}
-			return err
-		},
-	}
-	scaffoldCmd.Flags().StringVar(&scaffoldOpts.Slug, "slug", "", "project slug")
-	scaffoldCmd.Flags().StringVar(&scaffoldOpts.OwnerNode, "owner-node", "", "owner node key")
-	scaffoldCmd.Flags().StringVar(&scaffoldOpts.Preset, "preset", projectcontracts.PresetMinimal, "scaffold preset")
-	scaffoldCmd.Flags().StringVar(&scaffoldFacets, "facets", "", "comma-separated project facets")
-	scaffoldCmd.Flags().StringVar(&scaffoldOpts.Directory, "directory", "", "parent directory for the project folder; defaults to LOOM Box Projects")
-	scaffoldCmd.Flags().BoolVar(&scaffoldOpts.Force, "force", false, "overwrite generated scaffold files")
-	scaffoldCmd.Flags().BoolVar(&scaffoldOpts.DryRun, "dry-run", false, "print planned files without writing")
-	scaffoldCmd.Flags().BoolVar(&scaffoldBackend, "backend", false, "ask the configured LOOM backend to scaffold on its filesystem")
-	scaffoldCmd.Flags().BoolVar(&scaffoldRegister, "register", false, "after backend scaffold succeeds, register the generated contract from the backend filesystem")
-
-	scaffoldCleanupOpts := projectcontracts.ScaffoldCleanupOptions{}
-	scaffoldCleanupCmd := &cobra.Command{
-		Use:   "cleanup <project-root-or-slug>",
-		Short: "Remove untouched generated scaffold examples from a project",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			root, err := resolveProjectFacetRoot(ctx, opts, correlationID, args[0])
-			if err != nil {
-				return err
-			}
-			input := scaffoldCleanupOpts
-			input.ProjectRoot = root
-			result, err := projectcontracts.CleanupScaffoldExamples(input)
-			if opts.jsonOutput {
-				if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(result); encodeErr != nil {
-					return encodeErr
-				}
-			} else {
-				projectcontracts.RenderScaffoldCleanup(cmd.OutOrStdout(), result)
-			}
-			return err
-		},
-	}
-	scaffoldCleanupCmd.Flags().BoolVar(&scaffoldCleanupOpts.DryRun, "dry-run", false, "print cleanup plan without deleting generated example packages")
-	scaffoldCmd.AddCommand(scaffoldCleanupCmd)
-	cmd.AddCommand(scaffoldCmd)
-	// Preserve the old explicit registry-only operation under a distinct name.
-	// Normal create now owns the ordinary-files constructor.
-	for _, child := range cmd.Commands() {
-		if child.Name() == "create" {
-			child.Use = "create-scope <name>"
-		}
-	}
-	createCmd := &cobra.Command{Use: "create <name>", Short: "Create a minimal project with ordinary notes and repos folders", Args: cobra.ExactArgs(1), RunE: scaffoldCmd.RunE}
-	createCmd.Flags().StringVar(&scaffoldOpts.Slug, "slug", "", "project slug")
-	createCmd.Flags().StringVar(&scaffoldOpts.OwnerNode, "owner-node", "", "declared owner node key; does not select the execution filesystem")
-	createCmd.Flags().StringVar(&scaffoldOpts.Directory, "directory", "", "parent directory; defaults to LOOM Box Projects")
-	createCmd.Flags().BoolVar(&scaffoldOpts.DryRun, "dry-run", false, "show planned files without writing")
-	createCmd.Flags().BoolVar(&scaffoldBackend, "backend", false, "create on the configured backend filesystem")
-	createCmd.Flags().BoolVar(&scaffoldRegister, "register", false, "compatibility flag; backend creation already registers the project identity")
-	cmd.AddCommand(createCmd)
-
-	facetCmd := &cobra.Command{
-		Use:   "facet",
-		Short: "Manage local project facets",
-	}
-	facetAddOpts := projectcontracts.AddProjectFacetsOptions{}
-	var facetAddBackend bool
-	var facetAddNoRegister bool
-	facetAddCmd := &cobra.Command{
-		Use:   "add <project-root-or-slug> <facet> [facet...]",
-		Short: "Add missing facet contracts and folders to an existing project",
-		Args:  cobra.MinimumNArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if facetAddBackend {
-				commandCtx, err := resolveCommandContext(opts)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, err)
-				}
-				input := facetAddOpts
-				if filepath.IsAbs(strings.TrimSpace(args[0])) {
-					input.ProjectRoot = args[0]
-				} else {
-					input.ProjectRef = args[0]
-				}
-				input.Facets = args[1:]
-				envelope, err := commandCtx.Client.AddProjectFacets(ctx, commandCtx.CorrelationID, input)
-				if err != nil {
-					return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("project.facet_add_failed", "projects", args[0], "Could not add project facets through backend.", err))
-				}
-				var registration *projects.RegisterProjectContractResult
-				if !input.DryRun && !facetAddNoRegister {
-					registerEnvelope, err := commandCtx.Client.RegisterProjectContractFromBackend(ctx, commandCtx.CorrelationID, projects.RegisterProjectContractFromBackendInput{
-						ProjectRef:  firstNonEmptyCLI(envelope.Data.Slug, input.ProjectRef),
-						ProjectRoot: envelope.Data.ProjectRoot,
-					})
-					if err != nil {
-						return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("project.register_failed", "projects", firstNonEmptyCLI(envelope.Data.Slug, input.ProjectRef, args[0]), "Project facets were added, but backend registration failed.", err))
-					}
-					registration = &registerEnvelope.Data
-				}
-				if opts.jsonOutput {
-					if registration != nil {
-						return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
-							Facets       projectcontracts.AddProjectFacetsResult `json:"facets"`
-							Registration projects.RegisterProjectContractResult  `json:"registration"`
-						}{
-							Facets:       envelope.Data,
-							Registration: *registration,
-						})
-					}
-					return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope.Data)
-				}
-				projectcontracts.RenderAddProjectFacets(cmd.OutOrStdout(), envelope.Data)
-				if registration != nil {
-					fmt.Fprintln(cmd.OutOrStdout())
-					renderProjectRegistrationResult(cmd, *registration)
-				} else if !input.DryRun && facetAddNoRegister {
-					fmt.Fprintln(cmd.OutOrStdout(), "\nRegistration: skipped (--no-register)")
-				}
-				fmt.Fprintf(cmd.OutOrStdout(), "\nBackend: %s\n", firstNonEmptyCLI(commandCtx.Config.MainURL, commandCtx.Config.SocketPath))
-				renderResponseMeta(cmd, opts, envelope.Meta)
-				return nil
-			}
-			root, err := resolveProjectFacetRoot(ctx, opts, correlationID, args[0])
-			if err != nil {
-				return err
-			}
-			input := facetAddOpts
-			input.ProjectRoot = root
-			input.Facets = args[1:]
-			result, err := projectcontracts.AddProjectFacets(input)
-			if opts.jsonOutput {
-				if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(result); encodeErr != nil {
-					return encodeErr
-				}
-			} else {
-				projectcontracts.RenderAddProjectFacets(cmd.OutOrStdout(), result)
-			}
-			return err
-		},
-	}
-	facetAddCmd.Flags().BoolVar(&facetAddOpts.DryRun, "dry-run", false, "print planned facet changes without writing")
-	facetAddCmd.Flags().BoolVar(&facetAddOpts.Force, "force", false, "overwrite generated facet files that already exist")
-	facetAddCmd.Flags().BoolVar(&facetAddBackend, "backend", false, "ask the configured LOOM backend to add facets on its filesystem")
-	facetAddCmd.Flags().BoolVar(&facetAddNoRegister, "no-register", false, "after backend apply, skip registering the updated contract")
-	facetCmd.AddCommand(facetAddCmd)
-	cmd.AddCommand(facetCmd)
-
-	layoutMigrationOpts := projectcontracts.LayoutMigrationOptions{}
-	var layoutMigrationDryRun bool
-	var layoutMigrationBackend bool
-	layoutMigrationCmd := &cobra.Command{
-		Use:   "migrate-layout <project-root-or-ref>",
-		Short: "Plan or apply migration to the canonical project-local .loom layout",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if layoutMigrationDryRun && layoutMigrationOpts.Apply {
-				return fmt.Errorf("--dry-run and --apply cannot be used together")
-			}
-			if layoutMigrationBackend {
-				commandCtx, err := resolveCommandContext(opts)
-				if err != nil {
-					return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
-				}
-				input := layoutMigrationOpts
-				if filepath.IsAbs(strings.TrimSpace(args[0])) {
-					input.ProjectRoot = args[0]
-				} else {
-					input.ProjectRef = args[0]
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				defer cancel()
-				envelope, err := commandCtx.Client.MigrateProjectLayout(ctx, commandCtx.CorrelationID, input)
-				if err != nil {
-					return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("project.layout_migration_failed", "projects", args[0], "Could not migrate project layout through backend.", err))
-				}
-				if opts.jsonOutput {
-					return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope.Data)
-				}
-				projectcontracts.RenderLayoutMigration(cmd.OutOrStdout(), envelope.Data)
-				fmt.Fprintf(cmd.OutOrStdout(), "\nBackend: %s\n", firstNonEmptyCLI(commandCtx.Config.MainURL, commandCtx.Config.SocketPath))
-				renderResponseMeta(cmd, opts, envelope.Meta)
-				return nil
-			}
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			root, err := resolveProjectFacetRoot(ctx, opts, correlationID, args[0])
-			if err != nil {
-				return err
-			}
-			input := layoutMigrationOpts
-			input.ProjectRoot = root
-			result, migrationErr := projectcontracts.MigrateProjectLayout(input)
-			if opts.jsonOutput {
-				if err := json.NewEncoder(cmd.OutOrStdout()).Encode(result); err != nil {
-					return err
-				}
-			} else if result.ProjectRoot != "" {
-				projectcontracts.RenderLayoutMigration(cmd.OutOrStdout(), result)
-			}
-			return migrationErr
-		},
-	}
-	layoutMigrationCmd.Flags().BoolVar(&layoutMigrationDryRun, "dry-run", false, "print the migration plan without writing (the default)")
-	layoutMigrationCmd.Flags().BoolVar(&layoutMigrationOpts.Apply, "apply", false, "apply the complete collision-free migration plan")
-	layoutMigrationCmd.Flags().BoolVar(&layoutMigrationOpts.Yes, "yes", false, "confirm an --apply migration")
-	layoutMigrationCmd.Flags().BoolVar(&layoutMigrationBackend, "backend", false, "run migration on the configured LOOM backend")
-	cmd.AddCommand(layoutMigrationCmd)
-
 	var exportMode string
 	var exportOutput string
 	var exportBackend bool
@@ -688,7 +353,7 @@ func addProjectContractCommands(cmd *cobra.Command, opts *options) {
 	workflowsCmd.AddCommand(workflowsListCmd)
 	workflowsInspectCmd := &cobra.Command{
 		Use:   "inspect <project-ref-or-path> <workflow-key>",
-		Short: "Inspect a workflow contract and its registered runtime surface",
+		Short: "Inspect a historical workflow contract and its receipts",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ref := args[0]
@@ -735,11 +400,6 @@ func addProjectContractCommands(cmd *cobra.Command, opts *options) {
 					inspectResult.RecentJobs = jobsEnvelope.Data
 				}
 			}
-			if capability := projectWorkflowCapabilityRef(workflow); capability != "" {
-				if callsEnvelope, err := client.ListCapabilityCalls(ctx, correlationID, routing.CapabilityCallFilter{Limit: 5, CapabilityEndpointRef: capability}); err == nil {
-					inspectResult.RecentCapabilityCalls = callsEnvelope.Data
-				}
-			}
 			if opts.jsonOutput {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(inspectResult)
 			}
@@ -750,84 +410,6 @@ func addProjectContractCommands(cmd *cobra.Command, opts *options) {
 	}
 	workflowsCmd.AddCommand(workflowsInspectCmd)
 	cmd.AddCommand(workflowsCmd)
-
-	registerOpts := struct {
-		strict         bool
-		idempotencyKey string
-		backend        bool
-	}{}
-	registerCmd := &cobra.Command{
-		Use:   "register <project-folder-or-ref>",
-		Short: "Register a validated LOOM project folder with the backend",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			if registerOpts.backend {
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				cfg, client, err := commandClient(opts)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-				}
-				client, _ = withEffectIdempotency(client, registerOpts.idempotencyKey, "project.contract.register.backend")
-				input := backendRegisterInputForRef(args[0])
-				input.Strict = registerOpts.strict
-				envelope, err := client.RegisterProjectContractFromBackend(ctx, correlationID, input)
-				if err != nil {
-					return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", firstNonEmptyCLI(cfg.MainURL, cfg.SocketPath), "Could not register backend project contract.", err))
-				}
-				if opts.jsonOutput {
-					return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-				}
-				renderProjectRegistrationResult(cmd, envelope.Data)
-				renderResponseMeta(cmd, opts, envelope.Meta)
-				return nil
-			}
-			analysis := projectcontracts.Analyze(args[0])
-			if analysis.Report.Summary.Errors > 0 {
-				if opts.jsonOutput {
-					_ = json.NewEncoder(cmd.OutOrStdout()).Encode(analysis.Report)
-				} else {
-					projectcontracts.RenderValidation(cmd.OutOrStdout(), analysis.Report)
-				}
-				return fmt.Errorf("project contract validation failed with %d error(s)", analysis.Report.Summary.Errors)
-			}
-			if registerOpts.strict && analysis.Report.Summary.Warnings > 0 {
-				if opts.jsonOutput {
-					_ = json.NewEncoder(cmd.OutOrStdout()).Encode(analysis.Report)
-				} else {
-					projectcontracts.RenderValidation(cmd.OutOrStdout(), analysis.Report)
-				}
-				return fmt.Errorf("project contract validation failed strict mode with %d warning(s)", analysis.Report.Summary.Warnings)
-			}
-			input, err := buildRegisterProjectContractInput(analysis)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("project.contract_invalid", "projects", args[0], "Project contract could not be prepared for registration.", err))
-			}
-
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, registerOpts.idempotencyKey, "project.contract.register")
-			envelope, err := client.RegisterProjectContract(ctx, correlationID, input)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not register project contract.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderProjectRegistrationResult(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	registerCmd.Flags().BoolVar(&registerOpts.strict, "strict", false, "fail when validation produces warnings")
-	registerCmd.Flags().StringVar(&registerOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	registerCmd.Flags().BoolVar(&registerOpts.backend, "backend", false, "ask the configured LOOM backend to analyze and register a project on its filesystem")
-	cmd.AddCommand(registerCmd)
 
 	statusCmd := &cobra.Command{
 		Use:   "status <project-ref>",
@@ -969,117 +551,7 @@ func addProjectContractCommands(cmd *cobra.Command, opts *options) {
 	doctorCmd.Flags().BoolVar(&doctorOpts.backend, "backend", false, "ask the configured LOOM backend to diagnose the project on its filesystem")
 	cmd.AddCommand(doctorCmd)
 
-	activateOpts := struct {
-		facet          string
-		projectRoot    string
-		idempotencyKey string
-	}{}
-	activateCmd := &cobra.Command{
-		Use:   "activate <project-ref>",
-		Short: "Activate a registered project or project facet",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			projectRoot, err := normalizeProjectRootOverride(activateOpts.projectRoot)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("project.root_invalid", "projects", args[0], "Project root override is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, activateOpts.idempotencyKey, "project.activate")
-			envelope, err := client.ActivateProject(ctx, correlationID, args[0], projects.ActivateProjectInput{Facet: activateOpts.facet, ProjectRoot: projectRoot})
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not activate project.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderProjectActivation(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	activateCmd.Flags().StringVar(&activateOpts.facet, "facet", "", "facet to activate (supports scripts, workflows, schedules, direct-events, connectors, modules)")
-	activateCmd.Flags().StringVar(&activateOpts.projectRoot, "project-root", "", "local project root override for local-only facet activation")
-	activateCmd.Flags().StringVar(&activateOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(activateCmd)
-
-	deactivateOpts := struct {
-		input          projects.DeactivateProjectInput
-		idempotencyKey string
-	}{}
-	deactivateCmd := &cobra.Command{
-		Use:   "deactivate <project-ref>",
-		Short: "Deactivate a project-owned facet without deleting history",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, deactivateOpts.idempotencyKey, "project.deactivate")
-			envelope, err := client.DeactivateProject(ctx, correlationID, args[0], deactivateOpts.input)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not deactivate project.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderProjectDeactivation(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	deactivateCmd.Flags().StringVar(&deactivateOpts.input.Facet, "facet", "", "facet to deactivate (scripts, schedules, direct-events, connectors, modules, watched-roots, workflows)")
-	deactivateCmd.Flags().StringVar(&deactivateOpts.input.ProjectRoot, "project-root", "", "local project root override")
-	deactivateCmd.Flags().StringVar(&deactivateOpts.input.Reason, "reason", "", "human-readable reason for deactivation")
-	deactivateCmd.Flags().BoolVar(&deactivateOpts.input.DryRun, "dry-run", false, "show what would be disabled without changing backend state")
-	deactivateCmd.Flags().StringVar(&deactivateOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	_ = deactivateCmd.MarkFlagRequired("facet")
-	cmd.AddCommand(deactivateCmd)
-
-	archiveOpts := struct {
-		input          storagearchive.ProjectArchiveInput
-		idempotencyKey string
-	}{}
-	archiveCmd := &cobra.Command{
-		Use:   "archive <project-ref>",
-		Short: "Archive project storage and disable project-owned runtime surfaces",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, archiveOpts.idempotencyKey, "project.archive")
-			envelope, err := client.ArchiveProject(ctx, correlationID, args[0], archiveOpts.input)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not archive project.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderProjectArchive(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	archiveCmd.Flags().StringVar(&archiveOpts.input.SourceRef, "source", "", "explicit storage-catalog source to archive; defaults to a confined snapshot of the registered project root")
-	archiveCmd.Flags().StringVar(&archiveOpts.input.TargetPath, "to", "", "main archive target path; defaults to main/Archive/Projects/<project>")
-	archiveCmd.Flags().StringVar(&archiveOpts.input.Reason, "reason", "", "human-readable reason for archiving")
-	archiveCmd.Flags().BoolVar(&archiveOpts.input.SkipStorageArchive, "skip-storage-archive", false, "write runtime archive manifest and deactivate runtime without copying storage")
-	archiveCmd.Flags().BoolVar(&archiveOpts.input.DryRun, "dry-run", false, "show what would be archived and disabled without changing backend state")
-	archiveCmd.Flags().StringVar(&archiveOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
+	archiveCmd := &cobra.Command{Use: "archive", Short: "Inspect or recover saved project archive records", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
 
 	archiveInspect := &cobra.Command{
 		Use:   "inspect <project-ref>",
@@ -1111,34 +583,7 @@ func addProjectContractCommands(cmd *cobra.Command, opts *options) {
 	archiveInspect.Flags().Bool("summary", false, "with --json, omit repeated declaration and runtime configuration")
 	archiveCmd.AddCommand(archiveInspect)
 
-	restoreOpts := storagearchive.ProjectArchiveRestoreInput{DryRun: true}
-	restoreCmd := &cobra.Command{
-		Use:   "restore <project-ref>",
-		Short: "Plan a dry-run restore from a project archive",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			restoreOpts.DryRun = true
-			envelope, err := client.PlanProjectArchiveRestore(ctx, correlationID, args[0], restoreOpts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not plan project archive restore.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderProjectArchiveRestorePlan(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	}
-	restoreCmd.Flags().StringVar(&restoreOpts.ToNode, "to-node", "", "node that would receive restored project files")
-	restoreCmd.Flags().BoolVar(&restoreOpts.DryRun, "dry-run", true, "restore planning is dry-run only in this slice")
+	restoreCmd := &cobra.Command{Use: "restore", Short: "Recover a saved project restore", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
 	addProjectPhysicalArchiveCommands(archiveCmd, opts, false)
 	addProjectPhysicalArchiveCommands(restoreCmd, opts, true)
 	archiveCmd.AddCommand(restoreCmd)
@@ -1173,47 +618,6 @@ func addProjectContractCommands(cmd *cobra.Command, opts *options) {
 	migrateCmd.Flags().BoolVar(&migrateOpts.DryRun, "dry-run", true, "runtime migration planning is dry-run only in this slice")
 	archiveCmd.AddCommand(migrateCmd)
 	cmd.AddCommand(archiveCmd)
-
-	applyWatchOpts := struct {
-		input          projects.ApplyProjectWatchPolicyInput
-		emitShell      bool
-		idempotencyKey string
-	}{}
-	applyWatchCmd := &cobra.Command{
-		Use:   "apply-watch-policy <project-ref>",
-		Short: "Record project watched-root desired state on main and print node-agent apply commands",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			correlationID := correlation.Normalize(opts.correlationID)
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			cfg, client, err := commandClient(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("config.invalid", "runtime", "config", "Configuration is invalid.", err))
-			}
-			client, _ = withEffectIdempotency(client, applyWatchOpts.idempotencyKey, "project.watch_policy.apply")
-			envelope, err := client.ApplyProjectWatchPolicy(ctx, correlationID, args[0], applyWatchOpts.input)
-			if err != nil {
-				return renderError(cmd, opts, correlationID, loomerrors.Wrap("transport.unavailable", "runtime", cfg.SocketPath, "Could not apply project watch policy.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			if applyWatchOpts.emitShell {
-				renderProjectWatchShell(cmd, envelope.Data.Commands)
-			} else {
-				renderProjectWatchApply(cmd, envelope.Data)
-				renderResponseMeta(cmd, opts, envelope.Meta)
-			}
-			return nil
-		},
-	}
-	applyWatchCmd.Flags().StringVar(&applyWatchOpts.input.ProjectRoot, "project-root", "", "local project root override")
-	applyWatchCmd.Flags().BoolVar(&applyWatchOpts.input.DryRun, "dry-run", false, "compute desired state without writing project watched-root registration rows")
-	applyWatchCmd.Flags().BoolVar(&applyWatchOpts.input.UseRegisteredSnapshot, "use-registered-snapshot", false, "use the registered contract snapshot if local files cannot be loaded")
-	applyWatchCmd.Flags().BoolVar(&applyWatchOpts.emitShell, "emit-shell", false, "print shell commands only")
-	applyWatchCmd.Flags().StringVar(&applyWatchOpts.idempotencyKey, "idempotency-key", "", "retry key for this effectful request")
-	cmd.AddCommand(applyWatchCmd)
 
 	syncStatusCmd := &cobra.Command{
 		Use:   "sync-status <project-ref>",
@@ -1392,8 +796,7 @@ type projectWorkflowListResult struct {
 
 type projectWorkflowInspectResult struct {
 	projectcontracts.WorkflowFacetItem
-	RecentJobs            []jobs.Job               `json:"recent_jobs,omitempty"`
-	RecentCapabilityCalls []routing.CapabilityCall `json:"recent_capability_calls,omitempty"`
+	RecentJobs []jobs.Job `json:"recent_jobs,omitempty"`
 }
 
 func projectWorkflowListFromRegisteredDetail(detail projects.ProjectRegistrationDetail) (projectWorkflowListResult, error) {
@@ -1470,17 +873,6 @@ func mergeWorkflowRegistration(workflow *projectcontracts.WorkflowFacetItem, reg
 	}
 }
 
-func projectWorkflowsFromPlanJSON(planJSON json.RawMessage) []projectcontracts.WorkflowFacetItem {
-	if len(planJSON) == 0 {
-		return nil
-	}
-	var plan projectcontracts.ProjectPlan
-	if err := json.Unmarshal(planJSON, &plan); err != nil {
-		return nil
-	}
-	return plan.Workflows
-}
-
 func renderProjectRegistrationResult(cmd *cobra.Command, result projects.RegisterProjectContractResult) {
 	action := "unchanged"
 	if result.Created {
@@ -1541,91 +933,6 @@ func renderProjectActivation(cmd *cobra.Command, detail projects.ProjectRegistra
 		fmt.Fprintf(cmd.OutOrStdout(), "Activated facets: %s\n", strings.Join(facets, ", "))
 	} else {
 		fmt.Fprintln(cmd.OutOrStdout(), "Activated facets: none")
-	}
-	if projectRegistrationFacetActivated(detail.Facets, "scripts") {
-		activeCapabilities := activeProjectScriptCapabilityAddresses(detail.ScriptExposures)
-		fmt.Fprintln(cmd.OutOrStdout(), "Facet: scripts activated")
-		fmt.Fprintf(cmd.OutOrStdout(), "Scripts: %d registered\n", len(detail.ScriptExposures))
-		fmt.Fprintf(cmd.OutOrStdout(), "Exposed capabilities: %d\n", len(activeCapabilities))
-		if len(activeCapabilities) > 0 {
-			fmt.Fprintln(cmd.OutOrStdout(), "Capabilities:")
-			for _, capability := range activeCapabilities {
-				fmt.Fprintf(cmd.OutOrStdout(), "  %s active script\n", capability)
-			}
-			fmt.Fprintln(cmd.OutOrStdout(), "Next:")
-			for _, capability := range activeCapabilities {
-				fmt.Fprintf(cmd.OutOrStdout(), "  loom capability inspect %s\n", capability)
-				fmt.Fprintf(cmd.OutOrStdout(), "  loom capability call %s --input '{\"message\":\"hello\"}' --wait\n", capability)
-			}
-		}
-	}
-	if projectRegistrationFacetActivated(detail.Facets, "workflows") {
-		workflows := []projectcontracts.WorkflowFacetItem{}
-		if detail.Registration != nil {
-			workflows = projectWorkflowsFromPlanJSON(detail.Registration.RegistrationPlan)
-		}
-		discovered, executable, scriptBacked, blocked := projectWorkflowCounts(workflows)
-		fmt.Fprintln(cmd.OutOrStdout(), "Facet: workflows activated")
-		fmt.Fprintf(cmd.OutOrStdout(), "Project workflows: %d discovered, %d executable, %d script-backed, %d blocked\n", discovered, executable, scriptBacked, blocked)
-		if scriptBacked > 0 {
-			fmt.Fprintln(cmd.OutOrStdout(), "Script-backed workflow shims:")
-			for _, workflow := range workflows {
-				if strings.TrimSpace(workflow.ImplementationKind) != projectcontracts.WorkflowImplementationScript {
-					continue
-				}
-				fmt.Fprintf(cmd.OutOrStdout(), "  %s -> %s\n", firstNonEmpty(workflow.WorkflowID, workflow.Key), dashIfEmpty(projectWorkflowCapabilityRef(workflow)))
-			}
-			fmt.Fprintln(cmd.OutOrStdout(), "Next:")
-			fmt.Fprintf(cmd.OutOrStdout(), "  loom project workflows list %s\n", detail.Project.Project.Slug)
-		}
-	}
-	if projectRegistrationFacetActivated(detail.Facets, "schedules") {
-		fmt.Fprintln(cmd.OutOrStdout(), "Facet: schedules activated")
-		fmt.Fprintf(cmd.OutOrStdout(), "Project schedules: %d registered\n", len(detail.ScheduleRegistrations))
-		if len(detail.ScheduleRegistrations) > 0 {
-			fmt.Fprintln(cmd.OutOrStdout(), "Next:")
-			for _, registration := range detail.ScheduleRegistrations {
-				fmt.Fprintf(cmd.OutOrStdout(), "  loom schedule inspect %s\n", registration.BackendScheduleKey)
-				fmt.Fprintf(cmd.OutOrStdout(), "  loom schedule fire %s --reason 'manual project schedule check'\n", registration.BackendScheduleKey)
-			}
-		}
-	}
-	if projectRegistrationFacetActivated(detail.Facets, "direct_events") {
-		fmt.Fprintln(cmd.OutOrStdout(), "Facet: direct_events activated")
-		fmt.Fprintf(cmd.OutOrStdout(), "Project direct events: %d registered\n", len(detail.DirectEventRegistrations))
-		if len(detail.DirectEventRegistrations) > 0 {
-			fmt.Fprintln(cmd.OutOrStdout(), "Next:")
-			for _, registration := range detail.DirectEventRegistrations {
-				fmt.Fprintf(cmd.OutOrStdout(), "  loom direct-event endpoint inspect %s\n", registration.BackendEndpointSlug)
-				fmt.Fprintf(cmd.OutOrStdout(), "  loom direct-event endpoint resume %s --reason 'enable project direct event'\n", registration.BackendEndpointSlug)
-				fmt.Fprintf(cmd.OutOrStdout(), "  loom direct-event ingest %s --body-json '{\"id\":\"manual-test\"}'\n", registration.BackendEndpointSlug)
-			}
-		}
-	}
-	if projectRegistrationFacetActivated(detail.Facets, "connectors") {
-		activeCapabilities := activeProjectConnectorCapabilityAddresses(detail.ConnectorRegistrations)
-		fmt.Fprintln(cmd.OutOrStdout(), "Facet: connectors activated")
-		fmt.Fprintf(cmd.OutOrStdout(), "Connectors: %d registered\n", len(detail.ConnectorRegistrations))
-		if providers := projectConnectorProviderAddresses(detail.ConnectorRegistrations); len(providers) > 0 {
-			fmt.Fprintln(cmd.OutOrStdout(), "Providers:")
-			for _, provider := range providers {
-				fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", provider)
-			}
-		}
-		if len(activeCapabilities) > 0 {
-			fmt.Fprintln(cmd.OutOrStdout(), "Capabilities:")
-			for _, capability := range activeCapabilities {
-				fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", capability)
-			}
-			fmt.Fprintln(cmd.OutOrStdout(), "Next:")
-			for _, provider := range projectConnectorProviderAddresses(detail.ConnectorRegistrations) {
-				fmt.Fprintf(cmd.OutOrStdout(), "  loom provider inspect %s\n", provider)
-				fmt.Fprintf(cmd.OutOrStdout(), "  loom capabilities list --provider %s\n", provider)
-			}
-			for _, capability := range activeCapabilities {
-				fmt.Fprintf(cmd.OutOrStdout(), "  loom capability call %s --input '{\"message\":\"hello\"}' --wait\n", capability)
-			}
-		}
 	}
 	if projectRegistrationFacetActivated(detail.Facets, "modules") {
 		fmt.Fprintln(cmd.OutOrStdout(), "Facet: modules activated")
@@ -1691,53 +998,6 @@ func renderProjectDeactivation(cmd *cobra.Command, result projects.ProjectDeacti
 	fmt.Fprintf(cmd.OutOrStdout(), "  loom project doctor %s --use-registered-snapshot\n", result.Detail.Project.Project.Slug)
 }
 
-func renderProjectArchive(cmd *cobra.Command, result storagearchive.ProjectArchiveResult) {
-	action := "archived"
-	if result.DryRun {
-		action = "dry-run"
-	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Project archive: %s\n", action)
-	renderProjectRegistrationCore(cmd, result.Project)
-	fmt.Fprintln(cmd.OutOrStdout(), "")
-	fmt.Fprintf(cmd.OutOrStdout(), "Runtime archive: %s\n", result.RuntimeManifest.ProjectRuntimeArchiveID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Runtime manifest: %s\n", dashIfEmpty(result.RuntimeManifestPath))
-	fmt.Fprintf(cmd.OutOrStdout(), "Source kind: %s\n", dashIfEmpty(result.RuntimeManifest.SourceKind))
-	fmt.Fprintf(cmd.OutOrStdout(), "Source: %s\n", result.RuntimeManifest.SourceRef)
-	fmt.Fprintf(cmd.OutOrStdout(), "Target: %s\n", result.RuntimeManifest.TargetPath)
-	if result.FilesystemSnapshotPath != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Filesystem snapshot: %s\n", result.FilesystemSnapshotPath)
-	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Runtime rule: %s\n", result.RuntimeManifest.RuntimeOwnershipRule)
-	fmt.Fprintf(cmd.OutOrStdout(), "Runtime migration: %s\n", result.RuntimeManifest.SuccessorPolicy.Status)
-	if !result.StorageArchiveSkipped {
-		fmt.Fprintf(cmd.OutOrStdout(), "Storage archive: %s\n", dashIfEmpty(result.StorageArchive.ArchiveManifest.ArchiveManifestID))
-		fmt.Fprintf(cmd.OutOrStdout(), "Storage manifest: %s\n", dashIfEmpty(result.StorageArchive.ManifestPath))
-		fmt.Fprintf(cmd.OutOrStdout(), "Archived entries: %d\n", len(result.StorageArchive.Entries))
-	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Safe to delete local source: %t\n", result.SafeToDelete)
-	if len(result.Deactivations) > 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "")
-		fmt.Fprintln(cmd.OutOrStdout(), "Runtime deactivations:")
-		writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-		fmt.Fprintln(writer, "FACET\tCHANGED\tACTIONS")
-		for _, deactivation := range result.Deactivations {
-			fmt.Fprintf(writer, "%s\t%t\t%d\n", deactivation.Facet, deactivation.Changed, len(deactivation.Actions))
-		}
-		_ = writer.Flush()
-	}
-	if len(result.Warnings) > 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "")
-		fmt.Fprintln(cmd.OutOrStdout(), "Warnings:")
-		for _, warning := range result.Warnings {
-			fmt.Fprintf(cmd.OutOrStdout(), "  - %s\n", warning)
-		}
-	}
-	fmt.Fprintln(cmd.OutOrStdout(), "")
-	fmt.Fprintln(cmd.OutOrStdout(), "Next:")
-	fmt.Fprintf(cmd.OutOrStdout(), "  loom project archive inspect %s\n", result.Project.Project.Project.Slug)
-	fmt.Fprintf(cmd.OutOrStdout(), "  loom project archive restore %s --dry-run\n", result.Project.Project.Project.Slug)
-}
-
 func renderProjectArchiveInspect(cmd *cobra.Command, result storagearchive.ProjectArchiveInspectResult) {
 	fmt.Fprintln(cmd.OutOrStdout(), "Project archive inspect")
 	if physical := result.Physical; physical != nil {
@@ -1788,13 +1048,6 @@ func renderProjectArchiveInspect(cmd *cobra.Command, result storagearchive.Proje
 			fmt.Fprintf(cmd.OutOrStdout(), "  - %s\n", warning)
 		}
 	}
-}
-
-func renderProjectArchiveRestorePlan(cmd *cobra.Command, result storagearchive.ProjectArchiveRestorePlan) {
-	fmt.Fprintln(cmd.OutOrStdout(), "Project archive restore plan")
-	renderProjectRegistrationCore(cmd, result.Project)
-	renderProjectArchivePlanSteps(cmd, result.Steps)
-	renderProjectArchiveWarnings(cmd, result.Warnings)
 }
 
 func renderProjectRuntimeMigrationPlan(cmd *cobra.Command, result storagearchive.ProjectRuntimeMigrationPlan) {
@@ -1867,41 +1120,11 @@ func renderProjectRegistrationCore(cmd *cobra.Command, detail projects.ProjectRe
 	if errors, warnings, ok := projectRegistrationValidationSummary(detail.Registration.ValidationReport); ok {
 		fmt.Fprintf(cmd.OutOrStdout(), "Validation: %d errors, %d warnings\n", errors, warnings)
 	}
-	if providers := projectRegistrationProviderAddresses(detail.Registration.DerivedProviders); len(providers) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Derived providers: %s\n", strings.Join(providers, ", "))
-	}
-	if len(detail.Facets) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Facets: %s\n", strings.Join(projectRegistrationFacetKeys(detail.Facets), ", "))
-	}
-	if pending := projectRegistrationPendingActionCount(detail.Registration.RegistrationPlan); pending > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Pending actions: %d\n", pending)
-	}
 	if pending := projectRegistrationPendingFacetKeys(detail.Facets); len(pending) > 0 {
 		fmt.Fprintf(cmd.OutOrStdout(), "Pending facets: %s\n", strings.Join(pending, ", "))
 	}
-	if active := activeProjectScriptCapabilityAddresses(detail.ScriptExposures); len(active) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Script capabilities: %s\n", strings.Join(active, ", "))
-	}
-	if schedules := projectScheduleBackendKeys(detail.ScheduleRegistrations); len(schedules) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Project schedules: %s\n", strings.Join(schedules, ", "))
-	}
-	if endpoints := projectDirectEventBackendSlugs(detail.DirectEventRegistrations); len(endpoints) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Project direct events: %s\n", strings.Join(endpoints, ", "))
-	}
-	if providers := projectConnectorProviderAddresses(detail.ConnectorRegistrations); len(providers) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Project connectors: %s\n", strings.Join(providers, ", "))
-	}
-	if capabilities := activeProjectConnectorCapabilityAddresses(detail.ConnectorRegistrations); len(capabilities) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Connector capabilities: %s\n", strings.Join(capabilities, ", "))
-	}
 	if modules := projectModuleIDs(detail.ModuleRegistrations); len(modules) > 0 {
 		fmt.Fprintf(cmd.OutOrStdout(), "Project modules: %s\n", strings.Join(modules, ", "))
-	}
-	if detail.Registration != nil {
-		if workflows := projectWorkflowsFromPlanJSON(detail.Registration.RegistrationPlan); len(workflows) > 0 {
-			discovered, executable, scriptBacked, blocked := projectWorkflowCounts(workflows)
-			fmt.Fprintf(cmd.OutOrStdout(), "Project workflows: %d discovered, %d executable, %d script-backed, %d blocked\n", discovered, executable, scriptBacked, blocked)
-		}
 	}
 	if roots := projectWatchedRootBackendKeys(detail.WatchedRootRegistrations); len(roots) > 0 {
 		fmt.Fprintf(cmd.OutOrStdout(), "Project watched roots: %s\n", strings.Join(roots, ", "))
@@ -1962,7 +1185,7 @@ func renderProjectWorkflowList(cmd *cobra.Command, result projectWorkflowListRes
 		return
 	}
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "WORKFLOW\tSTATUS\tIMPLEMENTATION\tRUNTIME\tSTEPS\tCAPABILITY\tPACKAGE")
+	fmt.Fprintln(writer, "WORKFLOW\tRECORDED STATUS\tIMPLEMENTATION\tFORMER RUNTIME\tSTEPS\tFORMER ADDRESS\tPACKAGE")
 	for _, workflow := range result.Workflows {
 		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
 			firstNonEmpty(workflow.WorkflowID, workflow.Key),
@@ -1988,11 +1211,11 @@ func renderProjectWorkflowInspect(cmd *cobra.Command, result projectWorkflowInsp
 	fmt.Fprintf(cmd.OutOrStdout(), "Manifest hash: %s\n", dashIfEmpty(workflow.ManifestHash))
 	fmt.Fprintf(cmd.OutOrStdout(), "Package root: %s\n", dashIfEmpty(workflow.PackageRoot))
 	fmt.Fprintf(cmd.OutOrStdout(), "Package hash: %s\n", dashIfEmpty(workflow.PackageHash))
-	fmt.Fprintf(cmd.OutOrStdout(), "Capability: %s\n", dashIfEmpty(projectWorkflowCapabilityRef(workflow)))
-	fmt.Fprintf(cmd.OutOrStdout(), "Provider: %s\n", dashIfEmpty(workflow.ProviderAddress))
-	fmt.Fprintf(cmd.OutOrStdout(), "Endpoint: %s\n", dashIfEmpty(workflow.Endpoint))
-	fmt.Fprintf(cmd.OutOrStdout(), "Runtime: %s\n", dashIfEmpty(workflow.RegisteredRuntimeKind))
-	fmt.Fprintf(cmd.OutOrStdout(), "Runtime binding: %s\n", dashIfEmpty(workflow.RuntimeBindingID))
+	fmt.Fprintf(cmd.OutOrStdout(), "Former address: %s\n", dashIfEmpty(projectWorkflowCapabilityRef(workflow)))
+	fmt.Fprintf(cmd.OutOrStdout(), "Former provider: %s\n", dashIfEmpty(workflow.ProviderAddress))
+	fmt.Fprintf(cmd.OutOrStdout(), "Former endpoint: %s\n", dashIfEmpty(workflow.Endpoint))
+	fmt.Fprintf(cmd.OutOrStdout(), "Former runtime: %s\n", dashIfEmpty(workflow.RegisteredRuntimeKind))
+	fmt.Fprintf(cmd.OutOrStdout(), "Historical binding: %s\n", dashIfEmpty(workflow.RuntimeBindingID))
 	fmt.Fprintf(cmd.OutOrStdout(), "Workflow package: %s\n", dashIfEmpty(workflow.RegisteredWorkflowID))
 	fmt.Fprintf(cmd.OutOrStdout(), "Workflow version: %s\n", dashIfEmpty(workflow.RegisteredVersionID))
 	fmt.Fprintf(cmd.OutOrStdout(), "Entrypoint: %s\n", dashIfEmpty(strings.Join(workflow.Entrypoint.Command, " ")))
@@ -2006,12 +1229,7 @@ func renderProjectWorkflowInspect(cmd *cobra.Command, result projectWorkflowInsp
 		}
 	}
 	renderProjectWorkflowRecentJobs(cmd, result.RecentJobs)
-	renderProjectWorkflowRecentCalls(cmd, result.RecentCapabilityCalls)
-	if capability := projectWorkflowCapabilityRef(workflow); capability != "" {
-		fmt.Fprintln(cmd.OutOrStdout(), "Next:")
-		fmt.Fprintf(cmd.OutOrStdout(), "  loom capability inspect %s\n", capability)
-		fmt.Fprintf(cmd.OutOrStdout(), "  loom capability call %s --input '{}' --wait\n", capability)
-	}
+	fmt.Fprintln(cmd.OutOrStdout(), "Run the workflow through its own program or service.")
 }
 
 func renderProjectWorkflowRecentJobs(cmd *cobra.Command, jobList []jobs.Job) {
@@ -2027,24 +1245,6 @@ func renderProjectWorkflowRecentJobs(cmd *cobra.Command, jobList []jobs.Job) {
 			job.Status,
 			job.JobType,
 			job.CreatedAt.UTC().Format(time.RFC3339),
-		)
-	}
-	_ = writer.Flush()
-}
-
-func renderProjectWorkflowRecentCalls(cmd *cobra.Command, calls []routing.CapabilityCall) {
-	if len(calls) == 0 {
-		return
-	}
-	fmt.Fprintln(cmd.OutOrStdout(), "Recent capability calls:")
-	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "CALL\tSTATUS\tJOB\tCREATED")
-	for _, call := range calls {
-		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n",
-			call.CapabilityCallID,
-			call.Status,
-			ptrOrDash(call.JobID),
-			call.CreatedAt.UTC().Format(time.RFC3339),
 		)
 	}
 	_ = writer.Flush()
@@ -2076,7 +1276,7 @@ func renderProjectScriptExposures(cmd *cobra.Command, exposures []projects.Proje
 		return
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "")
-	fmt.Fprintln(cmd.OutOrStdout(), "Script capabilities:")
+	fmt.Fprintln(cmd.OutOrStdout(), "Historical project scripts:")
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 	fmt.Fprintln(writer, "CAPABILITY\tSCRIPT\tSTATUS\tRUNTIME")
 	for _, exposure := range exposures {
@@ -2100,7 +1300,7 @@ func renderProjectScheduleRegistrations(cmd *cobra.Command, registrations []proj
 		return
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "")
-	fmt.Fprintln(cmd.OutOrStdout(), "Project schedules:")
+	fmt.Fprintln(cmd.OutOrStdout(), "Historical project schedules:")
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 	fmt.Fprintln(writer, "SCHEDULE\tSOURCE\tSTATUS\tTARGET")
 	for _, registration := range registrations {
@@ -2118,7 +1318,7 @@ func renderProjectDirectEventRegistrations(cmd *cobra.Command, registrations []p
 		return
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "")
-	fmt.Fprintln(cmd.OutOrStdout(), "Project direct events:")
+	fmt.Fprintln(cmd.OutOrStdout(), "Historical project direct events:")
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 	fmt.Fprintln(writer, "ENDPOINT\tSOURCE\tSTATUS\tTARGET")
 	for _, registration := range registrations {
@@ -2136,7 +1336,7 @@ func renderProjectConnectorRegistrations(cmd *cobra.Command, registrations []pro
 		return
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "")
-	fmt.Fprintln(cmd.OutOrStdout(), "Project connectors:")
+	fmt.Fprintln(cmd.OutOrStdout(), "Historical project connectors:")
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 	fmt.Fprintln(writer, "PROVIDER\tCONNECTOR\tSTATUS\tRUNTIME\tCAPS\tACTIVE")
 	for _, registration := range registrations {
@@ -2163,19 +1363,17 @@ func renderProjectModuleRegistrations(cmd *cobra.Command, registrations []projec
 	fmt.Fprintln(cmd.OutOrStdout(), "")
 	fmt.Fprintln(cmd.OutOrStdout(), "Project modules:")
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "MODULE\tSOURCE\tVERSION\tSTATUS\tPROVIDERS\tCAPS")
+	fmt.Fprintln(writer, "MODULE\tSOURCE\tVERSION\tSTATUS")
 	for _, registration := range registrations {
 		moduleID := registration.ModuleID
 		if moduleID == "" {
 			moduleID = registration.ModuleKey
 		}
-		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%d\t%d\n",
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n",
 			moduleID,
 			registration.ModuleKey,
 			registration.ModuleVersion,
 			registration.ActivationStatus,
-			registration.ProviderCount,
-			registration.CapabilityCount,
 		)
 	}
 	_ = writer.Flush()
@@ -2186,9 +1384,9 @@ func renderProjectWorkflowRegistrations(cmd *cobra.Command, registrations []proj
 		return
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "")
-	fmt.Fprintln(cmd.OutOrStdout(), "Project workflows:")
+	fmt.Fprintln(cmd.OutOrStdout(), "Historical project workflows:")
 	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "WORKFLOW\tCAPABILITY\tSTATUS\tRUNTIME\tPACKAGE")
+	fmt.Fprintln(writer, "WORKFLOW\tFORMER ADDRESS\tRECORDED STATUS\tFORMER RUNTIME\tPACKAGE")
 	for _, registration := range registrations {
 		packageRef := firstNonEmpty(ptrOrEmpty(registration.WorkflowVersionID), ptrOrEmpty(registration.WorkflowID), "-")
 		if packageRef == "-" && registration.ImplementationKind == projectcontracts.WorkflowImplementationScript {
@@ -2556,20 +1754,14 @@ func boolMarker(value bool) string {
 	return "-"
 }
 
-func projectRegistrationFacetKeys(facets []projects.ProjectContractFacet) []string {
-	keys := make([]string, 0, len(facets))
-	for _, facet := range facets {
-		if facet.Enabled {
-			keys = append(keys, facet.FacetKey)
-		}
-	}
-	return keys
+func projectFacetCanActivate(key string) bool {
+	return key == "modules" || key == "services"
 }
 
 func projectRegistrationPendingFacetKeys(facets []projects.ProjectContractFacet) []string {
 	keys := make([]string, 0, len(facets))
 	for _, facet := range facets {
-		if facet.Enabled && facet.FacetStatus != projects.ProjectFacetStatusActivated {
+		if facet.Enabled && projectFacetCanActivate(facet.FacetKey) && facet.FacetStatus != projects.ProjectFacetStatusActivated {
 			keys = append(keys, facet.FacetKey)
 		}
 	}
@@ -2579,7 +1771,7 @@ func projectRegistrationPendingFacetKeys(facets []projects.ProjectContractFacet)
 func projectRegistrationActivatedFacetKeys(facets []projects.ProjectContractFacet) []string {
 	keys := make([]string, 0, len(facets))
 	for _, facet := range facets {
-		if facet.FacetStatus == projects.ProjectFacetStatusActivated {
+		if projectFacetCanActivate(facet.FacetKey) && facet.FacetStatus == projects.ProjectFacetStatusActivated {
 			keys = append(keys, facet.FacetKey)
 		}
 	}
@@ -2594,76 +1786,6 @@ func projectRegistrationFacetActivated(facets []projects.ProjectContractFacet, k
 		}
 	}
 	return false
-}
-
-func activeProjectScriptCapabilityAddresses(exposures []projects.ProjectScriptExposure) []string {
-	addresses := []string{}
-	for _, exposure := range exposures {
-		if exposure.ActivationStatus == projects.ProjectScriptExposureStatusActive && strings.TrimSpace(exposure.CapabilityAddress) != "" {
-			addresses = append(addresses, exposure.CapabilityAddress)
-		}
-	}
-	sort.Strings(addresses)
-	return addresses
-}
-
-func projectScheduleBackendKeys(registrations []projects.ProjectScheduleRegistration) []string {
-	keys := []string{}
-	for _, registration := range registrations {
-		if strings.TrimSpace(registration.BackendScheduleKey) != "" {
-			keys = append(keys, registration.BackendScheduleKey)
-		}
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func projectDirectEventBackendSlugs(registrations []projects.ProjectDirectEventRegistration) []string {
-	keys := []string{}
-	for _, registration := range registrations {
-		if strings.TrimSpace(registration.BackendEndpointSlug) != "" {
-			keys = append(keys, registration.BackendEndpointSlug)
-		}
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func projectConnectorProviderAddresses(registrations []projects.ProjectConnectorRegistration) []string {
-	addresses := []string{}
-	for _, registration := range registrations {
-		if strings.TrimSpace(registration.ProviderAddress) != "" {
-			addresses = append(addresses, registration.ProviderAddress)
-		}
-	}
-	sort.Strings(addresses)
-	return addresses
-}
-
-func activeProjectConnectorCapabilityAddresses(registrations []projects.ProjectConnectorRegistration) []string {
-	type endpointView struct {
-		CapabilityAddress string `json:"capability_address"`
-	}
-	type metadataView struct {
-		Endpoints []endpointView `json:"endpoints"`
-	}
-	addresses := []string{}
-	for _, registration := range registrations {
-		if registration.ActivationStatus != projects.ProjectConnectorRegistrationStatusActive {
-			continue
-		}
-		var metadata metadataView
-		if len(registration.Metadata) == 0 || json.Unmarshal(registration.Metadata, &metadata) != nil {
-			continue
-		}
-		for _, endpoint := range metadata.Endpoints {
-			if strings.TrimSpace(endpoint.CapabilityAddress) != "" {
-				addresses = append(addresses, endpoint.CapabilityAddress)
-			}
-		}
-	}
-	sort.Strings(addresses)
-	return addresses
 }
 
 func projectModuleIDs(registrations []projects.ProjectModuleRegistration) []string {
@@ -2681,69 +1803,15 @@ func projectModuleIDs(registrations []projects.ProjectModuleRegistration) []stri
 	return ids
 }
 
-func projectWorkflowCounts(workflows []projectcontracts.WorkflowFacetItem) (discovered, executable, scriptBacked, blocked int) {
-	for _, workflow := range workflows {
-		if strings.TrimSpace(workflow.ManifestPath) == "" {
-			continue
-		}
-		discovered++
-		if workflow.Executable || workflow.ImplementationKind == projectcontracts.WorkflowImplementationWorkflow {
-			executable++
-		}
-		if workflow.ImplementationKind == projectcontracts.WorkflowImplementationScript {
-			scriptBacked++
-		}
-		if workflow.ActivationStatus == projectcontracts.WorkflowActivationStatusBlocked {
-			blocked++
-		}
+func ptrOrEmpty(value *string) string {
+	if value == nil {
+		return ""
 	}
-	return discovered, executable, scriptBacked, blocked
+	return *value
 }
 
 func projectWorkflowCapabilityRef(workflow projectcontracts.WorkflowFacetItem) string {
 	return firstNonEmpty(workflow.CapabilityAddress, workflow.ScriptCapabilityAddress)
-}
-
-func projectRegistrationProviderAddresses(raw json.RawMessage) []string {
-	type providerView struct {
-		CompactAddress string `json:"compact_address"`
-		ProviderKey    string `json:"provider_key"`
-	}
-	var providers []providerView
-	if len(raw) == 0 || json.Unmarshal(raw, &providers) != nil {
-		return nil
-	}
-	addresses := make([]string, 0, len(providers))
-	for _, provider := range providers {
-		address := strings.TrimSpace(provider.CompactAddress)
-		if address == "" {
-			address = strings.TrimSpace(provider.ProviderKey)
-		}
-		if address != "" {
-			addresses = append(addresses, address)
-		}
-	}
-	return addresses
-}
-
-func projectRegistrationPendingActionCount(raw json.RawMessage) int {
-	type actionView struct {
-		Status string `json:"status"`
-	}
-	var plan struct {
-		Actions []actionView `json:"actions"`
-	}
-	if len(raw) == 0 || json.Unmarshal(raw, &plan) != nil {
-		return 0
-	}
-	count := 0
-	for _, action := range plan.Actions {
-		status := strings.ToLower(strings.TrimSpace(action.Status))
-		if strings.Contains(status, "pending") {
-			count++
-		}
-	}
-	return count
 }
 
 func projectRegistrationValidationSummary(raw json.RawMessage) (int, int, bool) {

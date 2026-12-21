@@ -79,3 +79,14 @@ func TestWorkspaceResponseRequiresParentMINA(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceNamesAreAnExplicitInventoryReadOnlyOption(t *testing.T) {
+	if !validWorkspaceSelection(WorkspaceRequest{Operation: "workspace_info", Profile: "mina", IncludeNames: true}) {
+		t.Fatal("named workspace inventory refused")
+	}
+	for _, operation := range []string{"workspace_create", "workspace_edit", "workspace_detail", "workspace_pause", "workspace_resume"} {
+		if validWorkspaceSelection(WorkspaceRequest{Operation: operation, Profile: "mina", IncludeNames: true}) {
+			t.Fatalf("names option leaked into %s", operation)
+		}
+	}
+}

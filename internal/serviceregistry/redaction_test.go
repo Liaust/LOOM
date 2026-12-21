@@ -8,7 +8,7 @@ import (
 func TestRedactManagerResultRemovesSensitiveLogData(t *testing.T) {
 	result, report, err := RedactManagerResult(ManagerResult{
 		Operation: OperationLogs, Success: true, ProcessState: ProcessStateRunning,
-		Message: "read /Users/leonardo/private/service.log at https://main.invalid/logs\x00",
+		Message: "read /Users/operator/private/service.log at https://main.invalid/logs\x00",
 		LogLines: []string{
 			"Authorization: Bearer abc123",
 			"postgres://loom:secret@example.invalid/loom",
@@ -79,7 +79,7 @@ func TestRedactManagerResultHandlesCommonPathBoundaries(t *testing.T) {
 	}{
 		{name: "colon-prefixed POSIX", message: "path:/srv/loom/private/data.db", forbidden: "/srv/loom", wantPaths: 1},
 		{name: "bracketed POSIX", message: "[/srv/loom/private/data.db]", forbidden: "/srv/loom", wantPaths: 1},
-		{name: "Windows drive", message: `path:C:\Users\the operator\private.log`, forbidden: `C:\Users`, wantPaths: 1},
+		{name: "Windows drive", message: `path:C:\Users\Operator\private.log`, forbidden: `C:\Users`, wantPaths: 1},
 		{name: "Windows UNC", message: `[\\fileserver\private\service.log]`, forbidden: `\\fileserver`, wantPaths: 1},
 		{name: "ordinary slash-free text", message: "service.status loom-project-api.service status:running", wantPaths: 0},
 	}

@@ -67,7 +67,8 @@ test('Company job and schedule models bind every read, without global index fall
   const calls=[],operations=new Operations({api:async(route,query)=>{calls.push({route,query});return {data:route==='/v1/schedules/hermes'?{availability:'available',jobs:[]}:[]};}},{boxes:roots()});
   await operations.overview({section:'activity',box_id:'company'});
   await operations.overview({section:'schedules',box_id:'company'});
-  assert.equal(calls.length,4);assert.equal(calls.every(c=>c.query.box_id==='company'),true);
+  assert.deepEqual(calls.map(c=>c.route),['/v1/jobs','/v1/knowledge/notes/pipelines','/v1/schedules/hermes']);
+  assert.equal(calls.every(c=>c.query.box_id==='company'),true);
   assert.equal(calls.some(c=>c.route.startsWith('/v1/indexes')),false);
   await assert.rejects(operations.inspect({kind:'artifact',ref:'artifact',box_id:'company'}),/no Box-scoped backend/);
 });
@@ -107,21 +108,27 @@ test('Company native options and queued mutations keep their original Box/profil
   assert.equal(calls.length,2);
 });
 
-test('queued contextual actions retain their captured Box and saved cancellation is Box-qualified',async()=>{
-  let release;const calls=[];
-  const remote={async api(route,q,o){calls.push({route,q,o});return {data:{ok:true,validation:o.body.dry_run?{state:'planned_only',errors:0}:{state:'passed',ok:true},project_root:'/root/'+q.box_id,context_state:'registered_refresh_pending'}};}};
-  const operations=new Operations(remote,{boxes:roots()});operations.pendingAction=new Promise(r=>release=r);
-  const pending=operations.action({kind:'project-create',name:'Company',slug:'company',box_id:'company'});
-  operations.setBoxes(roots());release();await pending;
-  assert.equal(calls.length,2);assert.equal(calls.every(call=>call.q.box_id==='company'),true);
-  operations.controller=new AbortController();operations.controllerScope=JSON.stringify(roots().selection({root:company}));
-  operations.cancel({root:'box'});assert.equal(operations.controller.signal.aborted,false);operations.cancel({root:company});assert.equal(operations.controller,null);
+test('cancellation of retained context reads is Box-qualified',()=>{
+  const operations=new Operations({}, {boxes:roots()});
+  operations.controller=new AbortController();
+  operations.controllerScope=JSON.stringify(roots().selection({root:company}));
+  operations.cancel({root:'box'});
+  assert.equal(operations.controller.signal.aborted,false);
+  operations.cancel({root:company});
+  assert.equal(operations.controller,null);
 });
 
-test('Company indexed content uses active lifecycle and Box filtering before ranking',async()=>{
+test('Company indexed content scopes the Box and optional folder before ranking without project registration',async()=>{
   let call;const search=new InteractiveSearch({api:async(...args)=>{call=args;return {data:{results:[]}};}},{roots:()=>descriptors,records:()=>[]});
   await search.indexed({root:company,query:'company',path:'Projects/acme'});
-  assert.equal(call[1].box_id,'company');assert.equal(call[2].body.source_lifecycle,'active');assert.equal(call[2].body.project_ref,'acme');
+  assert.equal(call[1].box_id,'company');
+  assert.equal(call[2].body.source_lifecycle,'active');
+  assert.equal(call[2].body.path,descriptors[1].source_path+'/Projects/acme');
+  assert.equal(call[2].body.project_ref,undefined);
+  await search.indexed({root:company,query:'company'});
+  assert.equal(call[1].box_id,'company');
+  assert.equal(call[2].body.path,descriptors[1].source_path);
+  assert.equal(call[2].body.project_ref,undefined);
 });
 
 test('session restore preserves unavailable Box tabs, focus, pinned history and graph centers',()=>{

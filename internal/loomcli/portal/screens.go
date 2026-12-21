@@ -26,7 +26,6 @@ func Screens() []Screen {
 		{ID: ScreenAutomations, Title: "Automation Center"},
 		{ID: ScreenJobs, Title: "Jobs"},
 		{ID: ScreenNodes, Title: "Nodes And Watched Roots"},
-		{ID: ScreenCapabilities, Title: "Capabilities And Providers"},
 	}
 }
 
@@ -66,7 +65,6 @@ func ScreenGroups() []ScreenGroup {
 			Title: "Network And Admin",
 			Screens: []Screen{
 				screens[ScreenNodes],
-				screens[ScreenCapabilities],
 				screens[ScreenBackground],
 				screens[ScreenDatabase],
 			},

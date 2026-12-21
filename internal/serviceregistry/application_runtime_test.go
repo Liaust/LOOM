@@ -666,6 +666,30 @@ func TestApplicationBootRestoresOnlyCommittedOwners(t *testing.T) {
 	}
 }
 
+func TestApplicationBootPreservesMaskedOwner(t *testing.T) {
+	r, h, q, _ := applicationTestRuntime(t)
+	if _, err := r.Execute(context.Background(), 1234, q); err != nil {
+		t.Fatal(err)
+	}
+	key := "operation-" + q.Owner.Instance() + "-" + applicationSHA(q.OperationToken)[7:] + ".json"
+	before, err := os.ReadFile(filepath.Join(r.Store.Root, key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.process = ApplicationProcessObservation{State: "inactive", Masked: true}
+	starts, reloads := h.restarts, h.reloads
+	for pass := 0; pass < 2; pass++ {
+		results, err := r.RestoreCommitted(context.Background())
+		if err != nil || len(results) != 1 || results[0].State != "held" || results[0].ErrorCode != "application.boot.unit_masked" || h.restarts != starts || h.reloads != reloads {
+			t.Fatalf("masked owner restored or lost its hold: %+v %v", results, err)
+		}
+	}
+	after, err := os.ReadFile(filepath.Join(r.Store.Root, key))
+	if err != nil || string(before) != string(after) {
+		t.Fatal("masked startup rewrote operation history")
+	}
+}
+
 func TestApplicationBootInterruptionDoesNotDuplicateStart(t *testing.T) {
 	for _, stage := range []string{"boot:generation", "boot:start", "boot:observed"} {
 		t.Run(stage, func(t *testing.T) {

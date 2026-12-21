@@ -21,6 +21,9 @@ let
       ./hermes-profile-context.patch
       ./hermes-bot-browser-lifetime.patch
       ./hermes-bot-browser-desktop.patch
+      ./hermes-bot-desktop-control.patch
+      ./hermes-google-workspace-authority.patch
+      ./hermes-google-workspace-shared-drive.patch
     ];
     postPatch = ''
       cp ${../files/hermes-platform/shared_browser.py} tools/bot_desktop/shared_browser.py

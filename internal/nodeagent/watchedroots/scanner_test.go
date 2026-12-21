@@ -2,6 +2,7 @@ package watchedroots
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -482,6 +483,108 @@ func TestReconcileBudgetCreatesFinding(t *testing.T) {
 	}
 	if result.Status != RunStatusDegraded || result.Counts.BudgetExhausted == 0 || len(result.Findings) == 0 {
 		t.Fatalf("expected degraded budget result, got %#v", result)
+	}
+}
+
+func TestReconcileFindingCoverageAcrossContinuation(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "tracked"
+		if legacy {
+			name = "legacy"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			outside := t.TempDir()
+			for _, name := range []string{"a-open.md", "b-ignored.md"} {
+				if err := os.Symlink(outside, filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(dir, "z-clean.md"), []byte("clean"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			root := testScanRoot(t, dir, RootConfig{
+				RootKey: "notes", SafeRootKey: "slice09", Include: []string{"**/*.md"},
+				Scan: ScanConfig{StabilityWindow: "0s", MaxFilesPerRun: 2},
+			})
+			store := NewStore(t.TempDir())
+			ignored := Finding{RootKey: "notes", Kind: FindingExternalSymlinkReference,
+				RelativePath: "b-ignored.md", Status: FindingStatusIgnored, Summary: "operator decision"}
+			if err := store.SaveFinding(ignored); err != nil {
+				t.Fatal(err)
+			}
+			scan := func(mode string) ScanResult {
+				t.Helper()
+				result, err := Reconcile(t.Context(), NewStore(store.DataDir), ScanRequest{Mode: mode, Root: root})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return result
+			}
+			first := scan(ScanModeAuto)
+			if first.Counts.BudgetExhausted == 0 || first.Checkpoint.FullScanID == "" || first.findingsReconciled {
+				t.Fatalf("expected incomplete first page, got %#v", first)
+			}
+			if legacy {
+				indexed, err := store.openInventory(t.Context(), "notes", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer indexed.inventory.close()
+				walk := indexed.inventory.bucket("walks").Bucket([]byte(first.Checkpoint.FullScanID))
+				if err := walk.DeleteBucket([]byte("findings")); err != nil {
+					t.Fatal(err)
+				}
+				var progress scanProgress
+				if err := json.Unmarshal(walk.Get([]byte("progress")), &progress); err != nil {
+					t.Fatal(err)
+				}
+				progress.FindingCoverage = false
+				raw, err := json.Marshal(progress)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := walk.Put([]byte("progress"), raw); err != nil {
+					t.Fatal(err)
+				}
+				if err := indexed.inventory.commit(); err != nil {
+					t.Fatal(err)
+				}
+				indexed.inventory.close()
+			}
+			last := scan(ScanModeAuto)
+			if !last.fullScanResumed || last.Counts.BudgetExhausted != 0 || len(last.Findings) != 0 || last.findingsReconciled == legacy {
+				t.Fatalf("expected clean final page with the generation's coverage, got %#v", last)
+			}
+			snapshot, _, err := NewStore(store.DataDir).collectFindings("notes", last.findingSnapshot, time.Time{}, nil)
+			if err != nil || snapshot != last.findingSnapshot {
+				t.Fatalf("current scan report should reuse the bounded findings snapshot: %v", err)
+			}
+			assertFinding := func(kind, path, status, summary string) {
+				t.Helper()
+				var finding Finding
+				err := readJSONFile(store.findingPath("notes", FindingID("notes", kind, path)), &finding)
+				if err != nil || finding.Status != status || (summary != "" && finding.Summary != summary) {
+					t.Fatalf("%s %q finding = %#v, %v, want %s", kind, path, finding, err, status)
+				}
+			}
+			assertFinding(FindingExternalSymlinkReference, "a-open.md", FindingStatusOpen, "")
+			assertFinding(FindingExternalSymlinkReference, "b-ignored.md", FindingStatusIgnored, ignored.Summary)
+			budgetStatus := FindingStatusResolved
+			if legacy {
+				budgetStatus = FindingStatusOpen
+			}
+			assertFinding(FindingScanBudgetExceeded, "", budgetStatus, "")
+			if err := os.Remove(filepath.Join(dir, "a-open.md")); err != nil {
+				t.Fatal(err)
+			}
+			if fresh := scan(ScanModeFull); !fresh.findingsReconciled {
+				t.Fatalf("fresh walk should establish coverage: %#v", fresh)
+			}
+			assertFinding(FindingExternalSymlinkReference, "a-open.md", FindingStatusResolved, "")
+			assertFinding(FindingExternalSymlinkReference, "b-ignored.md", FindingStatusIgnored, ignored.Summary)
+			assertFinding(FindingScanBudgetExceeded, "", FindingStatusResolved, "")
+		})
 	}
 }
 
@@ -983,13 +1086,17 @@ func TestReconcilePermissionDeniedCreatesFindingWithoutDeletingState(t *testing.
 	defer func() {
 		_ = os.Chmod(locked, 0o700)
 	}()
+	store := NewStore(t.TempDir())
+	if err := store.SaveFinding(Finding{RootKey: "documents", Kind: FindingExternalSymlinkReference,
+		RelativePath: "locked/child/link", Status: FindingStatusOpen}); err != nil {
+		t.Fatal(err)
+	}
 	root := testScanRoot(t, dir, RootConfig{
 		RootKey:     "documents",
 		SafeRootKey: "slice09",
 		Include:     []string{"**/*"},
 		Scan:        ScanConfig{StabilityWindow: "0s"},
 	})
-	store := NewStore(t.TempDir())
 	result, err := Reconcile(context.Background(), store, ScanRequest{Mode: ScanModeFull, Root: root})
 	if err != nil {
 		t.Fatalf("Reconcile failed: %v", err)
@@ -1005,6 +1112,9 @@ func TestReconcilePermissionDeniedCreatesFindingWithoutDeletingState(t *testing.
 	}
 	if !sawPermissionFinding {
 		t.Fatalf("expected permission finding for locked dir, got %#v", result.Findings)
+	}
+	if result.findingsReconciled || result.Counts.Findings != 2 {
+		t.Fatalf("inaccessible subtree must preserve earlier open findings: %#v", result.Counts)
 	}
 	state, err := store.LoadPathState("documents", "locked")
 	if err != nil {

@@ -39,7 +39,7 @@ func retainedMoveReview(record storagecatalog.RetainedRelocation) (retainedRevie
 	return retainedReview{ID: record.ID, Hash: record.Digest, Source: plan.Source.RelativePath, Destination: plan.Destination.RelativePath, Entries: len(plan.Inventory.Entries), Bytes: plan.Inventory.TotalBytes, Inventory: plan.Inventory.Digest, State: record.State, Qualification: qualification}, nil
 }
 func (s Server) handleRetainedMove(w http.ResponseWriter, r *http.Request) {
-	files, cid, ok := s.filesTransport(w, r)
+	files, cid, ok := s.fileMoveTransport(w, r)
 	if !ok {
 		return
 	}

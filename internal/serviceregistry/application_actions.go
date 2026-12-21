@@ -75,6 +75,7 @@ type applicationActionJournal struct {
 	CredentialsHash string                   `json:"credentials_hash"`
 	WasActive       bool                     `json:"was_active"`
 	ResumeIntent    bool                     `json:"resume_intent"`
+	SubmitDenied    bool                     `json:"submit_denied,omitempty"`
 	Receipt         ApplicationActionReceipt `json:"receipt"`
 }
 
@@ -172,7 +173,7 @@ func (r ApplicationRuntime) actionContext(ctx context.Context, peer uint32, q Ap
 		return e, pin, applicationError("action.installation_not_committed")
 	}
 	credentials, err := applicationCredentialIdentities(grant, r.Store.OwnerUID)
-	if err != nil || applicationSHA(credentials) != applicationSHA(prior.Receipt.Credentials) || len(request.CredentialRevisions) != len(grant.Credentials) || len(i.Data) != len(grant.Data) {
+	if err != nil || !r.credentialsMatch(policy, grant, prior.Receipt, credentials) || len(request.CredentialRevisions) != len(grant.Credentials) || len(i.Data) != len(grant.Data) {
 		return e, pin, applicationError("action.bindings_changed")
 	}
 	for ref, credential := range grant.Credentials {
@@ -319,6 +320,9 @@ func (r ApplicationRuntime) RunAction(ctx context.Context, peer uint32, q Applic
 		}
 		return r.observeAction(ctx, peer, system, e, &j)
 	}
+	if err = r.checkApplicationCredentialFence(ctx, e.Grant, pins.PolicyDigest, false); err != nil {
+		return empty, err
+	}
 	if active, err := r.applicationActionActive(q.Owner); err != nil || active {
 		if err == nil {
 			err = applicationError("action.active")
@@ -377,6 +381,14 @@ func (r ApplicationRuntime) RunAction(ctx context.Context, peer uint32, q Applic
 	if err != nil || !applicationActionSamePins(j, fresh) {
 		return r.actionError(&j, applicationError("action.revision_conflict"))
 	}
+	if err = r.checkApplicationCredentialFence(ctx, e.Grant, fresh.PolicyDigest, false); err != nil {
+		j.SubmitDenied = true
+		j.Receipt.Phase, j.Receipt.ErrorCode = ApplicationActionFailed, applicationSafeError(err)
+		if writeErr := r.saveAction(j); writeErr != nil {
+			return j.Receipt, writeErr
+		}
+		return j.Receipt, err
+	}
 	if err = system.startApplicationAction(ctx, e); err != nil {
 		code := applicationSafeError(err)
 		if code == "application.effect.failed" {
@@ -411,15 +423,21 @@ func (r ApplicationRuntime) releaseFailedAction(ctx context.Context, peer uint32
 	if err != nil || !applicationActionSamePins(*j, pins) {
 		return j.Receipt, applicationError("action.revision_conflict")
 	}
-	observation, err := system.observeApplicationAction(ctx, e)
-	if err != nil || observation.Phase != ApplicationActionFailed || observation.ExitCode == nil || j.Receipt.ExitCode != nil && *observation.ExitCode != *j.Receipt.ExitCode {
-		return j.Receipt, applicationError("action.observation_uncertain")
+	var failedExit *int
+	if !j.SubmitDenied {
+		observation, err := system.observeApplicationAction(ctx, e)
+		if err != nil || observation.Phase != ApplicationActionFailed || observation.ExitCode == nil || j.Receipt.ExitCode != nil && *observation.ExitCode != *j.Receipt.ExitCode {
+			return j.Receipt, applicationError("action.observation_uncertain")
+		}
+		failedExit = observation.ExitCode
 	}
 	process, err := r.System.Observe(ctx, e.Generation)
 	if err != nil || process.PID != 0 || process.State != "inactive" && process.State != "failed" {
 		return j.Receipt, applicationError("action.service_not_quiescent")
 	}
-	j.Receipt.Phase, j.Receipt.ExitCode, j.Receipt.ErrorCode = ApplicationActionFailed, observation.ExitCode, "application.action.exit_failed"
+	if failedExit != nil {
+		j.Receipt.Phase, j.Receipt.ExitCode, j.Receipt.ErrorCode = ApplicationActionFailed, failedExit, "application.action.exit_failed"
+	}
 	j.Receipt.Finalized = true
 	if err = r.saveAction(*j); err == nil {
 		err = r.holdAction(*j, false)
@@ -480,6 +498,10 @@ func (r ApplicationRuntime) observeAction(ctx context.Context, peer uint32, syst
 			j.ResumeIntent, j.Receipt.Phase = true, ApplicationActionResuming
 			if err = r.saveAction(*j); err != nil {
 				return j.Receipt, err
+			}
+			if err = r.checkApplicationCredentialFence(ctx, e.Grant, fresh.PolicyDigest, false); err != nil {
+				j.ResumeIntent = false
+				return r.actionError(j, err)
 			}
 			if err = r.System.Start(ctx, e.Generation); err != nil {
 				return r.actionError(j, applicationError("action.resume_uncertain"))

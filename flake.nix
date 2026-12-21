@@ -49,35 +49,69 @@
           }
         );
 
+      loomGoSource = import ./nix/lib/loom-go-source.nix { inherit lib; root = ./.; };
+      loomMigrations = lib.fileset.toSource {
+        root = ./migrations;
+        fileset = lib.fileset.fileFilter (file: file.hasExt "sql") ./migrations;
+      };
+      loomDocs = lib.fileset.toSource { root = ./docs; fileset = ./docs; };
+      loomAgentPack = lib.fileset.toSource { root = ./ai-loom-pack; fileset = ./ai-loom-pack; };
+
       mkGoPackage =
         {
           pkgs,
           name,
           subPackages,
-          vendorHash ? "sha256-sG3aa/UsyeBT6YGh56ILhqRITx2iJ9ENcw1Uj+nACyk=",
+          vendorHash ? "sha256-zu3h3s/JZ/xR+ummqnrjY/ivG6cru6+xVi4EQfA2lAc=",
+          extraNoticeModules ? [ ],
         }:
         pkgs.buildGoModule {
           pname = name;
-          version = "0.9.0";
-          src = ./.;
+          version = "0.0.0-dev";
+          src = loomGoSource;
           inherit subPackages;
           inherit vendorHash;
 
           ldflags = [
             "-s"
             "-w"
-            "-X loom.local/loom/internal/version.Version=0.9.0"
+            "-X loom.local/loom/internal/version.Version=0.0.0-dev"
           ];
 
           postInstall = ''
-            mkdir -p $out/share/loom/migrations
-            cp -r migrations/*.sql $out/share/loom/migrations/
-            mkdir -p $out/share/loom/docs
-            cp -r docs/. $out/share/loom/docs/
-            mkdir -p $out/share/loom/ai-loom-pack
-            cp -r ai-loom-pack/. $out/share/loom/ai-loom-pack/
+            for module in \
+              modernc.org/sqlite modernc.org/libc modernc.org/memory modernc.org/mathutil \
+              github.com/dustin/go-humanize github.com/google/uuid github.com/ncruces/go-strftime \
+              github.com/remyoudompheng/bigfft github.com/mattn/go-isatty golang.org/x/sync golang.org/x/sys \
+              github.com/btcsuite/btcd/btcec/v2 github.com/btcsuite/btcd/chainhash/v2 \
+              github.com/decred/dcrd/crypto/blake256 github.com/decred/dcrd/dcrec/secp256k1/v4 \
+              ${lib.escapeShellArgs extraNoticeModules}
+            do
+              notices="$out/share/loom/licenses/$module"
+              mkdir -p "$notices"
+              find "vendor/$module" -maxdepth 1 -type f \
+                \( -name 'LICENSE*' -o -name 'NOTICE*' -o -name 'COPYING*' -o -name 'PATENTS*' \) \
+                -exec cp -t "$notices" {} +
+            done
           '';
         };
+
+      # Core staging compares the installed SQL in both packages. The CLI
+      # resolves docs and the agent pack relative to its actual executable.
+      withCoreMigrations = pkgs: goPackage: installAssets:
+        pkgs.runCommand goPackage.name {
+          inherit (goPackage) pname version meta;
+          passthru = {
+            inherit goPackage;
+            inherit (goPackage) src subPackages;
+          };
+        } ''
+          mkdir -p "$out/share/loom/migrations"
+          cp -r ${goPackage}/bin "$out/"
+          cp -r ${goPackage}/share/loom/licenses "$out/share/loom/"
+          cp ${loomMigrations}/*.sql "$out/share/loom/migrations/"
+          ${installAssets}
+        '';
     in
     {
       packages = forEachSystem (
@@ -89,22 +123,49 @@
             inherit basecamp-upstream system;
           };
 
-          loomd = mkGoPackage {
+          loomd = withCoreMigrations pkgs (mkGoPackage {
             inherit pkgs;
             name = "loomd";
             subPackages = [
               "cmd/loomd"
             ];
+          }) "";
+
+          loom-mcp = mkGoPackage {
+            inherit pkgs;
+            name = "loom-mcp";
+            subPackages = [ "cmd/loom-mcp" ];
+            extraNoticeModules = [
+              "github.com/cespare/xxhash/v2"
+              "github.com/go-logr/logr"
+              "github.com/go-logr/stdr"
+              "github.com/modelcontextprotocol/go-sdk"
+              "github.com/google/jsonschema-go"
+              "github.com/segmentio/asm"
+              "github.com/segmentio/encoding"
+              "github.com/yosida95/uritemplate/v3"
+              "go.opentelemetry.io/auto/sdk"
+              "go.opentelemetry.io/otel"
+              "go.opentelemetry.io/otel/metric"
+              "go.opentelemetry.io/otel/sdk"
+              "go.opentelemetry.io/otel/sdk/metric"
+              "go.opentelemetry.io/otel/trace"
+              "golang.org/x/oauth2"
+              "golang.org/x/time"
+            ];
           };
 
-          loom = mkGoPackage {
+          loom = withCoreMigrations pkgs (mkGoPackage {
             inherit pkgs;
             name = "loom";
             subPackages = [
               "cmd/loom"
               "cmd/loom-notes-dedup"
             ];
-          };
+          }) ''
+            cp -r ${loomDocs} "$out/share/loom/docs"
+            cp -r ${loomAgentPack} "$out/share/loom/ai-loom-pack"
+          '';
 
           loom-node-agent = mkGoPackage {
             inherit pkgs;
@@ -131,7 +192,7 @@
             inherit pkgs;
             name = "loom-service-manager";
             subPackages = [ "cmd/loom-service-manager" ];
-            vendorHash = "sha256-sG3aa/UsyeBT6YGh56ILhqRITx2iJ9ENcw1Uj+nACyk=";
+            vendorHash = "sha256-zu3h3s/JZ/xR+ummqnrjY/ivG6cru6+xVi4EQfA2lAc=";
           };
 
           loom-project-preparation = mkGoPackage {
@@ -156,6 +217,7 @@
         } // lib.optionalAttrs (lib.elem system [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ]) {
           hermes-agent = pkgs.callPackage ./nix/packages/hermes-agent.nix {
             inherit hermes-upstream system;
+            inherit (self.packages.${system}) mac-computer-use-bridge;
           };
           hermes-native-agent = import ./nix/packages/hermes-native-agent.nix {
             inherit pkgs hermes-runtime-upstream system;
@@ -186,14 +248,6 @@
 
       nixosModules.loom-agents = import ./nix/modules/loom-agents.nix;
       nixosModules.loom-orca = import ./nix/modules/loom-orca.nix;
-      checks.aarch64-linux.project-applications-rendered = import ./nix/tests/project-applications.nix {
-        inherit lib self;
-        pkgs = nixpkgs.legacyPackages.aarch64-linux;
-      };
-      checks.x86_64-linux.project-applications-rendered = import ./nix/tests/project-applications.nix {
-        inherit lib self;
-        pkgs = nixpkgs.legacyPackages.x86_64-linux;
-      };
 
       nixosModules.loom-project-preparation = import ./nix/modules/loom-project-preparation.nix;
       checks.aarch64-linux.project-preparation-rendered = import ./nix/tests/project-preparation.nix {
@@ -206,7 +260,9 @@
       };
 
       lib.projectApplicationArtifact = import ./nix/lib/project-application-artifact.nix { inherit lib; };
-      nixosModules.loom-project-applications = import ./nix/modules/loom-project-applications.nix;
+      # Private flakes supply their own host modules using these same pinned NixOS inputs.
+      lib.mkNixos = mkNixos;
+      nixosModules.loom-native-webdav = ./nix/modules/loom-native-webdav.nix;
       nixosModules.loom-morathustra = import ./nix/modules/loom-morathustra.nix;
       # Same module and one selected runtime, not a second gateway definition.
       nixosModules.loom-mina = import ./nix/modules/loom-morathustra.nix;
@@ -238,12 +294,12 @@
       };
 
       devShells = forEachSystem (
-        { pkgs, ... }:
+        { system, pkgs }:
         {
           default = pkgs.mkShell {
             packages = with pkgs; [
               git
-              go
+              nixpkgs-security.legacyPackages.${system}.go_1_27
               openssh
               poppler-utils
               rsync

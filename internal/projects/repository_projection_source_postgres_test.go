@@ -19,8 +19,16 @@ import (
 	"loom.local/loom/internal/projectregistration"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/projectstate"
-	"loom.local/loom/internal/repostate"
 )
+
+type projectionGitReader struct {
+	root string
+}
+
+func (g *projectionGitReader) Observe(ctx context.Context, root string) (projectstate.GitProjection, error) {
+	g.root = root
+	return (projectstate.GitAdapter{}).Observe(ctx, root)
+}
 
 func TestDeclarationRepositoryProjectionSourcePostgres(t *testing.T) {
 	database, req := projectRepositoryTransactionDatabase(t)
@@ -75,37 +83,30 @@ func TestDeclarationRepositoryProjectionSourcePostgres(t *testing.T) {
 					projectID := state.Project.ProjectID
 					beforeDB := projectionRegistrySnapshot(t, database, projectID)
 					beforeFiles := projectionFileSnapshot(t, root)
-					observer := projectstate.Service{Reader: service, LocalNode: "main"}
+					git := &projectionGitReader{}
+					observer := projectstate.Service{Reader: service, LocalNode: "main", Git: git}
 					for repeat := 0; repeat < 2; repeat++ {
-						source, err := observer.ObserveProjectForProvenance(t.Context(), projectID)
-						if err != nil || len(source.Repositories) != 1 {
+						git.root = ""
+						source, err := observer.ObserveProject(t.Context(), projectID)
+						if err != nil || len(source.Members) != 1 {
 							t.Fatalf("source=%#v err=%v", source, err)
 						}
-						member := source.Repositories[0]
+						member := source.Members[0]
 						physicalRoot, err := filepath.EvalSymlinks(filepath.Join(root, navigation))
 						if err != nil {
 							t.Fatal(err)
 						}
-						if !member.Owned || !member.Available || member.RepositoryRoot != physicalRoot || member.NavigationPath != navigation || member.MembershipSourcePath != sourceRef || member.Projection.RelativeSource != memberPath || member.SourceVersion != state.Members[0].ObservationRevision || member.Projection.SourceBindingDigest != state.Members[0].SourceBindingDigest || member.Projection.ObservationPosture != projects.ProjectRepositoryObservationObserved {
-							t.Fatalf("source fidelity mismatch: %#v", member)
+						if member.RepositoryOwnerProjectID != projectID || git.root != physicalRoot ||
+							member.RelativeSource != memberPath || member.SourceBindingDigest != state.Members[0].SourceBindingDigest ||
+							source.Source.SourceRevision != state.Source.SourceRevision ||
+							member.ObservationPosture != projects.ProjectRepositoryObservationObserved ||
+							member.Git == nil || !member.Git.RootMatchesMember {
+							t.Fatalf("source fidelity mismatch: %#v root=%q", member, git.root)
 						}
-						projected := (repostate.ProvenanceAdapter{}).ProjectForProvenance(t.Context(), member)
-						if !projected.Available || projected.Extraction.TrackingStatus != repostate.TrackingNotEnabled {
-							t.Fatalf("optional .repo posture changed: %#v", projected)
+						if member.DevelopmentState.Posture != projectstate.DevelopmentStateNotEnabled {
+							t.Fatalf("optional .repo posture changed: %#v", member.DevelopmentState)
 						}
-						found := false
-						for _, field := range projected.Extraction.DiscoveryFields {
-							if field.Name == "navigation_path" {
-								found = true
-								if field.Value != navigation || field.Source.Path != sourceRef || field.Source.Digest != state.Members[0].SourceBindingDigest {
-									t.Fatalf("actual extractor attribution=%#v", field)
-								}
-							}
-						}
-						if !found {
-							t.Fatal("actual extractor omitted navigation")
-						}
-						for _, portable := range []any{state, source.Projection, projected.Extraction} {
+						for _, portable := range []any{state, source} {
 							payload, err := json.Marshal(portable)
 							if err != nil || strings.Contains(string(payload), root) || strings.Contains(string(payload), physicalRoot) {
 								t.Fatalf("portable JSON leaked root: %s err=%v", payload, err)
@@ -137,7 +138,7 @@ func TestDeclarationRepositoryProjectionSourcePostgres(t *testing.T) {
 						if _, err := database.Exec(`UPDATE projects.project_repository_sources SET `+assignment+` WHERE project_id=$1`, projectID, root+"/outside-binding.yaml"); err != nil {
 							t.Fatal(err)
 						}
-						_, readErr := observer.ObserveProjectForProvenance(t.Context(), projectID)
+						_, readErr := observer.ObserveProject(t.Context(), projectID)
 						if _, err := database.Exec(`UPDATE projects.project_repository_sources SET `+assignment+` WHERE project_id=$1`, projectID, original); err != nil {
 							t.Fatal(err)
 						}

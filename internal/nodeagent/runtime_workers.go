@@ -553,7 +553,7 @@ func processPolledMessage(ctx context.Context, client Client, store Store, runti
 		}
 	}
 
-	var applicationOutbox *noderuntime.OutboxItem
+	var durableResult *noderuntime.OutboxItem
 	var applicationDispatch routing.RemoteDispatchPayload
 	if message.Kind == communication.KindCapabilityDispatch && json.Unmarshal(message.PayloadJSON, &applicationDispatch) == nil && applicationDispatchOperation(config, applicationDispatch) != "" {
 		// Never ACK a failed durability barrier. Main must redeliver the dispatch.
@@ -564,14 +564,23 @@ func processPolledMessage(ctx context.Context, client Client, store Store, runti
 		if e != nil {
 			return ProcessedMessage{}, e
 		}
-		applicationOutbox = &queued
+		durableResult = &queued
+	}
+	messageCorrelationID := nodeAgentMessageCorrelationID(fallbackCorrelationID, message)
+	retiredServiceResult := resultInput != nil && resultInput.Payload.ErrorCode == retiredServiceOperationCode
+	if retiredServiceResult {
+		queued, err := queueRetiredServiceResult(runtimeStore, *resultInput, messageCorrelationID, message.CommunicationMessageID)
+		if err != nil {
+			return ProcessedMessage{}, err
+		}
+		durableResult = &queued
 	}
 
 	ackOutbox, err := runtimeStore.QueueOutbox(noderuntime.OutboxItem{
 		Kind:            noderuntime.OutboxKindMessageAck,
 		Status:          noderuntime.OutboxStatusPending,
 		IdempotencyKey:  ackInput.IdempotencyKey,
-		CorrelationID:   nodeAgentMessageCorrelationID(fallbackCorrelationID, message),
+		CorrelationID:   messageCorrelationID,
 		PayloadJSON:     sanitizedJSON(ackInput),
 		SourceWorkerKey: noderuntime.WorkerKeyPoll,
 		SourceMessageID: message.CommunicationMessageID,
@@ -580,7 +589,6 @@ func processPolledMessage(ctx context.Context, client Client, store Store, runti
 		return ProcessedMessage{}, err
 	}
 
-	messageCorrelationID := nodeAgentMessageCorrelationID(fallbackCorrelationID, message)
 	processed := ProcessedMessage{
 		CommunicationMessageID: message.CommunicationMessageID,
 		Kind:                   message.Kind,
@@ -600,8 +608,8 @@ func processPolledMessage(ctx context.Context, client Client, store Store, runti
 	}
 	if resultInput != nil {
 		var resultOutbox noderuntime.OutboxItem
-		if applicationOutbox != nil {
-			resultOutbox = *applicationOutbox
+		if durableResult != nil {
+			resultOutbox = *durableResult
 		} else {
 			resultOutbox, err = runtimeStore.QueueOutbox(noderuntime.OutboxItem{
 				Kind:            noderuntime.OutboxKindCapabilityResult,
@@ -618,7 +626,7 @@ func processPolledMessage(ctx context.Context, client Client, store Store, runti
 		}
 		processed.RuntimeCapabilityResultOutboxID = resultOutbox.LocalOutboxID
 		processed.RuntimeCapabilityResultOutboxStatus = resultOutbox.Status
-		if flush {
+		if flush && (!retiredServiceResult || resultOutbox.Status == noderuntime.OutboxStatusPending || resultOutbox.Status == noderuntime.OutboxStatusFailed) {
 			flushResult := flushOutboxItem(ctx, client, store, runtimeStore, state, resultOutbox)
 			processed.RuntimeCapabilityResultOutboxStatus = flushResult.Status
 			if flushResult.ErrorMessage != "" {

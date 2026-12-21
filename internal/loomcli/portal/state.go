@@ -6,7 +6,6 @@ import (
 	"loom.local/loom/internal/automation"
 	"loom.local/loom/internal/backupcontracts"
 	"loom.local/loom/internal/box"
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/cloudstorage"
 	"loom.local/loom/internal/filetransfer"
 	"loom.local/loom/internal/hermesschedules"
@@ -21,7 +20,6 @@ import (
 	"loom.local/loom/internal/projectdoctor"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/projectwatch"
-	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/search"
 	"loom.local/loom/internal/serviceregistry"
 	"loom.local/loom/internal/storagecatalog"
@@ -59,20 +57,19 @@ type ScreenState struct {
 }
 
 type ScreenData struct {
-	Home         HomeData
-	Doctor       DoctorData
-	Box          BoxData
-	Projects     ProjectsData
-	Services     ServicesData
-	Background   BackgroundData
-	Automations  AutomationsData
-	Jobs         JobsData
-	Notes        NotesData
-	Nodes        NodesData
-	Capabilities CapabilitiesData
-	Database     DatabaseData
-	Storage      StorageData
-	Timeline     TimelineData
+	Home        HomeData
+	Doctor      DoctorData
+	Box         BoxData
+	Projects    ProjectsData
+	Services    ServicesData
+	Background  BackgroundData
+	Automations AutomationsData
+	Jobs        JobsData
+	Notes       NotesData
+	Nodes       NodesData
+	Database    DatabaseData
+	Storage     StorageData
+	Timeline    TimelineData
 }
 
 type HomeData struct {
@@ -178,10 +175,7 @@ type ProjectsData struct {
 	SelectedProject      projects.ProjectDetail
 	RegistrationDetail   projects.ProjectRegistrationDetail
 	BackendAnalysis      *projectdoctor.BackendAnalysisResult
-	Providers            []capabilities.ProviderListItem
 	Services             []serviceregistry.ServiceListItem
-	Capabilities         []capabilities.CapabilityListItem
-	RuntimeBindings      []capabilities.RuntimeBindingInspection
 	Schedules            []automation.Schedule
 	DirectEventEndpoints []automation.DirectEventEndpoint
 	DirectEvents         []automation.DirectEvent
@@ -189,7 +183,6 @@ type ProjectsData struct {
 	InvocationFailures   []automation.Invocation
 	Jobs                 []jobs.Job
 	FailedJobs           []jobs.Job
-	CapabilityCalls      []routing.CapabilityCall
 	WatchedRoots         []mainwatchedroots.RootStatus
 	WatchedRootFindings  []mainwatchedroots.Finding
 	WatchPlan            projectwatch.ProjectWatchPlan
@@ -202,10 +195,8 @@ type ProjectsData struct {
 }
 
 type ServicesData struct {
-	Services         []serviceregistry.ServiceListItem
-	Inspections      map[string]serviceregistry.ServiceInspection
-	ArchivedScopeIDs map[string]bool
-	BoundedLogLines  map[string][]string
+	Services    []serviceregistry.ServiceListItem
+	Inspections map[string]serviceregistry.ServiceInspection
 }
 
 type ProjectSurfaceStatus struct {
@@ -276,7 +267,7 @@ type BackgroundData struct {
 	ArchivedProjects        []projects.Project
 	Maintenance             maintenance.Status
 	MaintenanceFindings     []maintenance.Finding
-	DBStatus                maintenance.DBStatus
+	DatabaseOverview        *maintenance.DatabaseOverview
 	BackupStatus            maintenance.BackupStatus
 	BackupOperations        []maintenance.BackupOperation
 	CloudStatus             cloudstorage.StatusReport
@@ -361,30 +352,6 @@ func (d NodesData) BackupStatusSelectableCount() int {
 	return 1
 }
 
-type CapabilitiesData struct {
-	Providers        []capabilities.ProviderListItem
-	Capabilities     []capabilities.CapabilityListItem
-	Advertisements   []capabilities.ProviderAdvertisement
-	ArchivedProjects []projects.Project
-	Explorer         CapabilityExplorerState
-}
-
-type CapabilityExplorerLevel string
-
-const (
-	CapabilityExplorerNodes        CapabilityExplorerLevel = "nodes"
-	CapabilityExplorerProviders    CapabilityExplorerLevel = "providers"
-	CapabilityExplorerCapabilities CapabilityExplorerLevel = "capabilities"
-)
-
-type CapabilityExplorerState struct {
-	Level            CapabilityExplorerLevel
-	SelectedScope    string
-	SelectedProvider string
-	ExpandedRef      string
-	Query            string
-}
-
 type DatabaseData struct {
 	Objects          []objects.Object
 	IndexStatuses    []search.IndexStatus
@@ -430,8 +397,7 @@ type StorageData struct {
 	CloudStatusAvailable            bool
 	CloudSnapshots                  cloudstorage.SnapshotListResult
 	CloudSnapshotsAvailable         bool
-	DBStatus                        maintenance.DBStatus
-	DBStatusAvailable               bool
+	DatabaseOverview                *maintenance.DatabaseOverview
 	BackupStatus                    maintenance.BackupStatus
 	BackupStatusAvailable           bool
 }
@@ -524,9 +490,7 @@ func ScreenDataFromSnapshot(screen string, snapshot Snapshot) ScreenData {
 		data.Projects = ProjectsData{Explorer: defaultProjectExplorerState()}
 	case ScreenServices:
 		data.Services = ServicesData{
-			Inspections:      map[string]serviceregistry.ServiceInspection{},
-			ArchivedScopeIDs: map[string]bool{},
-			BoundedLogLines:  map[string][]string{},
+			Inspections: map[string]serviceregistry.ServiceInspection{},
 		}
 	case ScreenBackground:
 		data.Background = BackgroundData{
@@ -558,8 +522,6 @@ func ScreenDataFromSnapshot(screen string, snapshot Snapshot) ScreenData {
 			WatchedRoots:        snapshot.WatchedRoots,
 			WatchedRootFindings: snapshot.WatchedRootFindings,
 		}
-	case ScreenCapabilities:
-		data.Capabilities = CapabilitiesData{Explorer: defaultCapabilityExplorerState()}
 	case ScreenDatabase:
 		data.Database = DatabaseData{}
 	case ScreenStorage:
@@ -594,7 +556,7 @@ func partialAppliesToScreen(screen, source string) bool {
 		return true
 	case ScreenProjects:
 		switch source {
-		case "projects", "project_detail", "project_registration", "project_providers", "project_capabilities", "project_runtime_bindings", "project_schedules", "project_direct_event_endpoints", "project_direct_events", "project_invocations", "project_invocation_failures", "project_jobs", "project_failed_jobs", "project_capability_calls", "project_watched_roots", "project_watched_root_findings", "project_watch_plan", "project_sync_status", "project_backup_status":
+		case "projects", "project_detail", "project_registration", "project_schedules", "project_direct_event_endpoints", "project_direct_events", "project_invocations", "project_invocation_failures", "project_jobs", "project_failed_jobs", "project_watched_roots", "project_watched_root_findings", "project_watch_plan", "project_sync_status", "project_backup_status":
 			return true
 		}
 	case ScreenServices:
@@ -627,11 +589,6 @@ func partialAppliesToScreen(screen, source string) bool {
 	case ScreenNodes:
 		switch source {
 		case "nodes", "watched_roots", "watched_root_findings", "watched_root_backup_status", "watched_root_backup_batches", "watched_root_backup_items", "sync_status", "sync_batches", "sync_conflicts", "sync_replicas", "private_backups", "deletion_requests":
-			return true
-		}
-	case ScreenCapabilities:
-		switch source {
-		case "providers", "capabilities", "provider_advertisements":
 			return true
 		}
 	case ScreenDatabase:

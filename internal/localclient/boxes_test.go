@@ -41,7 +41,7 @@ func TestBoxContextSurvivesSpecializedTransports(t *testing.T) {
 			t.Errorf("missing Company context on %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"ok":true,"data":{"project_id":"project_ref","resource":"source","action":"check","state":"ready"}}`)
+		_, _ = io.WriteString(w, `{"ok":true,"data":{"schema_version":"`+projectcontracts.DeclarationResultSchemaV05+`"}}`)
 	}))
 	defer server.Close()
 	client, err := NewHTTP(server.URL)
@@ -52,11 +52,7 @@ func TestBoxContextSurvivesSpecializedTransports(t *testing.T) {
 	ctx := context.Background()
 	checks := []func() error{
 		func() error {
-			_, err := doProvenanceJSON[json.RawMessage](client, ctx, http.MethodGet, "/v1/provenance/search", "corr_box", nil, false)
-			return err
-		},
-		func() error {
-			_, err := declarationJSON[projectcontracts.ProjectActionResult](client, ctx, http.MethodPost, "/v1/projects/apply", "corr_box", map[string]string{})
+			_, err := declarationJSON[projectcontracts.DeclarationResult](client, ctx, http.MethodPost, "/v1/projects/apply", "corr_box", map[string]string{})
 			return err
 		},
 		func() error {

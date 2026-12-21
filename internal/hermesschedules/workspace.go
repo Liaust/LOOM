@@ -16,6 +16,7 @@ type WorkspaceRequest struct {
 	Source           Source         `json:"source"`
 	Profile          string         `json:"profile"`
 	BoxID            string         `json:"box_id,omitempty"`
+	IncludeNames     bool           `json:"include_names,omitempty"`
 	ID               string         `json:"id,omitempty"`
 	ExpectedRevision string         `json:"expected_revision,omitempty"`
 	Token            string         `json:"token,omitempty"`
@@ -38,6 +39,9 @@ func (c ProjectClient) WorkspaceCall(ctx context.Context, req WorkspaceRequest) 
 }
 
 func validWorkspaceSelection(req WorkspaceRequest) bool {
+	if req.IncludeNames && req.Operation != "workspace_info" {
+		return false
+	}
 	if req.BoxID == "" {
 		return req.Profile == "mina"
 	}

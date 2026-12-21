@@ -27,8 +27,22 @@ func TestNotesBM25CandidateQuery(t *testing.T) {
 	}
 }
 
+func TestNotesBM25FileCandidatesApplyPhysicalScopeBeforeTopK(t *testing.T) {
+	input := NotesSearchInput{Query: "orchid", Mode: NotesSearchModeLexical, Path: "/synthetic/Storage/Filed",
+		Limit: 34, RequireCurrent: true, SourceLifecycle: SourceLifecycleFilterAll, fileView: true, discoveryLimit: 30}
+	query, err := buildBM25NotesLexicalCandidates(input, notesLexicalVariants(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := strings.Index(query.SQL, "starts_with((SELECT CASE WHEN c.source_lifecycle='archived'")
+	topK := strings.Index(query.SQL, "ORDER BY pdb.score(d.id) DESC,d.id_sort LIMIT 544")
+	if prefix < 0 || topK < prefix || strings.Contains(query.SQL, input.Path) || query.Args[len(query.Args)-1] != input.Path {
+		t.Fatalf("expected the parameterized physical folder before compact BM25 Top-K")
+	}
+}
+
 func TestNotesBM25LiteralRouting(t *testing.T) {
-	for _, input := range []NotesSearchInput{{Query: "ab"}, {Query: "file/path.md"}, {Query: "exact_identifier"}, {Query: "10369330688", Phrases: []string{"10369330688"}}, {Query: "tag", Tags: []string{"tag"}}} {
+	for _, input := range []NotesSearchInput{{Query: "ab"}, {Query: "file/path.md"}, {Query: "exact_identifier"}, {Query: "90000000013", Phrases: []string{"90000000013"}}, {Query: "tag", Tags: []string{"tag"}}} {
 		if !notesBM25LiteralQuery(input) {
 			t.Errorf("literal route missing: %+v", input)
 		}
@@ -60,7 +74,8 @@ func TestNotesBM25ExcerptsOnlySelectedIDs(t *testing.T) {
 	}
 	for _, fragment := range []string{"bm25_excerpts AS MATERIALIZED", "paradedb.snippet(d.body", "max_num_chars=>700",
 		"d.id=ANY(ARRAY(SELECT DISTINCT id FROM wanted))", "LIMIT (SELECT count(DISTINCT id) FROM wanted)",
-		"LEFT JOIN bm25_excerpts bx ON bx.id=sd.search_document_id", "COALESCE(NULLIF(bx.excerpt,''),CASE"} {
+		"LEFT JOIN bm25_excerpts bx ON bx.id=sd.search_document_id", "COALESCE(NULLIF(bx.excerpt,''),CASE",
+		"ranked.tag_match,bx.id IS NOT NULL,ranked.phrase_match"} {
 		if !strings.Contains(query.SQL, fragment) {
 			t.Fatalf("missing bounded engine excerpt contract: %s", fragment)
 		}

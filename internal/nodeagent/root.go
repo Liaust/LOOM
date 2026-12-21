@@ -17,6 +17,7 @@ import (
 	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/communication"
 	"loom.local/loom/internal/correlation"
+	"loom.local/loom/internal/filesystemconnector"
 	noderuntime "loom.local/loom/internal/nodeagent/runtime"
 	"loom.local/loom/internal/nodes"
 	"loom.local/loom/internal/response"
@@ -50,6 +51,16 @@ func NewRootCommand() *cobra.Command {
 	cmd.PersistentFlags().StringVar(&opts.dataDir, "data-dir", "", "Node-agent data directory")
 	cmd.PersistentFlags().BoolVar(&opts.jsonOutput, "json", false, "Render machine-readable JSON")
 	cmd.PersistentFlags().StringVar(&opts.correlationID, "correlation-id", "", "Correlation ID for remote requests")
+	cmd.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		if nodeAgentReadOnlyCommand(cmd.CommandPath()) {
+			return nil
+		}
+		store, err := opts.store()
+		if err != nil {
+			return err
+		}
+		return validateStoreWriter(store, os.Geteuid())
+	}
 
 	cmd.AddCommand(newVersionCommand(&opts))
 	cmd.AddCommand(newInitCommand(&opts))
@@ -61,8 +72,6 @@ func NewRootCommand() *cobra.Command {
 	cmd.AddCommand(newRuntimeWorkersCommand(&opts))
 	cmd.AddCommand(newRuntimeOutboxCommand(&opts))
 	cmd.AddCommand(newRuntimeInboxCommand(&opts))
-	cmd.AddCommand(newProvidersCommand(&opts))
-	cmd.AddCommand(newAdvertiseCommand(&opts))
 	cmd.AddCommand(newFilesystemCommand(&opts))
 	cmd.AddCommand(newWatchedRootsCommand(&opts))
 	cmd.AddCommand(newSyncCommand(&opts))
@@ -149,7 +158,7 @@ func newInitCommand(opts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&config.RuntimeClass, "runtime-class", defaultRuntimeClass, "Runtime complexity class")
 	cmd.Flags().IntVar(&config.HeartbeatIntervalSeconds, "heartbeat-interval", defaultHeartbeatIntervalSeconds, "Heartbeat interval in seconds")
 	cmd.Flags().IntVar(&config.PollIntervalSeconds, "poll-interval", defaultPollIntervalSeconds, "Poll interval in seconds")
-	cmd.Flags().StringVar(&config.ServiceManager.AllowlistPath, "service-allowlist", "", "Reviewed service allowlist path")
+	cmd.Flags().StringVar(&config.ServiceManager.AllowlistPath, "service-allowlist", "", "Reviewed service allowlist for project archive safeguards")
 	cmd.Flags().StringVar(&config.ServiceManager.ApplicationSocketPath, "application-socket", "", "Root-owned application helper socket")
 	cmd.Flags().StringVar(&config.ServiceManager.HelperPath, "service-manager-helper", "", "Linux service-manager helper path")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing config and reset state")
@@ -899,6 +908,14 @@ func buildAckInput(state State, message communication.Message) communication.Ack
 	return ackInput
 }
 
+func nodeSystemProviderAddress(nodeKey string) string {
+	segment := filesystemconnector.NormalizeAddressSegment(nodeKey)
+	if segment == "" {
+		segment = "node"
+	}
+	return capabilities.NodeSystemProviderAddress(segment)
+}
+
 func buildCapabilityResultInput(ctx context.Context, config Config, state State, store Store, message communication.Message) (routing.RemoteResultInput, error) {
 	var dispatch routing.RemoteDispatchPayload
 	if err := json.Unmarshal(message.PayloadJSON, &dispatch); err != nil {
@@ -934,6 +951,15 @@ func buildCapabilityResultInput(ctx context.Context, config Config, state State,
 	}
 
 	switch {
+	case dispatch.RuntimeBinding != nil:
+		failure := rejectRuntimeBinding(*dispatch.RuntimeBinding)
+		payload.ExecutionStatus = routing.CapabilityCallStatusFailed
+		payload.ErrorCode, payload.ErrorMessage = failure.Code, failure.Message
+		payload.ResultJSON = objectJSON(map[string]any{})
+		if failure.Code == retiredServiceOperationCode {
+			// No execution took place. Keep the refusal stable across redelivery.
+			payload.StartedAt, payload.CompletedAt = nil, nil
+		}
 	case isProjectArchiveQuiescenceDispatch(config, dispatch):
 		result, err := executeProjectArchiveQuiescenceDispatch(ctx, config, store, dispatch)
 		if err != nil {
@@ -943,17 +969,7 @@ func buildCapabilityResultInput(ctx context.Context, config Config, state State,
 			break
 		}
 		payload.ResultJSON = objectOrEmpty(result)
-	case dispatch.RuntimeBinding != nil:
-		result, err := executeRuntimeBindingDispatch(ctx, config, state, dispatch, store)
-		if err != nil {
-			payload.ExecutionStatus = routing.CapabilityCallStatusFailed
-			payload.ErrorCode, payload.ErrorMessage = nodeAgentRuntimeFailure(err)
-			payload.ResultJSON = objectJSON(map[string]any{})
-			break
-		}
-		payload.ResultJSON = objectOrEmpty(result.Result)
-		payload.ResultRefsJSON = objectOrEmpty(result.ResultRefs)
-	case dispatch.CapabilityAddress == capabilities.NodeSystemProviderAddress(addressSegment(config.NodeKey))+".echo":
+	case dispatch.CapabilityAddress == nodeSystemProviderAddress(config.NodeKey)+".echo":
 		text := payloadString(dispatch.Input, "text")
 		payload.ResultJSON = objectJSON(map[string]any{
 			"echo":     text,
@@ -961,7 +977,7 @@ func buildCapabilityResultInput(ctx context.Context, config Config, state State,
 			"node_id":  state.NodeID,
 			"node_key": config.NodeKey,
 		})
-	case dispatch.CapabilityAddress == capabilities.NodeSystemProviderAddress(addressSegment(config.NodeKey))+".status.read":
+	case dispatch.CapabilityAddress == nodeSystemProviderAddress(config.NodeKey)+".status.read":
 		lastHeartbeat := ""
 		if state.LastHeartbeat != nil {
 			lastHeartbeat = state.LastHeartbeat.ReceivedAt.UTC().Format(time.RFC3339)
@@ -1020,13 +1036,6 @@ func buildCapabilityResultInput(ctx context.Context, config Config, state State,
 			"dispatch_message_id": message.CommunicationMessageID,
 		}),
 	}, nil
-}
-
-func nodeAgentRuntimeFailure(err error) (string, string) {
-	if code, message, ok := routing.RuntimeFailureCode(err); ok {
-		return code, message
-	}
-	return "node_agent.runtime_execution_failed", err.Error()
 }
 
 func objectOrEmpty(raw json.RawMessage) json.RawMessage {

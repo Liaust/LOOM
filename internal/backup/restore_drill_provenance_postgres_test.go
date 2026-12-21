@@ -28,6 +28,7 @@ import (
 
 	"loom.local/loom/internal/backupstrategy"
 	"loom.local/loom/internal/maintenance"
+	"loom.local/loom/internal/migrations"
 	"loom.local/loom/internal/provenance"
 	"loom.local/loom/internal/restoreauthority"
 )
@@ -47,31 +48,12 @@ func TestProvenanceRestoreDrillComparesCompleteLogicalLedgerPostgres(t *testing.
 		t.Fatal(err)
 	}
 	downgradeBackupTestLedgerToHeadSix(t, ctx, sourcePool)
-	store, err := provenance.NewStore(sourcePool)
-	if err != nil {
-		t.Fatal(err)
-	}
 	registeredAt := time.Date(2026, 8, 29, 18, 0, 0, 0, time.UTC)
-	candidateID := provenance.SemanticID("00000000-0000-4000-8000-00000000b501")
-	sourceID := provenance.SemanticID("00000000-0000-4000-8000-00000000b502")
 	sensitive := json.RawMessage(`{"credential":"semantic-payload-MUST-NOT-LEAK"}`)
-	if err := store.AppendCandidate(ctx, provenance.Candidate{
-		ID: candidateID, SchemaVersion: provenance.SchemaVersion, State: "pending", Domain: "test", Visibility: "private",
-		RecordKind: "decision", Claim: "claim-body-MUST-NOT-LEAK", RecordContext: "context", AssertionPosture: "reported",
-		ProducerID: "producer", RegisteredAt: registeredAt, Submitted: sensitive, Payload: sensitive,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	locator := "git+file:///fixture"
-	digest := "sha256:" + strings.Repeat("c", 64)
-	excerpt := "source-excerpt-MUST-NOT-LEAK"
-	if err := store.AppendSourceReference(ctx, provenance.SourceReference{
-		ID: sourceID, CandidateID: &candidateID, SchemaVersion: provenance.SchemaVersion, SourceKind: "git", Status: "resolved",
-		VerificationPosture: "content_verified", ResolverName: "git", ResolverVersion: "1.0", ResolutionAt: registeredAt,
-		CanonicalLocator: &locator, ContentDigest: &digest, SourceContext: &excerpt, Submitted: sensitive, Payload: sensitive,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	appendRestoreDrillFixture(t, ctx, sourcePool, registeredAt,
+		"00000000-0000-4000-8000-00000000b501", "00000000-0000-4000-8000-00000000b502",
+		"claim-body-MUST-NOT-LEAK", "git+file:///fixture", "content_verified",
+		"sha256:"+strings.Repeat("c", 64), "source-excerpt-MUST-NOT-LEAK", sensitive)
 
 	before, err := provenance.SnapshotLedgerAtHead(ctx, sourcePool, sourceDatabase, 6)
 	if err != nil {
@@ -108,23 +90,10 @@ func TestProvenanceRestoreDrillComparesCompleteLogicalLedgerPostgres(t *testing.
 	// Mutable live state advances after package creation. Historical recovery
 	// correctness must remain bound to the declared package snapshot, not this
 	// later source state.
-	secondCandidateID := provenance.SemanticID("00000000-0000-4000-8000-00000000b503")
-	secondSourceID := provenance.SemanticID("00000000-0000-4000-8000-00000000b504")
-	secondCanonicalLocator := "repo://loom/restore-drill/live-after-package"
-	if err := store.AppendCandidate(ctx, provenance.Candidate{
-		ID: secondCandidateID, SchemaVersion: provenance.SchemaVersion, State: "pending", Domain: "test", Visibility: "private",
-		RecordKind: "decision", Claim: "later-live-claim", RecordContext: "later", AssertionPosture: "reported",
-		ProducerID: "producer", RegisteredAt: registeredAt.Add(2 * time.Minute), Submitted: json.RawMessage(`{}`), Payload: json.RawMessage(`{}`),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.AppendSourceReference(ctx, provenance.SourceReference{
-		ID: secondSourceID, CandidateID: &secondCandidateID, SchemaVersion: provenance.SchemaVersion, SourceKind: "git", Status: "resolved",
-		VerificationPosture: "locator_verified", ResolverName: "git", ResolverVersion: "1.0", ResolutionAt: registeredAt.Add(2 * time.Minute),
-		CanonicalLocator: &secondCanonicalLocator, Submitted: json.RawMessage(`{}`), Payload: json.RawMessage(`{}`),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	appendRestoreDrillFixture(t, ctx, sourcePool, registeredAt.Add(2*time.Minute),
+		"00000000-0000-4000-8000-00000000b503", "00000000-0000-4000-8000-00000000b504",
+		"later-live-claim", "repo://loom/restore-drill/live-after-package", "locator_verified",
+		nil, nil, json.RawMessage(`{}`))
 	liveAfterPackage, err := provenance.SnapshotLedgerAtHead(ctx, sourcePool, sourceDatabase, 6)
 	if err != nil || liveAfterPackage.GraphDigest == before.GraphDigest {
 		t.Fatalf("live source did not advance independently: %#v err=%v", liveAfterPackage, err)
@@ -160,7 +129,7 @@ func TestProvenanceRestoreDrillComparesCompleteLogicalLedgerPostgres(t *testing.
 	if _, err := tamperedPool.Exec(ctx, `ALTER TABLE provenance.source_references DISABLE TRIGGER reject_ledger_mutation`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tamperedPool.Exec(ctx, `DELETE FROM provenance.source_references WHERE id=$1`, string(sourceID)); err != nil {
+	if _, err := tamperedPool.Exec(ctx, `DELETE FROM provenance.source_references WHERE id=$1`, "00000000-0000-4000-8000-00000000b502"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tamperedPool.Exec(ctx, `ALTER TABLE provenance.source_references ENABLE TRIGGER reject_ledger_mutation`); err != nil {
@@ -266,7 +235,14 @@ func TestRestoreAuthorityDisposableOperationalAndHistoricalProvenancePostgres(t 
 	}
 
 	authority, stopAuthority := startBackupPostgresRestoreAuthority(t, adminConfig)
-	operational := createBackupPostgresOperationalPackage(t, adminConfig)
+	// The external smoke fixture must migrate its source from this checkout.
+	// Choose the expected head from the fixture's files, independently of its dump.
+	migrationsDir := filepath.Join("..", "..", "migrations")
+	schemaHead, err := migrations.LatestVersion(migrationsDir)
+	if err != nil || schemaHead == 0 {
+		t.Fatalf("smoke fixture migration inventory is unavailable: %v", err)
+	}
+	operational := createBackupPostgresOperationalPackage(t, adminConfig, schemaHead)
 	t.Run("ordinary_comment_fidelity", func(t *testing.T) {
 		sourceDatabase := fmt.Sprintf("loom_comment_source_%d_%d", os.Getpid(), backupDatabaseSequence.Add(1))
 		if _, err := adminPool.Exec(ctx, `CREATE DATABASE `+pgx.Identifier{sourceDatabase}.Sanitize()+` OWNER loom`); err != nil {
@@ -444,7 +420,7 @@ func TestRestoreAuthorityDisposableOperationalAndHistoricalProvenancePostgres(t 
 		PackageDir: operational.PackageDir, ExpectedManifestSHA256: operational.ManifestSHA256,
 		ExpectedPackageID: operational.Verification.PackageID,
 		TargetDatabase:    operationalTarget, ActiveDatabase: "loom_main", Owner: "loom",
-		Authority: authority, Runner: runner,
+		MigrationsDir: migrationsDir, Authority: authority, Runner: runner,
 	})
 	if err != nil || operationalResult.Status != "succeeded" || verificationOwner != "loom" || !verificationVector {
 		t.Fatalf("real operational authority restore result=%#v owner=%q vector=%t err=%v", operationalResult, verificationOwner, verificationVector, err)
@@ -694,7 +670,7 @@ func startBackupPostgresRestoreAuthority(t *testing.T, adminConfig *pgxpool.Conf
 	return client, stop
 }
 
-func createBackupPostgresOperationalPackage(t *testing.T, adminConfig *pgxpool.Config) backupstrategy.OperationalPackageCreateResult {
+func createBackupPostgresOperationalPackage(t *testing.T, adminConfig *pgxpool.Config, schemaHead int64) backupstrategy.OperationalPackageCreateResult {
 	t.Helper()
 	root := t.TempDir()
 	packages := filepath.Join(root, "packages")
@@ -713,13 +689,13 @@ func createBackupPostgresOperationalPackage(t *testing.T, adminConfig *pgxpool.C
 		return path
 	}
 	migrationRaw, err := json.Marshal(backupstrategy.OperationalMigrationState{
-		Schema: backupstrategy.OperationalMigrationStateSchema, CurrentVersion: 61, LatestVersion: 61, Status: "ok",
+		Schema: backupstrategy.OperationalMigrationStateSchema, CurrentVersion: schemaHead, LatestVersion: schemaHead, Status: "ok",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	result, err := backupstrategy.CreateOperationalPackage(context.Background(), backupstrategy.OperationalPackageCreateInput{
-		PackagesRoot: packages, PackageID: "operational-authority-real", CreatedAt: time.Date(2026, 9, 2, 10, 0, 0, 0, time.UTC), SchemaHead: 61,
+		PackagesRoot: packages, PackageID: "operational-authority-real", CreatedAt: time.Date(2026, 9, 2, 10, 0, 0, 0, time.UTC), SchemaHead: schemaHead,
 		PostgresDump: func(ctx context.Context, destination string) error {
 			_, err := runBackupPostgresCommand(ctx, adminConfig, "loom", "pg_dump", []string{"--format=custom", "--file", destination, "--dbname", "loom_main"}, nil)
 			return err
@@ -973,5 +949,26 @@ func runPostgresUtility(t *testing.T, config *pgxpool.Config, name string, args 
 	)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("%s failed: %v: %s", name, err, strings.TrimSpace(string(output)))
+	}
+}
+
+func appendRestoreDrillFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, registeredAt time.Time, candidateID, sourceID, claim, locator, verification string, digest, excerpt any, payload json.RawMessage) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO provenance.candidates (
+			id, schema_version, state, domain, visibility, record_kind, claim,
+			record_context, assertion_posture, producer_id, registered_at, submitted_json, payload_json
+		) VALUES ($1, '1.0', 'pending', 'test', 'private', 'decision', $2, 'test', 'reported', 'producer', $3, $4, $4)
+	`, candidateID, claim, registeredAt, payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO provenance.source_references (
+			id, candidate_id, schema_version, source_kind, status, verification_posture,
+			resolver_name, resolver_version, resolution_at, canonical_locator, content_digest,
+			source_context, submitted_json, payload_json
+		) VALUES ($1, $2, '1.0', 'git', 'resolved', $3, 'git', '1.0', $4, $5, $6, $7, $8, $8)
+	`, sourceID, candidateID, verification, registeredAt, locator, digest, excerpt, payload); err != nil {
+		t.Fatal(err)
 	}
 }

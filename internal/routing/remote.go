@@ -14,23 +14,19 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/communication"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/nodes"
 	"loom.local/loom/internal/requestctx"
 )
 
-func (s Service) dispatchRemote(ctx context.Context, req requestctx.Context, plan RoutePlan, route Route, call CapabilityCall, input json.RawMessage, idempotencyKey string, eventIDs []string) (Route, CapabilityCall, string, []string, error) {
+func (s Service) dispatchRemote(ctx context.Context, plan RoutePlan, route Route, call CapabilityCall, input json.RawMessage, idempotencyKey string) (Route, CapabilityCall, string, error) {
 	if plan.RouteKind != RouteKindRemote {
-		return Route{}, CapabilityCall{}, "", eventIDs, fmt.Errorf("route is not remote")
+		return Route{}, CapabilityCall{}, "", fmt.Errorf("route is not remote")
 	}
-	snapshot, err := s.runtimeBindingSnapshotForPlan(ctx, plan)
-	if err != nil {
-		return Route{}, CapabilityCall{}, "", eventIDs, err
-	}
-	runtimeMetadata := remoteDispatchRuntimeMetadata(snapshot)
+	runtimeMetadata := mustJSON(map[string]any{
+		"source": "routing.remote_dispatch", "slice": "11_part_2", "route_kind": RouteKindRemote,
+	})
 	payload := RemoteDispatchPayload{
 		RouteID:              route.RouteID,
 		CapabilityCallID:     call.CapabilityCallID,
@@ -48,19 +44,18 @@ func (s Service) dispatchRemote(ctx context.Context, req requestctx.Context, pla
 		Input:                objectOrDefault(input),
 		IdempotencyKey:       strings.TrimSpace(idempotencyKey),
 		RequestedAt:          time.Now().UTC(),
-		RuntimeBinding:       snapshot,
-		Metadata:             objectOrDefault(mustJSON(runtimeMetadata)),
+		Metadata:             runtimeMetadata,
 	}
 	payloadJSON := objectOrDefault(mustJSON(payload))
 	dispatchKey := "capability.dispatch." + call.CapabilityCallID
 
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return Route{}, CapabilityCall{}, "", eventIDs, err
+		return Route{}, CapabilityCall{}, "", err
 	}
 	defer tx.Rollback()
 
-	messageID, messageCreated, err := insertCommunicationMessageTx(ctx, tx, communicationMessageInsert{
+	messageID, _, err := insertCommunicationMessageTx(ctx, tx, communicationMessageInsert{
 		NodeID:           route.TargetNodeID,
 		Direction:        communication.DirectionMainToNode,
 		Kind:             communication.KindCapabilityDispatch,
@@ -70,27 +65,19 @@ func (s Service) dispatchRemote(ctx context.Context, req requestctx.Context, pla
 		RouteID:          route.RouteID,
 		CapabilityCallID: call.CapabilityCallID,
 		PayloadJSON:      payloadJSON,
-		Metadata: objectOrDefault(mustJSON(mergeStringAnyMaps(map[string]any{
-			"source":             "routing.remote_dispatch",
+		Metadata: mergeResultRefs(runtimeMetadata, map[string]any{
 			"capability_address": plan.CapabilityAddress,
 			"provider_address":   plan.ProviderAddress,
-		}, runtimeMetadata))),
+		}),
 	})
 	if err != nil {
-		return Route{}, CapabilityCall{}, "", eventIDs, err
-	}
-	if messageCreated {
-		event, err := appendCommunicationMessageCreatedEvent(ctx, tx, req, messageID, route.TargetNodeID, communication.DirectionMainToNode, communication.KindCapabilityDispatch, communication.StatusAvailable, route.RouteID, call.CapabilityCallID)
-		if err != nil {
-			return Route{}, CapabilityCall{}, "", eventIDs, err
-		}
-		eventIDs = append(eventIDs, event.EventID)
+		return Route{}, CapabilityCall{}, "", err
 	}
 
-	resultRefs := objectOrDefault(mustJSON(mergeStringAnyMaps(map[string]any{
+	resultRefs := mergeResultRefs(runtimeMetadata, map[string]any{
 		"dispatch_message_id": messageID,
 		"dispatch_kind":       communication.KindCapabilityDispatch,
-	}, runtimeMetadata)))
+	})
 	route, err = scanRoute(tx.QueryRowContext(ctx, routeSelectSQL(`
 		UPDATE routing.routes
 		SET status = 'dispatched',
@@ -99,7 +86,7 @@ func (s Service) dispatchRemote(ctx context.Context, req requestctx.Context, pla
 		WHERE route_id = $1
 	`), route.RouteID))
 	if err != nil {
-		return Route{}, CapabilityCall{}, "", eventIDs, err
+		return Route{}, CapabilityCall{}, "", err
 	}
 	call, err = scanCapabilityCall(tx.QueryRowContext(ctx, capabilityCallSelectSQL(`
 		UPDATE routing.capability_calls
@@ -109,91 +96,16 @@ func (s Service) dispatchRemote(ctx context.Context, req requestctx.Context, pla
 		WHERE capability_call_id = $1
 	`), call.CapabilityCallID, resultRefs))
 	if err != nil {
-		return Route{}, CapabilityCall{}, "", eventIDs, err
+		return Route{}, CapabilityCall{}, "", err
 	}
-
-	eventReq := routeEventRequest(req, route)
-	event, err := appendRouteEvent(ctx, tx, eventReq, route, events.TypeRouteDispatched, route.Status, "remote_dispatch_enqueued", map[string]any{
-		"communication_message_id": messageID,
-	})
-	if err != nil {
-		return Route{}, CapabilityCall{}, "", eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	event, err = appendCallEvent(ctx, tx, eventReq, route, call, events.TypeCapabilityCallDispatched, call.Status, "remote_dispatch_enqueued", map[string]any{
-		"communication_message_id": messageID,
-	})
-	if err != nil {
-		return Route{}, CapabilityCall{}, "", eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
 
 	if err := tx.Commit(); err != nil {
-		return Route{}, CapabilityCall{}, "", eventIDs, err
+		return Route{}, CapabilityCall{}, "", err
 	}
 	if s.RemoteDispatchQueued != nil {
 		s.RemoteDispatchQueued(route.TargetNodeID)
 	}
-	return route, call, messageID, eventIDs, nil
-}
-
-func remoteDispatchRuntimeMetadata(snapshot *RuntimeBindingSnapshot) map[string]any {
-	metadata := map[string]any{
-		"source":     "routing.remote_dispatch",
-		"slice":      "11_part_2",
-		"route_kind": RouteKindRemote,
-	}
-	if snapshot != nil {
-		metadata["runtime_kind"] = snapshot.RuntimeKind
-		metadata["runtime_binding_id"] = snapshot.RuntimeBindingID
-		metadata["runtime_snapshot_hash"] = snapshot.SnapshotHash
-	}
-	return metadata
-}
-
-func mergeStringAnyMaps(base map[string]any, extra map[string]any) map[string]any {
-	merged := make(map[string]any, len(base)+len(extra))
-	for key, value := range base {
-		merged[key] = value
-	}
-	for key, value := range extra {
-		merged[key] = value
-	}
-	return merged
-}
-
-func (s Service) runtimeBindingSnapshotForPlan(ctx context.Context, plan RoutePlan) (*RuntimeBindingSnapshot, error) {
-	if strings.TrimSpace(plan.ActiveEndpointVersionID) == "" {
-		return nil, nil
-	}
-	inspection, err := capabilities.NewService(s.DB).InspectRuntimeBinding(ctx, plan.CapabilityAddress)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("load runtime binding snapshot: %w", err)
-	}
-	snapshot := RuntimeBindingSnapshot{
-		RuntimeBindingID:            inspection.Binding.RuntimeBindingID,
-		CapabilityEndpointVersionID: inspection.Binding.CapabilityEndpointVersionID,
-		RuntimeKind:                 inspection.Binding.RuntimeKind,
-		RuntimeConfigJSON:           objectOrDefault(inspection.Binding.RuntimeConfigJSON),
-		InputMappingJSON:            objectOrDefault(inspection.Binding.InputMappingJSON),
-		OutputMappingJSON:           objectOrDefault(inspection.Binding.OutputMappingJSON),
-		Status:                      inspection.Binding.Status,
-		VersionLabel:                inspection.EndpointVersion.VersionLabel,
-		CapturedAt:                  time.Now().UTC(),
-	}
-	if inspection.EndpointVersion.ImplementationHash != nil {
-		snapshot.ImplementationHash = *inspection.EndpointVersion.ImplementationHash
-	}
-	raw, err := json.Marshal(snapshot)
-	if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256(raw)
-	snapshot.SnapshotHash = "sha256:" + hex.EncodeToString(sum[:])
-	return &snapshot, nil
+	return route, call, messageID, nil
 }
 
 func (s Service) IngestRemoteResult(ctx context.Context, req requestctx.Context, input RemoteResultInput) (RemoteResultOutcome, error) {
@@ -289,7 +201,7 @@ func (s Service) IngestRemoteResult(ctx context.Context, req requestctx.Context,
 		}
 	}
 
-	messageID, messageCreated, err := insertCommunicationMessageTx(ctx, tx, communicationMessageInsert{
+	messageID, _, err := insertCommunicationMessageTx(ctx, tx, communicationMessageInsert{
 		NodeID:              node.NodeID,
 		Direction:           communication.DirectionNodeToMain,
 		Kind:                communication.KindCapabilityResult,
@@ -306,14 +218,6 @@ func (s Service) IngestRemoteResult(ctx context.Context, req requestctx.Context,
 	})
 	if err != nil {
 		return RemoteResultOutcome{}, err
-	}
-	eventIDs := []string{}
-	if messageCreated {
-		event, err := appendCommunicationMessageCreatedEvent(ctx, tx, routeEventRequest(req, route), messageID, node.NodeID, communication.DirectionNodeToMain, communication.KindCapabilityResult, communication.StatusAcked, route.RouteID, call.CapabilityCallID)
-		if err != nil {
-			return RemoteResultOutcome{}, err
-		}
-		eventIDs = append(eventIDs, event.EventID)
 	}
 
 	if call.Status == CapabilityCallStatusCompleted || call.Status == CapabilityCallStatusFailed {
@@ -336,13 +240,13 @@ func (s Service) IngestRemoteResult(ctx context.Context, req requestctx.Context,
 			MessageID:      messageID,
 			Route:          route,
 			CapabilityCall: call,
-			EventIDs:       eventIDs,
-			Status:         call.Status,
-			Result:         objectOrDefault(call.ResultJSON),
-			ResultRefs:     objectOrDefault(call.ResultRefsJSON),
-			ErrorCode:      pointerValue(call.ErrorCode),
-			ErrorMessage:   pointerValue(call.ErrorMessage),
-			Idempotent:     true,
+
+			Status:       call.Status,
+			Result:       objectOrDefault(call.ResultJSON),
+			ResultRefs:   objectOrDefault(call.ResultRefsJSON),
+			ErrorCode:    pointerValue(call.ErrorCode),
+			ErrorMessage: pointerValue(call.ErrorMessage),
+			Idempotent:   true,
 		}, nil
 	}
 	if call.Status != CapabilityCallStatusDispatched && call.Status != CapabilityCallStatusExecuting {
@@ -355,9 +259,9 @@ func (s Service) IngestRemoteResult(ctx context.Context, req requestctx.Context,
 		"runtime_metadata":  jsonObject(input.Payload.RuntimeMetadataJSON),
 	})
 	if input.Payload.ExecutionStatus == CapabilityCallStatusCompleted {
-		route, call, eventIDs, err = markRemoteCompletedTx(ctx, tx, routeEventRequest(req, route), route, call, objectOrDefault(input.Payload.ResultJSON), resultRefs, input.Payload.CompletedAt, eventIDs)
+		route, call, err = markRemoteCompletedTx(ctx, tx, route, call, objectOrDefault(input.Payload.ResultJSON), resultRefs, input.Payload.CompletedAt)
 	} else {
-		route, call, eventIDs, err = markRemoteFailedTx(ctx, tx, routeEventRequest(req, route), route, call, strings.TrimSpace(input.Payload.ErrorCode), strings.TrimSpace(input.Payload.ErrorMessage), objectOrDefault(input.Payload.ResultJSON), resultRefs, input.Payload.CompletedAt, eventIDs)
+		route, call, err = markRemoteFailedTx(ctx, tx, route, call, strings.TrimSpace(input.Payload.ErrorCode), strings.TrimSpace(input.Payload.ErrorMessage), objectOrDefault(input.Payload.ResultJSON), resultRefs, input.Payload.CompletedAt)
 	}
 	if err != nil {
 		return RemoteResultOutcome{}, err
@@ -378,12 +282,12 @@ func (s Service) IngestRemoteResult(ctx context.Context, req requestctx.Context,
 		MessageID:      messageID,
 		Route:          route,
 		CapabilityCall: call,
-		EventIDs:       eventIDs,
-		Status:         call.Status,
-		Result:         objectOrDefault(call.ResultJSON),
-		ResultRefs:     objectOrDefault(call.ResultRefsJSON),
-		ErrorCode:      pointerValue(call.ErrorCode),
-		ErrorMessage:   pointerValue(call.ErrorMessage),
+
+		Status:       call.Status,
+		Result:       objectOrDefault(call.ResultJSON),
+		ResultRefs:   objectOrDefault(call.ResultRefsJSON),
+		ErrorCode:    pointerValue(call.ErrorCode),
+		ErrorMessage: pointerValue(call.ErrorMessage),
 	}, nil
 }
 
@@ -450,31 +354,7 @@ func insertCommunicationMessageTx(ctx context.Context, tx *sql.Tx, input communi
 	return messageID, true, nil
 }
 
-func appendCommunicationMessageCreatedEvent(ctx context.Context, tx *sql.Tx, req requestctx.Context, messageID, nodeID, direction, kind, status, routeID, callID string) (events.Event, error) {
-	return events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeCommunicationMessageCreated,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         req.ScopeID,
-		TargetKind:      "communication_message",
-		TargetID:        messageID,
-		RouteID:         routeID,
-		Status:          status,
-		Result:          "created",
-		VisibilityClass: "internal",
-		Payload: map[string]any{
-			"communication_message_id": messageID,
-			"node_id":                  nodeID,
-			"direction":                direction,
-			"kind":                     kind,
-			"status":                   status,
-			"route_id":                 routeID,
-			"capability_call_id":       callID,
-		},
-	})
-}
-
-func markRemoteCompletedTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, route Route, call CapabilityCall, result, resultRefs json.RawMessage, completedAt *time.Time, eventIDs []string) (Route, CapabilityCall, []string, error) {
+func markRemoteCompletedTx(ctx context.Context, tx *sql.Tx, route Route, call CapabilityCall, result, resultRefs json.RawMessage, completedAt *time.Time) (Route, CapabilityCall, error) {
 	route, err := scanRoute(tx.QueryRowContext(ctx, routeSelectSQL(`
 		UPDATE routing.routes
 		SET status = 'completed',
@@ -483,7 +363,7 @@ func markRemoteCompletedTx(ctx context.Context, tx *sql.Tx, req requestctx.Conte
 		WHERE route_id = $1
 	`), route.RouteID, completedAt))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
 	call, err = scanCapabilityCall(tx.QueryRowContext(ctx, capabilityCallSelectSQL(`
 		UPDATE routing.capability_calls
@@ -495,22 +375,12 @@ func markRemoteCompletedTx(ctx context.Context, tx *sql.Tx, req requestctx.Conte
 		WHERE capability_call_id = $1
 	`), call.CapabilityCallID, objectOrDefault(result), objectOrDefault(resultRefs), completedAt))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
-	event, err := appendRouteEvent(ctx, tx, req, route, events.TypeRouteCompleted, route.Status, "remote_result_completed", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	event, err = appendCallEvent(ctx, tx, req, route, call, events.TypeCapabilityCallCompleted, call.Status, "remote_result_completed", nil)
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	return route, call, eventIDs, nil
+	return route, call, nil
 }
 
-func markRemoteFailedTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, route Route, call CapabilityCall, code, message string, result, resultRefs json.RawMessage, completedAt *time.Time, eventIDs []string) (Route, CapabilityCall, []string, error) {
+func markRemoteFailedTx(ctx context.Context, tx *sql.Tx, route Route, call CapabilityCall, code, message string, result, resultRefs json.RawMessage, completedAt *time.Time) (Route, CapabilityCall, error) {
 	route, err := scanRoute(tx.QueryRowContext(ctx, routeSelectSQL(`
 		UPDATE routing.routes
 		SET status = 'failed',
@@ -521,7 +391,7 @@ func markRemoteFailedTx(ctx context.Context, tx *sql.Tx, req requestctx.Context,
 		WHERE route_id = $1
 	`), route.RouteID, code, message, completedAt))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
 	call, err = scanCapabilityCall(tx.QueryRowContext(ctx, capabilityCallSelectSQL(`
 		UPDATE routing.capability_calls
@@ -535,19 +405,9 @@ func markRemoteFailedTx(ctx context.Context, tx *sql.Tx, req requestctx.Context,
 		WHERE capability_call_id = $1
 	`), call.CapabilityCallID, code, message, objectOrDefault(result), objectOrDefault(resultRefs), completedAt))
 	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
+		return Route{}, CapabilityCall{}, err
 	}
-	event, err := appendRouteEvent(ctx, tx, req, route, events.TypeRouteFailed, route.Status, code, map[string]any{"message": message})
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	event, err = appendCallEvent(ctx, tx, req, route, call, events.TypeCapabilityCallFailed, call.Status, code, map[string]any{"message": message})
-	if err != nil {
-		return Route{}, CapabilityCall{}, eventIDs, err
-	}
-	eventIDs = append(eventIDs, event.EventID)
-	return route, call, eventIDs, nil
+	return route, call, nil
 }
 
 func normalizeRemoteResultInput(input RemoteResultInput) RemoteResultInput {

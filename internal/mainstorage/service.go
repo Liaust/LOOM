@@ -53,6 +53,10 @@ func NewService(catalog Catalog, config Config) Service {
 }
 
 func (s Service) RunOnce(ctx context.Context, override Config) (ImportResult, error) {
+	return s.runOnce(ctx, override, nil)
+}
+
+func (s Service) runOnce(ctx context.Context, override Config, changed []string) (ImportResult, error) {
 	started := time.Now()
 	if s.state == nil {
 		return ImportResult{}, fmt.Errorf("main storage service is not configured")
@@ -84,7 +88,7 @@ func (s Service) RunOnce(ctx context.Context, override Config) (ImportResult, er
 	status.Exists = true
 
 	stageStarted := time.Now()
-	scan, err := discoverFiles(config.BackingRoot)
+	scan, err := discoverScopedFiles(ctx, config.BackingRoot, changed)
 	status.Metrics.DiscoverDurationMS = durationMSSince(stageStarted)
 	if err != nil {
 		status.FilesFailed++
@@ -252,7 +256,7 @@ func (s Service) RunOnce(ctx context.Context, override Config) (ImportResult, er
 		CreatedBy: "loom.main_documents_import",
 		Reason:    "main/Documents source path disappeared during import reconciliation; deferred for manual review",
 		Now:       now,
-	}, config)
+	}, config, changed)
 	status.Metrics.ReconcileDurationMS = durationMSSince(stageStarted)
 	if err != nil {
 		status.FilesFailed++
@@ -305,7 +309,7 @@ func (s Service) Reconcile(ctx context.Context, input ReconcileInput) (Reconcile
 		return ReconcileResult{}, fmt.Errorf("main storage service is not configured")
 	}
 	config := normalizeConfig(s.state.config)
-	return s.reconcile(ctx, input, config)
+	return s.reconcile(ctx, input, config, nil)
 }
 
 func (s Service) BackfillRetention(ctx context.Context, input RetentionBackfillInput) (RetentionBackfillResult, error) {
@@ -459,7 +463,7 @@ func (s Service) BackfillRetention(ctx context.Context, input RetentionBackfillI
 	return result, nil
 }
 
-func (s Service) reconcile(ctx context.Context, input ReconcileInput, config Config) (ReconcileResult, error) {
+func (s Service) reconcile(ctx context.Context, input ReconcileInput, config Config, changed []string) (ReconcileResult, error) {
 	if s.state.catalog == nil {
 		return ReconcileResult{}, fmt.Errorf("main storage catalog is not configured")
 	}
@@ -508,13 +512,12 @@ func (s Service) reconcile(ctx context.Context, input ReconcileInput, config Con
 			return result, fmt.Errorf("prepare main documents root: %w", err)
 		}
 	}
-	scan, exists, err := discoverFilesIfExists(config.BackingRoot)
+	scan, err := discoverFilesIfExists(ctx, config.BackingRoot, changed)
 	if err != nil {
 		result.Failed++
 		result.Items = append(result.Items, FileStatus{State: StateFailedImport, Error: err.Error()})
 		return result, err
 	}
-	_ = exists
 	present := map[string]discoveredFile{}
 	for _, file := range scan.Files {
 		present[file.RelativePath] = file
@@ -556,6 +559,9 @@ func (s Service) reconcile(ctx context.Context, input ReconcileInput, config Con
 				StorageEntryID: entry.StorageEntryID,
 				IgnoredReason:  "catalog entry has no logical path",
 			})
+			continue
+		}
+		if !changedPathContains(changed, rel) {
 			continue
 		}
 		if _, ok := present[rel]; ok {
@@ -1044,17 +1050,19 @@ func (r scanResult) ObservationStatuses() []FileStatus {
 	return out
 }
 
-func discoverFiles(root string) (scanResult, error) {
+func discoverScopedFiles(ctx context.Context, root string, changed []string) (scanResult, error) {
 	var result scanResult
 	if err := filepath.WalkDir(root, func(pathValue string, dirEntry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if pathValue == root {
+			if !dirEntry.IsDir() {
+				return fmt.Errorf("main documents root %s must be a real directory", root)
+			}
 			return nil
 		}
-		info, err := dirEntry.Info()
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		rel, err := filepath.Rel(root, pathValue)
@@ -1062,6 +1070,26 @@ func discoverFiles(root string) (scanResult, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+		selected := changedPathContains(changed, rel)
+		if !selected {
+			if !dirEntry.IsDir() {
+				return nil
+			}
+			ancestor := false
+			for _, hint := range changed {
+				if strings.HasPrefix(hint, rel+"/") {
+					ancestor = true
+					break
+				}
+			}
+			if !ancestor {
+				return filepath.SkipDir
+			}
+		}
+		info, err := dirEntry.Info()
+		if err != nil {
+			return err
+		}
 		observation, obsErr := filesystemmeta.DetectPath(pathValue, filesystemmeta.DetectOptions{
 			RootPath:          root,
 			IncludeXattrNames: true,
@@ -1104,7 +1132,7 @@ func discoverFiles(root string) (scanResult, error) {
 				result.Ignored = append(result.Ignored, status)
 				return filepath.SkipDir
 			}
-			if isEmptyDirectory(pathValue) {
+			if selected && isEmptyDirectory(pathValue) {
 				result.Directories = append(result.Directories, status)
 			}
 			return nil
@@ -1145,19 +1173,30 @@ func discoverFiles(root string) (scanResult, error) {
 	return result, nil
 }
 
-func discoverFilesIfExists(root string) (scanResult, bool, error) {
+func changedPathContains(changed []string, rel string) bool {
+	if changed == nil {
+		return true
+	}
+	for _, hint := range changed {
+		if rel == hint || strings.HasPrefix(rel, hint+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func discoverFilesIfExists(ctx context.Context, root string, changed []string) (scanResult, error) {
 	info, err := os.Lstat(root)
 	if os.IsNotExist(err) {
-		return scanResult{}, false, nil
+		return scanResult{}, nil
 	}
 	if err != nil {
-		return scanResult{}, false, err
+		return scanResult{}, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return scanResult{}, true, fmt.Errorf("main documents root %s must be a real directory", root)
+		return scanResult{}, fmt.Errorf("main documents root %s must be a real directory", root)
 	}
-	scan, err := discoverFiles(root)
-	return scan, true, err
+	return discoverScopedFiles(ctx, root, changed)
 }
 
 func isEmptyDirectory(pathValue string) bool {

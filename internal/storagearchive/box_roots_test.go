@@ -87,20 +87,23 @@ func TestMultiBoxHistoricalManifestAndPathTransferHold(t *testing.T) {
 	}
 }
 
-func TestMultiBoxPendingPersonalReviewRetainsOriginalHash(t *testing.T) {
+func TestMultiBoxCommittedPersonalReviewRetainsOriginalHash(t *testing.T) {
 	f := newWorkspaceMoveFixture(t)
 	plan := f.plan(t)
 	review, err := NewWorkspaceMovePlanReview(plan)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.service.ApplyArchive(t.Context(), plan, plan.PlanDigest); err != nil {
+		t.Fatal(err)
+	}
 	f.service.Roots.BoxID, f.service.Roots.Primary = "box_personal", true
-	replanned, err := f.service.ReplanReviewed(t.Context(), review)
-	if err != nil || replanned.PlanDigest != plan.PlanDigest || replanned.BoxID != "" {
-		t.Fatalf("pending Personal plan changed: %s %v", replanned.PlanDigest, err)
+	replay, err := f.service.InspectReviewedOperation(t.Context(), review)
+	if err != nil || replay.Operation.PlanDigest != plan.PlanDigest || replay.Operation.BoxID != "" {
+		t.Fatalf("saved Personal plan changed: %s %v", replay.Operation.PlanDigest, err)
 	}
 	f.service.Roots.Primary = false
-	if _, err := f.service.ReplanReviewed(t.Context(), review); err == nil {
+	if _, err := f.service.InspectReviewedOperation(t.Context(), review); err == nil {
 		t.Fatal("Company adopted an identity-free Personal review")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"loom.local/loom/internal/box"
 	"loom.local/loom/internal/correlation"
@@ -17,13 +18,15 @@ import (
 	"loom.local/loom/internal/knowledge"
 	"loom.local/loom/internal/localclient"
 	"loom.local/loom/internal/notesprojection"
+	"loom.local/loom/internal/search"
 	"loom.local/loom/internal/workers"
 )
 
 func newNotesCommand(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "notes",
-		Short: "Manage LOOM notes knowledge surfaces",
+		Use:     "notes",
+		Short:   "Search indexed Notes or retrieve a cited passage",
+		Example: "  loom notes search \"release notes\" --json\n  loom notes overview --json",
 	}
 	cmd.AddCommand(newNotesOverviewCommand(opts))
 	cmd.AddCommand(newNotesRootsCommand(opts))
@@ -40,6 +43,7 @@ func newNotesCommand(opts *options) *cobra.Command {
 	cmd.AddCommand(newNotesRunCommand(opts))
 	cmd.AddCommand(newNotesConflictsCommand(opts))
 	cmd.AddCommand(newNotesSourceMovesCommand(opts))
+	hideCLIChildren(cmd, "overview", "search", "read", "passage", "conflicts")
 	return cmd
 }
 
@@ -124,6 +128,7 @@ func newNotesRootsCommand(opts *options) *cobra.Command {
 
 func newNotesRootsListCommand(opts *options) *cobra.Command {
 	filter := knowledge.SourceRootFilter{}
+	var counts bool
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List registered notes source roots",
@@ -132,7 +137,12 @@ func newNotesRootsListCommand(opts *options) *cobra.Command {
 			if err != nil {
 				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), loomerrors.Wrap("transport.unavailable", "runtime", "client", "Could not connect to LOOM backend.", err))
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			filter.OmitCounts = !counts
+			timeout := 10 * time.Second
+			if counts {
+				timeout = time.Minute
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), timeout)
 			defer cancel()
 			envelope, err := commandCtx.Client.ListKnowledgeNotesRoots(ctx, commandCtx.CorrelationID, filter)
 			if err != nil {
@@ -146,6 +156,7 @@ func newNotesRootsListCommand(opts *options) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&counts, "counts", false, "also count all readable objects in each root")
 	cmd.Flags().StringVar(&filter.RootKind, "root-kind", "", "filter by root kind")
 	cmd.Flags().StringVar(&filter.SourceCategory, "category", "", "source category: notes, topics, library, or projects")
 	cmd.Flags().StringVar(&filter.NodeKey, "node", "", "filter by node key")
@@ -362,14 +373,41 @@ func notesSearchCommandError(err error) *loomerrors.Error {
 func newNotesSearchCommand(opts *options) *cobra.Command {
 	input := knowledge.NotesSearchInput{}
 	var details bool
+	var source, legacyScope, legacyType string
 	cmd := &cobra.Command{
 		Use:   "search <query>",
-		Short: "Search indexed notes knowledge",
+		Short: "Search published Notes content and available file metadata",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
 				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), loomerrors.New("notes.search_query_required", "knowledge", "query", "Pass one non-empty notes search query."))
 			}
+			if input.Limit < 1 || input.Limit > 100 {
+				return &cliUsageError{errors.New("use a limit from 1 to 100")}
+			}
+			if source == "legacy" {
+				var incompatible bool
+				cmd.LocalNonPersistentFlags().Visit(func(flag *pflag.Flag) {
+					switch flag.Name {
+					case "source", "scope", "type", "project", "limit":
+					default:
+						incompatible = true
+					}
+				})
+				if incompatible {
+					return &cliUsageError{errors.New("the legacy corpus accepts only --project, --scope, --type and --limit")}
+				}
+				return runLegacyNotesSearch(cmd, opts, search.SearchInput{
+					Query: args[0], ProjectRef: input.ProjectRef, ScopeRef: legacyScope, ObjectType: legacyType, Limit: input.Limit,
+				})
+			}
+			if source != "notes" || cmd.Flags().Changed("scope") || cmd.Flags().Changed("type") {
+				return &cliUsageError{errors.New("--source accepts notes or legacy; --scope and --type require legacy")}
+			}
+			if strings.EqualFold(strings.TrimSpace(input.Mode), "ranked") {
+				return runRankedNotesSearch(cmd, opts, args[0], input)
+			}
 			searchInput := mergeNotesSearchCommandInput(knowledge.ParseNotesSearchInput(args[0]), input)
+			searchInput.Limit = min(50, searchInput.Limit)
 			commandCtx, err := resolveCommandContext(opts)
 			if err != nil {
 				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), loomerrors.Wrap("transport.unavailable", "runtime", "client", "Could not connect to LOOM backend.", err))
@@ -380,6 +418,9 @@ func newNotesSearchCommand(opts *options) *cobra.Command {
 				envelope, err := commandCtx.Client.SearchKnowledgeFiles(ctx, commandCtx.CorrelationID, searchInput)
 				if err != nil {
 					return renderError(cmd, opts, commandCtx.CorrelationID, notesSearchCommandError(err))
+				}
+				if envelope.Data.Limit == 0 {
+					envelope.Data.Limit = searchInput.Limit
 				}
 				if opts.jsonOutput {
 					return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope.Data)
@@ -405,14 +446,17 @@ func newNotesSearchCommand(opts *options) *cobra.Command {
 	cmd.Flags().StringVar(&input.SourceNodeKey, "node", "", "filter by source node key")
 	cmd.Flags().StringVar(&input.RootRef, "root", "", "filter by notes source root id, backend key, or source path")
 	cmd.Flags().StringVar(&input.FileClass, "file-class", "", "filter by file class")
-	cmd.Flags().StringVar(&input.Path, "path", "", "filter by relative path substring")
+	cmd.Flags().StringVar(&input.Path, "path", "", "filter by relative path substring, or absolute folder for compact file search")
 	cmd.Flags().StringArrayVar(&input.Tags, "tag", nil, "filter by frontmatter tag; can be repeated")
-	cmd.Flags().StringVar(&input.Mode, "mode", "", "search mode: lexical, semantic, or hybrid")
+	cmd.Flags().StringVar(&input.Mode, "mode", "", "search mode: lexical, semantic, hybrid, or ranked (exact project and root IDs)")
 	cmd.Flags().BoolVar(&input.RequireCurrent, "require-current", false, "exclude published results whose source has a newer revision")
 	cmd.Flags().StringVar(&input.After, "after", "", "include results at or after an RFC3339 timestamp or YYYY-MM-DD date")
 	cmd.Flags().StringVar(&input.Before, "before", "", "include results before an RFC3339 timestamp or YYYY-MM-DD date")
 	cmd.Flags().StringVar(&input.Sort, "sort", "", "result order: relevance, newest, or oldest")
-	cmd.Flags().IntVar(&input.Limit, "limit", 10, "maximum number of results to return")
+	cmd.Flags().IntVar(&input.Limit, "limit", 25, "maximum results (Notes: 1-50; legacy and ranked: see mode limits)")
+	cmd.Flags().StringVar(&source, "source", "notes", "text corpus: notes or legacy")
+	cmd.Flags().StringVar(&legacyScope, "scope", "", "legacy corpus only: filter by scope")
+	cmd.Flags().StringVar(&legacyType, "type", "", "legacy corpus only: filter by object type")
 	addNotesSourceLifecycleFlag(cmd, &input.SourceLifecycle)
 	return cmd
 }
@@ -1037,9 +1081,12 @@ func notesSearchFollowupLine(result knowledge.NotesSearchResult, number int) str
 	if !result.ValidPassageFollowup() {
 		return ""
 	}
-	input := result.PassageFollowup
-	line := fmt.Sprintf("Follow-up [%d]: loom notes passage get %s --object %s --version %s --source-hash %s --source-lifecycle %s\n",
-		number, input.KnowledgeChunkID, input.KnowledgeObjectID, input.KnowledgeObjectVersionID, input.SourceHash, input.SourceLifecycle)
+	return verifiedPassageFollowupLine(result.PassageFollowup, number, "")
+}
+
+func verifiedPassageFollowupLine(input *knowledge.NotesPassageInput, number int, selection string) string {
+	line := fmt.Sprintf("Follow-up [%d]: loom%s notes passage get %s --object %s --version %s --source-hash %s --source-lifecycle %s\n",
+		number, selection, input.KnowledgeChunkID, input.KnowledgeObjectID, input.KnowledgeObjectVersionID, input.SourceHash, input.SourceLifecycle)
 	if len(line) > 512 {
 		return ""
 	}

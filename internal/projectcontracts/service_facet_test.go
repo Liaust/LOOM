@@ -7,32 +7,33 @@ import (
 	"testing"
 )
 
-func TestServicesFacetScaffoldAndValidation(t *testing.T) {
+func TestServicesFacetValidatesExistingOwnerContract(t *testing.T) {
 	result, err := ScaffoldProject(ScaffoldOptions{Name: "Service Project", Slug: "service-project", OwnerNode: "macbook", Preset: PresetMinimal, Facets: []string{"services"}, Directory: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(result.ProjectRoot, ".loom/contracts/services/example.yaml")
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("service example missing: %v", err)
-	}
+	const path = ".loom/contracts/services/project-api.yaml"
+	mustWriteTestFile(t, result.ProjectRoot, path, strings.Replace(validProjectServiceYAML, "target_node: main", "target_node: macbook", 1))
 	analysis := Analyze(result.ProjectRoot)
 	if !analysis.Report.OK || len(analysis.Report.Services) != 1 {
 		t.Fatalf("service scaffold validation: ok=%v services=%#v diagnostics=%#v", analysis.Report.OK, analysis.Report.Services, analysis.Report.Diagnostics)
 	}
 	item := analysis.Report.Services[0]
-	if item.ContractPath != ".loom/contracts/services/example.yaml" || item.Provisioning != "external" || item.ProviderAddress != "macbook@service-project-example" {
+	if item.ContractPath != path || item.Provisioning != "external" || item.ProviderAddress != "macbook@service-project-project-api" {
 		t.Fatalf("unexpected service projection: %#v", item)
 	}
 	plan := BuildPlan(analysis.Loaded, analysis.Report)
 	found := false
 	for _, action := range plan.Actions {
-		if action.Action == "would_register_service_provider" && strings.Contains(action.Description, "external") {
+		if action.Action == "would_register_service_provider" {
+			t.Fatalf("plan still offers to publish a service provider: %#v", action)
+		}
+		if action.TargetRef == "services" && strings.Contains(action.Description, "native owner") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("registration plan did not report external provisioning: %#v", plan.Actions)
+		t.Fatalf("plan did not identify the native service owner: %#v", plan.Actions)
 	}
 }
 

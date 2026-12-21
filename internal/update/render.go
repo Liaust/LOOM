@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 	"time"
 )
@@ -18,14 +19,15 @@ func RenderPlan(w io.Writer, plan UpdatePlan) {
 	fmt.Fprintf(w, "  target flake: %s\n", firstNonEmpty(plan.Nix.TargetFlakeOutput, "-"))
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Migrations")
-	fmt.Fprintf(w, "  current: %d\n", plan.Migrations.CurrentVersion)
-	fmt.Fprintf(w, "  active latest: %d\n", plan.Migrations.ActiveLatestVersion)
-	fmt.Fprintf(w, "  target latest: %d\n", plan.Migrations.TargetLatestVersion)
-	fmt.Fprintf(w, "  pending: %d\n", plan.Migrations.Pending)
+	renderMigrationPlan(w, plan.Migrations)
+	fmt.Fprintln(w)
+	renderPredictedImpact(w, plan)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Backup")
-	fmt.Fprintf(w, "  required: %t\n", plan.Backup.Required)
-	fmt.Fprintf(w, "  command: %s\n", plan.Backup.MinimumCommand)
+	fmt.Fprintf(w, "  verification required: %t\n", plan.Backup.Required)
+	fmt.Fprintf(w, "  coverage: %s\n", plan.BackupScope.RequiredBackup)
+	fmt.Fprintf(w, "  %s\n", plan.Backup.Reason)
+	fmt.Fprintf(w, "  inspect: %s\n", plan.Backup.MinimumCommand)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Rollback")
 	fmt.Fprintf(w, "  class: %s\n", plan.Rollback.Class)
@@ -51,6 +53,99 @@ func RenderPlan(w io.Writer, plan UpdatePlan) {
 	fmt.Fprintf(w, "Plan hash: %s\n", plan.PlanHash)
 }
 
+func renderMigrationPlan(w io.Writer, plan MigrationPlan) {
+	evidence := plan.Evidence
+	if evidence == nil || evidence.CurrentVersionKnown {
+		fmt.Fprintf(w, "  current: %d\n", plan.CurrentVersion)
+	} else {
+		fmt.Fprintln(w, "  current: unknown")
+	}
+	if evidence == nil || evidence.ActiveInventoryComplete {
+		fmt.Fprintf(w, "  active latest: %d\n", plan.ActiveLatestVersion)
+	} else {
+		fmt.Fprintln(w, "  active latest: unknown")
+	}
+	if evidence == nil || evidence.StagedDigest != "" {
+		fmt.Fprintf(w, "  target latest: %d\n", plan.TargetLatestVersion)
+	} else {
+		fmt.Fprintln(w, "  target latest: unknown")
+	}
+	if evidence == nil || evidence.PendingCountKnown {
+		fmt.Fprintf(w, "  pending: %d\n", plan.Pending)
+	} else {
+		fmt.Fprintln(w, "  pending: unknown")
+	}
+	if evidence == nil {
+		return
+	}
+
+	if evidence.RecordedVersionsMatched {
+		fmt.Fprintln(w, "  database: recorded versions match the active migration sequence through the current version")
+	} else if evidence.CurrentVersionKnown {
+		fmt.Fprintln(w, "  database: supplied version, ledger not checked")
+	}
+	switch evidence.AppliedHistory {
+	case migrationHistoryMatched:
+		fmt.Fprintln(w, "  applied history: active and staged files match through the current version")
+	case migrationHistoryNoneApplied:
+		fmt.Fprintln(w, "  applied history: current database version is zero")
+	case migrationHistoryDivergent:
+		fmt.Fprintln(w, "  applied history: active and staged files differ")
+	default:
+		fmt.Fprintln(w, "  applied history: incomplete")
+	}
+	if evidence.StagedDigest != "" {
+		fmt.Fprintf(w, "  staged SQL inventory (%d files): %s\n", len(evidence.StagedFiles), evidence.StagedDigest)
+	}
+	if evidence.PendingCountKnown && plan.Pending > 0 {
+		const maxPrintedMigrations = 24
+		fmt.Fprintln(w, "  SQL files above the current version")
+		var shown int64
+		for _, file := range evidence.StagedFiles {
+			if file.Version <= plan.CurrentVersion {
+				continue
+			}
+			fmt.Fprintf(w, "    %d  %s  sha256:%s\n", file.Version, file.Basename, file.SHA256)
+			shown++
+			if shown == maxPrintedMigrations {
+				break
+			}
+		}
+		if omitted := plan.Pending - shown; omitted > 0 {
+			fmt.Fprintf(w, "    %d more in the JSON plan\n", omitted)
+		}
+	}
+	fmt.Fprintln(w, "  File inspection cannot establish the previously executed SQL, the expected active revision, or the contents of the built Nix package.")
+}
+
+func renderPredictedImpact(w io.Writer, plan UpdatePlan) {
+	impact := plan.ServiceImpact
+	signals := []struct {
+		label         string
+		indicated     bool
+		whenIndicated string
+	}{
+		{"Nix rebuild", plan.Nix.RebuildExpected, "expected"},
+		{"loomd restart", impact.LoomdRestartExpected, "expected"},
+		{"PostgreSQL stays up", impact.PostgresRemainUpExpected, "expected"},
+		{"scheduler pause", impact.SchedulerPauseRecommended, "recommended"},
+		{"direct event endpoint pause", impact.DirectEventPauseRecommended, "recommended"},
+		{"optional worker pause", impact.OptionalWorkerPauseRecommended, "recommended"},
+	}
+
+	fmt.Fprintln(w, "Predicted impact")
+	for _, signal := range signals {
+		status := "not indicated"
+		if signal.indicated {
+			status = signal.whenIndicated
+		}
+		fmt.Fprintf(w, "  %s: %s\n", signal.label, status)
+	}
+	if impact.OptionalWorkerPauseRecommended {
+		fmt.Fprintln(w, "  The built-in maintenance coordinator reports optional worker pauses as unsupported.")
+	}
+}
+
 func RenderStatus(w io.Writer, status UpdateStatus) {
 	fmt.Fprintln(w, "LOOM update status")
 	fmt.Fprintf(w, "State: %s\n", status.StateDir)
@@ -63,6 +158,10 @@ func RenderStatus(w io.Writer, status UpdateStatus) {
 	fmt.Fprintf(w, "History: %d\n", len(status.History))
 	for _, evidence := range status.Reconciliations {
 		fmt.Fprintf(w, "Observation: %s at %s (PID %d; initial status %s)\n", evidence.Status, formatTime(evidence.Readiness.ObservedAt), evidence.Readiness.Process.PID, evidence.InitialStatus)
+	}
+	if status.Active != nil {
+		renderUpdateTimings(w, *status.Active)
+		renderMaintenanceEvidence(w, status.Active.UpdateID, status.Active.Maintenance, nil)
 	}
 	if len(status.Diagnostics) > 0 {
 		fmt.Fprintln(w)
@@ -84,6 +183,7 @@ func RenderManifest(w io.Writer, path string, manifest UpdateManifest) {
 	if manifest.FinishedAt != nil {
 		fmt.Fprintf(w, "Finished: %s\n", formatTime(*manifest.FinishedAt))
 	}
+	renderUpdateTimings(w, manifest)
 	fmt.Fprintf(w, "Rollback: %s\n", manifest.Rollback.Class)
 	if manifest.Readiness != nil {
 		fmt.Fprintf(w, "Readiness: %s at %s (PID %d; migration %d)\n", manifest.Readiness.Process.Executable, formatTime(manifest.Readiness.ObservedAt), manifest.Readiness.Process.PID, manifest.Readiness.MigrationHead)
@@ -100,23 +200,66 @@ func RenderReconcileResult(w io.Writer, result ReconcileResult) {
 	}
 }
 
+// A historical reference proves neither a new capture nor its duration.
+// Only show measured calls, never infer them from the maintenance window.
+func updateTimings(manifest UpdateManifest) (string, string) {
+	elapsed := func(key string) string {
+		raw, _ := manifest.Metadata[key].(string)
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			return "-"
+		}
+		if d < time.Millisecond {
+			return "<1ms"
+		}
+		return d.Round(time.Millisecond).String()
+	}
+	return elapsed("backup_verification_elapsed"), elapsed("nixos_rebuild_elapsed")
+}
+
+func renderUpdateTimings(w io.Writer, manifest UpdateManifest) {
+	verify, rebuild := updateTimings(manifest)
+	if verify != "-" || rebuild != "-" {
+		fmt.Fprintf(w, "Backup verification: %s | NixOS switch: %s\n", verify, rebuild)
+	}
+}
+
 func RenderHistory(w io.Writer, history []UpdateManifest) {
 	if len(history) == 0 {
 		fmt.Fprintln(w, "No update history.")
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "UPDATE\tSTATUS\tSTARTED\tTARGET\tROLLBACK")
+	// Labels are local to this listing. A manifest records a reference, not
+	// when the package was created or whether it is still retained.
+	type point struct{ ref, path string }
+	points := make(map[point]int)
+	fmt.Fprintln(tw, "UPDATE\tSTATUS\tSTARTED\tTARGET\tROLLBACK\tVERIFY\tNIX SWITCH\tBACKUP REF")
 	for _, manifest := range history {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+		label := "-"
+		if strings.TrimSpace(manifest.BackupRef) != "" && strings.TrimSpace(manifest.BackupPath) != "" {
+			p := point{manifest.BackupRef, manifest.BackupPath}
+			if points[p] == 0 {
+				points[p] = len(points) + 1
+			}
+			label = "B" + strconv.Itoa(points[p])
+		}
+		verify, rebuild := updateTimings(manifest)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			manifest.UpdateID,
 			manifest.Status,
 			formatTime(manifest.StartedAt),
 			firstNonEmpty(manifest.Target.ReleaseID, manifest.Target.Path, "-"),
 			manifest.Rollback.Class,
+			verify,
+			rebuild,
+			label,
 		)
 	}
 	_ = tw.Flush()
+	if len(points) > 0 {
+		fmt.Fprintln(w, "Matching labels refer to the same backup within this listing.")
+	}
 }
 
 func RenderReleaseStageResult(w io.Writer, result ReleaseStageResult) {
@@ -205,6 +348,16 @@ func RenderApplyResult(w io.Writer, result ApplyResult) {
 	if result.HistoryPath != "" {
 		fmt.Fprintf(w, "History: %s\n", result.HistoryPath)
 	}
+	var impact *ServiceImpact
+	if result.Manifest.UpdateID == result.UpdateID && result.Plan.PlanHash != "" && result.Plan.PlanHash == result.Manifest.PlanHash {
+		renderUpdateTimings(w, result.Manifest)
+		impact = &result.Plan.ServiceImpact
+	}
+	if result.Manifest.Maintenance != nil && result.Manifest.UpdateID != result.UpdateID {
+		renderMaintenanceReceiptMismatch(w)
+	} else {
+		renderMaintenanceEvidence(w, result.UpdateID, result.Manifest.Maintenance, impact)
+	}
 	renderChanges(w, result.Changed)
 	if result.Manifest.Rollback.Class != "" {
 		fmt.Fprintf(w, "Rollback: %s\n", result.Manifest.Rollback.Class)
@@ -241,6 +394,12 @@ func RenderMaintenanceWindow(w io.Writer, manifestPath, updateID string, window 
 	fmt.Fprintf(w, "Manifest: %s\n", firstNonEmpty(manifestPath, "-"))
 	if window == nil {
 		fmt.Fprintln(w, "Status: none")
+		renderMaintenanceEvidence(w, updateID, nil, nil)
+		return
+	}
+	if !maintenanceReceiptMatches(updateID, window) {
+		fmt.Fprintln(w, "Status: unconfirmed")
+		renderMaintenanceReceiptMismatch(w)
 		return
 	}
 	fmt.Fprintf(w, "Window: %s\n", firstNonEmpty(window.WindowID, "-"))
@@ -254,20 +413,20 @@ func RenderMaintenanceWindow(w io.Writer, manifestPath, updateID string, window 
 		window.PausePolicy.PauseDirectEventEndpoints,
 		window.PausePolicy.PauseOptionalWorkers,
 	)
+	renderMaintenanceOutcomes(w, window, nil)
 	renderMaintenanceItems(w, "Schedules", window.Schedules)
 	renderMaintenanceItems(w, "Direct Events", window.DirectEvents)
 	renderMaintenanceItems(w, "Workers", window.Workers)
-	if len(window.Diagnostics) > 0 {
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "Diagnostics")
-		for _, diagnostic := range window.Diagnostics {
-			fmt.Fprintf(w, "  %s %s: %s\n", diagnostic.Severity, diagnostic.Code, diagnostic.Message)
-		}
-	}
+	renderMaintenanceDiagnostics(w, "Diagnostics", window)
 }
 
 func RenderResumeMaintenanceResult(w io.Writer, result ResumeMaintenanceResult) {
-	fmt.Fprintf(w, "LOOM update maintenance resume: %s\n", result.Status)
+	window, matches := resumeMaintenanceReceipt(result)
+	status := result.Status
+	if !result.Refused && !matches {
+		status = "unconfirmed"
+	}
+	fmt.Fprintf(w, "LOOM update maintenance resume: %s\n", status)
 	if result.Refused {
 		fmt.Fprintf(w, "Refused: %s\n", result.Refusal)
 		return
@@ -278,8 +437,13 @@ func RenderResumeMaintenanceResult(w io.Writer, result ResumeMaintenanceResult) 
 	if result.ManifestPath != "" {
 		fmt.Fprintf(w, "Manifest: %s\n", result.ManifestPath)
 	}
-	if result.Window != nil {
-		fmt.Fprintf(w, "Window: %s\n", result.Window.WindowID)
+	if !matches {
+		renderMaintenanceReceiptMismatch(w)
+	} else {
+		if window != nil {
+			fmt.Fprintf(w, "Window: %s\n", window.WindowID)
+		}
+		renderMaintenanceEvidence(w, result.UpdateID, window, nil)
 	}
 	renderChanges(w, result.Changed)
 }
@@ -343,6 +507,83 @@ func RenderWorkspaceApplyResult(w io.Writer, result WorkspaceApplyResult) {
 	}
 }
 
+func renderMaintenanceEvidence(w io.Writer, updateID string, window *MaintenanceWindow, impact *ServiceImpact) {
+	if window != nil && !maintenanceReceiptMatches(updateID, window) {
+		renderMaintenanceReceiptMismatch(w)
+		return
+	}
+	renderMaintenanceOutcomes(w, window, impact)
+	if window != nil {
+		renderMaintenanceDiagnostics(w, "Maintenance diagnostics", window)
+	}
+}
+
+func renderMaintenanceReceiptMismatch(w io.Writer) {
+	fmt.Fprintln(w, "\nMaintenance evidence unavailable because the receipt identity could not be matched to the update.")
+}
+
+func renderMaintenanceOutcomes(w io.Writer, window *MaintenanceWindow, impact *ServiceImpact) {
+	fmt.Fprintln(w, "\nMaintenance evidence")
+	if window == nil {
+		fmt.Fprintln(w, "  No maintenance receipt recorded. Pause and resume outcomes are unconfirmed.")
+		if impact == nil {
+			return
+		}
+	} else {
+		fmt.Fprintf(w, "  Recorded window status: %s\n", firstNonEmpty(window.Status, "unconfirmed"))
+	}
+	for _, resource := range summarizeMaintenanceEvidence(impact, window) {
+		recommendation := "recommendation unavailable"
+		if resource.recommended != nil {
+			recommendation = "pause not recommended"
+			if *resource.recommended {
+				recommendation = "pause recommended"
+			}
+		}
+		// The typed policy cannot distinguish false from a missing legacy field.
+		request := "no pause request recorded"
+		if resource.pauseRequested {
+			request = "pause requested"
+		}
+		outcomes := []struct {
+			count int
+			label string
+		}{
+			{resource.paused, "recorded paused"},
+			{resource.unsupported, "unsupported"},
+			{resource.pauseFailed, "pause failed"},
+			{resource.unconfirmed, "unconfirmed"},
+			{resource.previouslyPaused, "already paused before the update"},
+			{resource.skipped, "pause skipped"},
+			{resource.resumed, "resumed"},
+			{resource.alreadyActive, "already active on resume"},
+			{resource.pendingResume, "pending resume"},
+			{resource.resumeFailed, "resume failed"},
+		}
+		var recorded []string
+		for _, outcome := range outcomes {
+			if outcome.count > 0 {
+				recorded = append(recorded, fmt.Sprintf("%d %s", outcome.count, outcome.label))
+			}
+		}
+		if len(recorded) == 0 {
+			recorded = append(recorded, "no item outcomes recorded")
+		}
+		fmt.Fprintf(w, "  %s: %s, %s | %s\n", resource.label, recommendation, request, strings.Join(recorded, ", "))
+	}
+}
+
+func renderMaintenanceDiagnostics(w io.Writer, heading string, window *MaintenanceWindow) {
+	if len(window.Diagnostics) == 0 {
+		return
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, heading)
+	for _, diagnostic := range window.Diagnostics {
+		fmt.Fprintf(w, "  %s %s: %s\n", diagnostic.Severity, diagnostic.Code, diagnostic.Message)
+	}
+}
+
 func renderMaintenanceItems(w io.Writer, title string, items []MaintenancePausedItem) {
 	if len(items) == 0 {
 		return
@@ -371,9 +612,28 @@ func renderChanges(w io.Writer, changes []UpdateChange) {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "STEP\tSTATUS\tDETAIL")
 	for _, change := range changes {
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", change.Step, change.Status, firstNonEmpty(change.Path, change.Message, "-"))
+		detail := firstNonEmpty(change.Path, renderChangeMessage(change), "-")
+		if change.Step == "backup" && change.Status == "verified" {
+			detail = "Existing package checked; no new backup created by this step."
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", change.Step, change.Status, detail)
 	}
 	_ = tw.Flush()
+}
+
+func renderChangeMessage(change UpdateChange) string {
+	if change.Step == "maintenance_window" || change.Step == "maintenance_resume" {
+		if change.Step == "maintenance_resume" && change.Message == "No resources require resume." {
+			return "No recorded items require resume."
+		}
+		var schedules, directEvents, workers int
+		const counts = "schedules=%d direct_events=%d workers=%d"
+		if n, _ := fmt.Sscanf(change.Message, counts, &schedules, &directEvents, &workers); n == 3 &&
+			change.Message == fmt.Sprintf(counts, schedules, directEvents, workers) {
+			return "Recorded item counts: " + change.Message
+		}
+	}
+	return change.Message
 }
 
 func formatTime(value time.Time) string {

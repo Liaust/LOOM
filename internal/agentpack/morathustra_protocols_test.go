@@ -1,6 +1,8 @@
 package agentpack
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -52,20 +54,25 @@ func TestMorathustraPersonalityDoesNotReplaceOperatingAuthority(t *testing.T) {
 		}
 	}
 
-	// Check portable boundaries, not hashes tied to a private acceptance receipt.
-	for name, required := range map[string][]string{
-		"OPERATING-POLICY.md":                       {"Require explicit authorization", "Preserve user edits", "Keep values out"},
-		"WORKSPACE-MAP.md":                          {"preserved on scaffold replay", "does not initialize Hermes", "does not transfer ownership"},
-		"protocols/CREDENTIALS.md":                  {"approved non-secret reference contract", "Missing access stops that operation", "never fall back to another identity"},
-		"protocols/EXTERNAL-MESSAGING.md":           {"separately approved platform", "allowlist", "Do not create accounts, incur seats, publish or contact others"},
-		"protocols/LOOM-ROUTING.md":                 {"Source documents and repository contracts", "Never read database tables", "ORCA is retired"},
-		"protocols/PROJECT-DELEGATION.md":           {"Do not give the worker Morathustra's SOUL", "not an external commitment"},
-		"protocols/PROVENANCE-AND-MEMORY.md":        {"Candidates are clues, not facts or permission", "Current sources and explicit instructions remain authoritative"},
-		"protocols/SESSION-RETRIEVAL.md":            {"source visibility", "Never query a session database directly", "Do not change retention"},
-		"protocols/SKILL-CREATION-AND-PROMOTION.md": {"Never approve your own pending changes", "Category alone does not transfer curator ownership", "no private inventory or live count"},
+	// Phase 9A may change personality and add protocol links, but may not weaken
+	// any existing permission, evidence, delegation, memory or stop contract.
+	// Fingerprints are from accepted 844db92 except WORKSPACE-MAP and the skill
+	// protocol, revised under Phase 9D and Operator's accepted historical-count
+	// wording correction. The count does not define a fixed skill catalogue.
+	// V2 re-pins the policy and skill files after substituting only the operator name.
+	for name, want := range map[string]string{
+		"OPERATING-POLICY.md":             "271971cf102102a555e52e0611e4d4c94a920d440eebb949d8bb1918629c9140",
+		"WORKSPACE-MAP.md":                "c19f1ebb7068027b62bc5354a5b75fdb6317f6042919467449482964e6e7d690",
+		"protocols/CREDENTIALS.md":        "a5fa7fe12aa4f9ec064347c92268377371ec6de424a4f4fd3662c4743a69ac4d",
+		"protocols/EXTERNAL-MESSAGING.md": "d121fdc8e735baf6a71019a7e749f9a2b218ffa94931cec82cf6a99a9f100d79",
+		"protocols/LOOM-ROUTING.md":       "19dfe3877f7cd638bd70929a9f926a1984c10b56cca7862c6811335270899c0b",
+		"protocols/PROJECT-DELEGATION.md": "5f33cd8a88c6983511d756fe3087791dd6f0f5b54e6f52e961e79628aa7945ba",
+
+		"protocols/SESSION-RETRIEVAL.md":            "ae6c1ded645b8e153d72fdf2a8ebc445ca829b558a611f981bbe75ec744b896d",
+		"protocols/SKILL-CREATION-AND-PROMOTION.md": "5113e74f00fb492a3cb77489542393e02c7b3dbd6a9ab8107205603fb88ed8d7",
 	} {
-		if failures := instructionBoundaryFailures(string(payloads[name]), required, nil); len(failures) != 0 {
-			t.Errorf("%s: %v", name, failures)
+		if got := fmt.Sprintf("%x", sha256.Sum256(payloads[name])); got != want {
+			t.Errorf("accepted operating boundary changed: %s", name)
 		}
 	}
 }
@@ -79,18 +86,18 @@ func TestMorathustraNamedBasecampProtocolFailsClosed(t *testing.T) {
 		"loom-morathustra-basecamp --profile morathustra skill --agent",
 		"prints the native skill without installing it",
 		"normal Hermes skill discovery", "Missing installed skill or tooling stops task use",
-		"Missing binding holds account work", "shared agents UID is not per-agent OS isolation",
+		"operator binding documented in release-matched ORCA Main Operations", "shared agents UID is not per-agent OS isolation",
 		"no automatic named-account environment", "never creates or repairs the store",
 		"Do not rely on the default profile, set `BASECAMP_PROFILE`, change the shared default",
 		"no authenticated identity binding", "after successful OAuth", "Capture and freeze",
-		"global `identity.id`", "configured `accounts[].id`", "account-scoped recording actor ID",
+		"global `identity.id`", "ExampleOwner `accounts[].id`", "account-scoped recording actor ID",
 		"Do not guess IDs, reuse Codex's IDs", "Require exactly one current account",
 		"Missing, incomplete or ambiguous binding means stop", "parse failure means stop",
 		"Do not continue to task commands after a failed preflight",
-		"Morathustra must never use the operator's, Codex's, Apollo's or any other actor's authentication",
+		"Morathustra must never use Operator's, Codex's, Apollo's or any other actor's authentication",
 		"never compare it to global `identity.id`", "original creator for the current actor",
 		"one bounded authorized read", "Search the exact destination", "approved mapping",
-		"first external writes require separate integrator authorization with the operator present",
+		"first external writes require separate integrator authorization with Operator present",
 		"Task capture never authorizes publication, contact", "no credential values",
 	} {
 		if !strings.Contains(strings.ToLower(content), strings.ToLower(required)) {
@@ -142,7 +149,7 @@ func TestBasecampSharedOrganizationAndCodexBootstrap(t *testing.T) {
 		"trusted owner evidence, not a display name", "superseded by him",
 		"VISION supplies relevance, not task activation",
 		"Agent-added research, comments or VISION alignment do not activate it",
-		"must not change the operator's Up Next or use his personal profile",
+		"must not change Operator's Up Next or use his personal profile",
 		"Select the exact tool from the live dock and pass its ID",
 		"Do not invent dates", "a native Doc for longer material",
 		"structured research, raw material and machine-readable contracts",
@@ -178,7 +185,7 @@ func TestBasecampSharedOrganizationAndCodexBootstrap(t *testing.T) {
 		"identity-neutral coding tasks", "explicitly bootstrapped named agent",
 		"does not change an ordinary task's actor", "installed official `basecamp` skill",
 		"Only Personal policy loads", "`BASECAMP-ORGANIZATION.md`", "Codex is the execution harness",
-		"loom box context --json", "every Company Basecamp write needs the operator's approval",
+		"loom box context --json", "every Company Basecamp write needs Operator's approval",
 		"trusted workspace `AGENTS.md`", "personality, signature and account protocols",
 		"`CODEX-IDENTITY.md` in the active `CODEX_HOME` once per session",
 		"$HOME/.codex/CODEX-IDENTITY.md", "do not load it into a named session",
@@ -187,13 +194,13 @@ func TestBasecampSharedOrganizationAndCodexBootstrap(t *testing.T) {
 		"Follow the project's own `AGENTS.md`, `.loom/` and `.project/` contracts",
 		"opted-in legacy `.repo/`", "project instructions govern the work",
 		"For analysis-only work",
-		"current actor's local authorship rule", "Archivist's specialized operating scope remains narrower",
+		"current actor's local authorship rule",
 	} {
 		if !strings.Contains(text, required) {
 			t.Errorf("Codex bootstrap lost rule %q", required)
 		}
 	}
-	for _, forbidden := range []string{"--profile codex", "--profile morathustra", "--profile apollo", "--profile personal", "SOUL.md", "GH_CONFIG_DIR", "Written by Codex", "200003", "400003"} {
+	for _, forbidden := range []string{"--profile codex", "--profile morathustra", "--profile apollo", "--profile personal", "SOUL.md", "GH_CONFIG_DIR", "Written by Codex", "90000001", "90000009"} {
 		if strings.Contains(text, forbidden) {
 			t.Errorf("Codex bootstrap inherited named-account instructions: %q", forbidden)
 		}
@@ -217,7 +224,7 @@ func TestBasecampSharedOrganizationAndCodexBootstrap(t *testing.T) {
 			t.Errorf("ordinary Codex identity lost rule %q", required)
 		}
 	}
-	for _, forbidden := range []string{"--profile codex", "300001", "200003", "BASECAMP-ORGANIZATION.md"} {
+	for _, forbidden := range []string{"--profile codex", "9000005", "90000001", "BASECAMP-ORGANIZATION.md"} {
 		if strings.Contains(text, forbidden) {
 			t.Errorf("global identity contains Personal account policy %q", forbidden)
 		}
@@ -233,31 +240,32 @@ func TestMorathustraGitHubSeparatesActorTransportAndPrivateProjection(t *testing
 	payloads := morathustraInstructions(t)
 	content := strings.Join(strings.Fields(string(payloads["protocols/GITHUB.md"])), " ")
 	for _, required := range []string{
-		"the operator's personal GitHub identity through a fresh isolated OAuth grant on Main",
+		"Operator's personal GitHub identity through a fresh isolated OAuth grant on Main",
 		"Never copy or reuse existing Mac/shared tokens", "shared CLI login, credential helpers, SSH keys or SSH agents",
 		"Codex's, Apollo's or another agent's credentials", "Do not switch the shared CLI account or change global Git configuration",
 		"outside the live workspace and its projection", "Bind `GH_CONFIG_DIR`",
-		"loom-morathustra-gh api user", "operator binding in the configured deployment's operations documentation",
+		"loom-morathustra-gh api user", "operator binding documented in release-matched ORCA Main Operations",
 		"shared agents UID is not per-agent OS isolation", "no automatic named-account environment",
 		"API authentication does not prove Git fetch/push transport",
-		"it must contain only the operator's verified personal identity under this fresh grant",
+		"it must contain only Operator's verified personal identity under this fresh grant",
 		"immutable numeric actor ID", "matching both the exact login and numeric ID",
 		"on the bound host", "Missing binding, failed authentication, unexpected actor, host or scope means stop with no fallback",
 		"`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` must be absent",
 		"Git's actual fetch/push transport must use the same verified personal actor and isolated grant",
 		"no inherited credential or transport fallback", "stop before any fetch or push",
-		"Configured access is limited by actual granted permissions, SSO policies and the authorized task",
-		"not a grant of account-wide authority", "Verify the permissions needed for the exact repository and task",
-		"Account access does not grant blanket action authority", "Use only approved scopes needed for the operator's authorized work",
+		"Operator's complete account, repositories and organisations as their actual granted permissions and SSO policies permit",
+		"Do not impose a ExampleOwner-only or private-only access limit",
+		"one destination, not the boundary of account access", "Verify the permissions needed for the exact repository and task",
+		"Account access does not grant blanket action authority", "Use only approved scopes needed for Operator's authorized work",
 		"do not automatically request every admin OAuth scope or change organisation policies to obtain access",
 		"does not establish repository creation, publication or organization-owner authority",
 		"never widen access to make a command succeed",
-		"non-Git native agent workspace", "Never initialize Git there",
-		"private `OWNER/morathustra-workspace`", "this template does not create it", "before every push",
+		"non-Git ORCA folder project", "Never initialize Git there",
+		"private `ExampleOwner/morathustra-workspace`", "before every push",
 		"verified personal actor's permission before creation and before every push",
 		"No public fallback or force push", "explicit reviewed file allowlist and source hashes",
 		"Exclude every unlisted file", "every commit reachable from the proposed push",
-		"An ignore file alone is insufficient", "separate integrator actions with the operator present",
+		"An ignore file alone is insufficient", "separate integrator actions with Operator present",
 		"not a second active personality", "Do not copy Apollo's identity, private memory, domain authority or file-backed memory system",
 		"symlinks, hardlinks to live files and Git alternates",
 	} {
@@ -265,8 +273,9 @@ func TestMorathustraGitHubSeparatesActorTransportAndPrivateProjection(t *testing
 			t.Errorf("GitHub protocol lost isolation rule %q", required)
 		}
 	}
-	// Actor selection, grant isolation and private projection are separate contracts.
-	for _, superseded := range []string{"one dedicated Morathustra GitHub actor", "Never reuse the operator's", "same verified dedicated actor", "dedicated actor's permission"} {
+	// Operator's Phase 9C amendment supersedes the dedicated GitHub actor only;
+	// fresh grant isolation and the private projection remain separate contracts.
+	for _, superseded := range []string{"one dedicated Morathustra GitHub actor", "Never reuse Operator's", "same verified dedicated actor", "dedicated actor's permission"} {
 		if strings.Contains(content, superseded) {
 			t.Errorf("GitHub protocol retains superseded identity restriction %q", superseded)
 		}
@@ -293,7 +302,7 @@ func TestMorathustraGitHubSeparatesActorTransportAndPrivateProjection(t *testing
 		"protocols/README.md": true, "protocols/BASECAMP.md": true, "protocols/GITHUB.md": true,
 		"protocols/CREDENTIALS.md": true, "protocols/EXTERNAL-MESSAGING.md": true,
 		"protocols/LOOM-ROUTING.md": true, "protocols/PROJECT-DELEGATION.md": true,
-		"protocols/PROVENANCE-AND-MEMORY.md": true, "protocols/SESSION-RETRIEVAL.md": true,
+		"protocols/SESSION-RETRIEVAL.md":            true,
 		"protocols/SKILL-CREATION-AND-PROMOTION.md": true, "handoffs/HANDOFF-TEMPLATE.md": true,
 	}
 	for _, match := range paths {

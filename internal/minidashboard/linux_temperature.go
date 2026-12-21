@@ -3,6 +3,7 @@ package minidashboard
 import (
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -30,6 +31,11 @@ func parseTemperature(data []byte) (float64, error) {
 		return 0, fmt.Errorf("temperature is outside the sensor range")
 	}
 	return value, nil
+}
+
+// ReadCPUTemperature reads the preferred CPU-specific sensor in Celsius.
+func ReadCPUTemperature(sysRoot string) (float64, error) {
+	return selectTemperature(os.ReadFile, filepath.Glob, sysRoot)
 }
 
 func selectTemperature(readFile func(string) ([]byte, error), glob func(string) ([]string, error), sysRoot string) (float64, error) {

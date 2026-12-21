@@ -21,13 +21,12 @@ import (
 // owners. It does not maintain another project/root inventory. Before initial
 // registration, the caller must select an explicit path under the configured Box.
 type LocalResolver struct {
-	Hermes             hs.ProjectNative
-	HermesSource       hs.Source
-	DB                 *sql.DB
-	Config             func() (config.Config, error)
-	Applications       ApplicationPrerequisiteReader
-	SourceApplications *SourceApplicationAdapter
-	NotesPlacement     func(context.Context, config.Config, string, string, string, string, string, pc.ProjectDeclaration) ([]pc.DeclarationNotesPlacement, error)
+	Hermes         hs.ProjectNative
+	HermesSource   hs.Source
+	DB             *sql.DB
+	Config         func() (config.Config, error)
+	Applications   ApplicationPrerequisiteReader
+	NotesPlacement func(context.Context, config.Config, string, string, string, string, string, pc.ProjectDeclaration) ([]pc.DeclarationNotesPlacement, error)
 }
 
 func NewLocalResolver(db *sql.DB, currentConfig func() (config.Config, error)) *LocalResolver {
@@ -79,7 +78,6 @@ type localDeclaration struct {
 	State          projects.DeclarationProjectState
 	Authority      projects.DeclarationAuthority
 	WatchStates    []projects.DeclarationWatchResourceState
-	ScheduleStates map[pc.ResourceKey]declarationScheduleState
 	LegacyContract json.RawMessage
 	PhysicalRoot   string
 }
@@ -190,11 +188,7 @@ func (r *LocalResolver) load(ctx context.Context, p Principal, projectRef, nodeR
 	if err != nil {
 		return out, fail(pc.DeclarationTargetUnavailable, "watch_owner_state_unavailable")
 	}
-	if err = r.readHermesSchedules(ctx, &out); err != nil {
-		return out, err
-	}
-	out.ScheduleStates, err = readDeclarationSchedules(ctx, r.DB, projectID)
-	if err != nil {
+	if err = r.readHermesAgents(ctx, &out); err != nil {
 		return out, err
 	}
 	if cfg.NotesWorkspaceConfig != "" && r.NotesPlacement != nil {
@@ -216,6 +210,9 @@ func localPrerequisites(p Principal, x localDeclaration) Prerequisites {
 	}
 	bindings := map[pc.ResourceKey]pc.DeclarationBinding{}
 	for k, res := range x.Analysis.Loaded.Declaration.Resources {
+		if res.Kind == pc.DeclarationSchedule || res.Kind == pc.DeclarationHermesSchedule {
+			continue
+		}
 		binding := pc.DeclarationBinding{Kind: res.Kind}
 		if res.Repository != nil {
 			binding.RepositoryID = x.State.Repositories[string(k)]
@@ -246,7 +243,6 @@ func localPrerequisites(p Principal, x localDeclaration) Prerequisites {
 			prereq.Revisions[state.Owner+":"+state.Resource] = state.Revision
 		}
 	}
-	addSchedulePrerequisites(&prereq, x, nil)
 	addHermesPrerequisites(&prereq, x, nil)
 	return prereq
 }
@@ -279,7 +275,6 @@ func localPrerequisitesFor(p Principal, x localDeclaration, original map[pc.Reso
 			}
 		}
 	}
-	addSchedulePrerequisites(&out, x, original)
 	addHermesPrerequisites(&out, x, original)
 	return out
 }
@@ -314,31 +309,28 @@ func (r *LocalResolver) Current(ctx context.Context, p Principal, original Resol
 	if err != nil {
 		return Prerequisites{}, err
 	}
-	return r.currentPrerequisitesFor(ctx, p, x, prerequisites(original.Plan.Basis))
+	return currentPrerequisitesFor(p, x, prerequisites(original.Plan.Basis)), nil
 }
 
-func (r *LocalResolver) currentPrerequisitesFor(ctx context.Context, p Principal, x localDeclaration, reviewed Prerequisites) (Prerequisites, error) {
+func currentPrerequisitesFor(p Principal, x localDeclaration, reviewed Prerequisites) Prerequisites {
 	current := localPrerequisitesFor(p, x, reviewed.Bindings)
-	if err := r.currentApplicationSources(ctx, x, reviewed.Sources, &current); err != nil {
-		return Prerequisites{}, err
-	}
 	sort.Slice(current.Sources, func(i, j int) bool { return current.Sources[i].Ref < current.Sources[j].Ref })
-	return current, nil
+	return current
 }
 func (r *LocalResolver) Resolve(ctx context.Context, p Principal, request pc.DeclarationPlanRequest) (Resolution, error) {
+	request, err := planRequest(request)
+	if err != nil {
+		return Resolution{}, err
+	}
 	x, err := r.load(ctx, p, request.ProjectRef, request.NodeRef)
 	if err != nil {
 		return Resolution{}, err
 	}
 	prereq := localPrerequisites(p, x)
 	effects := request.Effects
-	if effects == nil {
-		effects = []pc.DeclarationEffect{pc.DeclarationReconcile}
-	}
 	watchesOnly := len(effects) == 1 && effects[0] == pc.DeclarationWatches
-	deployResource, deployOnly := pc.ApplicationDeployResource(effects)
 	for _, effect := range effects {
-		if effect != pc.DeclarationReconcile && !watchesOnly && !deployOnly {
+		if effect != pc.DeclarationReconcile && !watchesOnly {
 			return Resolution{}, fail(pc.DeclarationUnsupported, "projection_owner_required")
 		}
 	}
@@ -366,16 +358,6 @@ func (r *LocalResolver) Resolve(ctx context.Context, p Principal, request pc.Dec
 	action := pc.DeclarationAction{ID: "register_project:project", Kind: pc.DeclarationRegisterProject, Owner: pc.DeclarationOwnerProjects, TargetRef: x.Target.ProjectID, InputHash: hashBytes(payload), DependsOn: []string{}, Authorization: pc.DeclarationAuthorization{ActorID: p.ActorID, NodeID: x.Target.OwnerNodeID, Level: 3, PolicyRevision: x.Authority.Revision}}
 	basis := pc.DeclarationPlanBasis{SchemaVersion: pc.DeclarationPlanSchemaV05, Target: prereq.Target, Sources: prereq.Sources, Bindings: prereq.Bindings, Revisions: prereq.Revisions, Effects: effects, Actions: []pc.DeclarationAction{action}}
 	payloads := map[string]json.RawMessage{action.ID: payload}
-	if deployOnly {
-		selected, exists := x.Analysis.Loaded.Declaration.Resources[deployResource]
-		if !exists || selected.Kind != pc.DeclarationApplication {
-			return Resolution{}, fail(pc.DeclarationInvalid, "application_resource_required")
-		}
-		if err := r.appendApplications(ctx, x, &basis, payloads); err != nil {
-			return Resolution{}, err
-		}
-		return Resolution{Plan: pc.DeclarationPlan{SchemaVersion: pc.DeclarationPlanSchemaV05, Basis: basis, Errors: []pc.DeclarationError{}}, Payloads: payloads}, nil
-	}
 	if watchesOnly {
 		basis.Actions = []pc.DeclarationAction{}
 		payloads = map[string]json.RawMessage{}
@@ -441,16 +423,15 @@ func (r *LocalResolver) Resolve(ctx context.Context, p Principal, request pc.Dec
 	if watchesOnly {
 		return Resolution{Plan: pc.DeclarationPlan{SchemaVersion: pc.DeclarationPlanSchemaV05, Basis: basis, Errors: []pc.DeclarationError{}, NotesWorkspace: x.NotesWorkspace}, Payloads: payloads}, nil
 	}
-	if err := r.appendApplications(ctx, x, &basis, payloads); err != nil {
+	if err := r.appendHermesAgents(x, &basis, payloads); err != nil {
 		return Resolution{}, err
 	}
-	if err := r.appendHermesSchedules(x, &basis, payloads); err != nil {
-		return Resolution{}, err
+
+	result := Resolution{Plan: pc.DeclarationPlan{SchemaVersion: pc.DeclarationPlanSchemaV05, Basis: basis, Errors: []pc.DeclarationError{}, NotesWorkspace: x.NotesWorkspace}, Payloads: payloads}
+	if x.Authority.CanWrite && x.Authority.Level >= 5 {
+		result.applicationBackups = applicationBackupReadings(x.Analysis)
 	}
-	if err := r.appendSchedules(ctx, p, x, &basis, payloads); err != nil {
-		return Resolution{}, err
-	}
-	return Resolution{Plan: pc.DeclarationPlan{SchemaVersion: pc.DeclarationPlanSchemaV05, Basis: basis, Errors: []pc.DeclarationError{}, NotesWorkspace: x.NotesWorkspace}, Payloads: payloads}, nil
+	return result, nil
 }
 
 // Only the authoritative project lookup can establish absence. A registration

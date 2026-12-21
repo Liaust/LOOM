@@ -1,6 +1,6 @@
 import {getDocument,GlobalWorkerOptions,AnnotationMode,AnnotationEditorType,PDFDataRangeTransport} from 'pdfjs-dist/build/pdf.mjs';
 import {EventBus,PDFViewer,PDFLinkService,PDFFindController} from 'pdfjs-dist/web/pdf_viewer.mjs';
-import {fetchPdfRange} from '../src/pdf-range.mjs';
+import {fetchPdfRange,pdfOpeningPage} from '../src/pdf-range.mjs';
 
 GlobalWorkerOptions.workerSrc = new URL('./pdf.worker.mjs',import.meta.url).href;
 const element = (tag,className,text) => {
@@ -12,7 +12,7 @@ const element = (tag,className,text) => {
 // PDF.js owns parsing, text/annotation layers, search and visible-page rendering.
 // LOOM owns the controls and the existing revision-bound, ranged source URL.
 export class PdfViewer {
-  constructor({url,size,name,icon,notice,external,download,copyPage,form,page=1,compact=false,onPage=()=>{},onReady=()=>{}}) {
+  constructor({url,size,name,icon,notice,external,download,copyPage,form,page=1,searchPage,compact=false,onPage=()=>{},onReady=()=>{}}) {
     Object.assign(this,{url,size,name,icon,notice,external,download,copyPage,form,onPage,onReady});
     this.initialPage=page;this.abort=new AbortController();this.bus=new EventBus();
     this.dom=element('div','loom-pdf');this.tools=element('div','view-controls pdf-controls');
@@ -41,6 +41,10 @@ export class PdfViewer {
       this.findButton);
     if(copyPage)this.tools.append(this.button('Copy PDF page link','link',()=>copyPage(this.viewer.currentPageNumber)));
     if(download)this.tools.append(this.button('Save original PDF copy','download',download,false));
+    if(searchPage!==undefined){
+      this.qualification=element('span','pdf-page-count','Opening search page…');
+      this.qualification.setAttribute('role','status');this.tools.append(this.qualification);
+    }
     if(compact){this.dom.classList.add('pdf-compact');for(const button of this.tools.querySelectorAll('button'))if(['Toggle PDF outline','Fit whole page','Rotate PDF clockwise','Find in PDF'].includes(button.getAttribute('aria-label')))button.hidden=true;}
     this.findBar=element('div','pdf-find');this.findBar.hidden=true;
     this.findInput=element('input');this.findInput.placeholder='Find in PDF';this.findInput.setAttribute('aria-label','Find in PDF');
@@ -54,11 +58,19 @@ export class PdfViewer {
       if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='f'){event.preventDefault();event.stopPropagation();this.toggleFind(true);}
     });
     this.bus.on('pagesinit',()=>{
-      if(this.destroyed)return;this.fit('page-width');this.go(this.initialPage);this.syncPage();
+      if(this.destroyed)return;
+      const start=pdfOpeningPage(this.initialPage,searchPage,this.document.numPages);
+      if(this.qualification)this.qualification.textContent=start.qualification;
+      this.fit('page-width');this.go(start.page);this.syncPage();
     });
     this.bus.on('pagechanging',()=>this.syncPage());
     this.bus.on('scalechanging',({scale})=>{this.zoomLabel.textContent=`${Math.round(scale*100)}%`;});
-    this.bus.on('pagerendered',({error})=>{if(this.destroyed)return;if(error)this.fail(error);else{this.message.hidden=true;if(!this.ready){this.ready=true;this.onReady(performance.now()-this.startedAt);}}});
+    this.bus.on('pagerendered',({error,pageNumber})=>{
+      if(this.destroyed)return;
+      if(error){this.fail(error);return;}
+      if(pageNumber!==this.viewer.currentPageNumber)return;
+      this.message.hidden=true;if(!this.ready){this.ready=true;this.onReady(performance.now()-this.startedAt);}
+    });
     this.bus.on('updatefindmatchescount',({matchesCount})=>{this.findCount.textContent=matchesCount.total?`${matchesCount.current} / ${matchesCount.total}`:'';});
     this.bus.on('updatefindcontrolstate',({state})=>{if(state===1)this.findCount.textContent='No matches';else if(state===3)this.findCount.textContent='Searching…';});
   }

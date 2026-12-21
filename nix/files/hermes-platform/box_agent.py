@@ -11,6 +11,7 @@ import shlex
 import stat
 
 import yaml
+from profile_cli import launcher as native_cli_launcher
 
 MARKER = "loom-box-owner.json"
 SCHEMA = "loom.box_agent.v1"
@@ -244,6 +245,7 @@ def prepare_profile(native_home, box, key, profile, templates, model, provider, 
         policy_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
         files[policy_path] = policy.decode("utf-8")
     files.update(shell_files)
+    files[home / "bin/hermes"] = native_cli_launcher(directory)
     tool_context = dict(environment=dict(env, HOME=str(home), HERMES_HOME=str(directory)), commands=commands, basecamp=None, github_host=None)
     files[directory / "loom-tool-context.json"] = json.dumps(tool_context, sort_keys=True) + "\n"
     for tool in commands:
@@ -255,6 +257,7 @@ def prepare_profile(native_home, box, key, profile, templates, model, provider, 
         atomic_write_text(path, text, mode=0o640 if path == root / "AGENTS.md" else 0o600)
     for tool in commands:
         (home / "bin" / tool).chmod(0o700)
+    (home / "bin/hermes").chmod(0o700)
     atomic_yaml_write(directory / "config.yaml", config, sort_keys=False)
     write_profile_meta(directory, display_name="Tyler", description="Company Box assistant")
     hashes = {str(p): digest(read(p)) for p in (*files, directory / "config.yaml")}

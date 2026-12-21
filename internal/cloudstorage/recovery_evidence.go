@@ -5,9 +5,10 @@ import "loom.local/loom/internal/backupstrategy"
 // Recovery identities come only from the authenticated archive envelope, never
 // current host configuration. Absolute paths and private file contents stay out.
 type SnapshotRecoveryEvidence struct {
+	RecoveryProfile    string                            `json:"recovery_profile,omitempty"`
 	ManifestSchema     string                            `json:"manifest_schema"`
 	OperationalPackage SnapshotRecoveryPackageEvidence   `json:"operational_package"`
-	ProvenancePackage  SnapshotRecoveryPackageEvidence   `json:"provenance_package"`
+	ProvenancePackage  SnapshotRecoveryPackageEvidence   `json:"provenance_package,omitzero"`
 	HermesRecovery     []SnapshotRecoveryPackageEvidence `json:"hermes_recovery,omitempty"`
 	NotesRecovery      []SnapshotNotesRecoveryEvidence   `json:"notes_recovery,omitempty"`
 }
@@ -37,7 +38,7 @@ func snapshotRecoveryEvidence(prepared backupstrategy.PreparedDirectArchiveManif
 		return nil
 	}
 	evidence := &SnapshotRecoveryEvidence{
-		ManifestSchema: m.Schema,
+		ManifestSchema: m.Schema, RecoveryProfile: m.RecoveryProfile,
 		OperationalPackage: SnapshotRecoveryPackageEvidence{ID: m.OperationalPackage.PackageID,
 			ManifestSHA256: m.OperationalPackage.ManifestSHA256},
 		ProvenancePackage: SnapshotRecoveryPackageEvidence{ID: m.ProvenancePackage.PackageID,

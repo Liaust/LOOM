@@ -202,7 +202,7 @@ func boxSourcesDatabase(t *testing.T) (*sql.DB, string) {
 }
 
 func TestBoxSourcesMigrationUpgradeAndLegacyReplayPostgres(t *testing.T) {
-	db, _ := boxSourcesDatabase(t)
+	db, dbURL := boxSourcesDatabase(t)
 	dir := filepath.Join("..", "..", "migrations")
 	if err := goose.SetDialect("postgres"); err != nil {
 		t.Fatal(err)
@@ -215,18 +215,17 @@ func TestBoxSourcesMigrationUpgradeAndLegacyReplayPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy, err = service.store.UpsertSourceRoot(t.Context(), legacy)
-	if err != nil {
+	// Seed the v63 row with its original columns. The current store reads
+	// workspace authority, which is introduced later by migration 98.
+	if err := db.QueryRowContext(t.Context(), `INSERT INTO knowledge.notes_source_roots
+		(notes_source_root_id, root_kind, node_key, backend_root_key, source_path)
+		VALUES ($1,$2,$3,$4,$5) RETURNING created_at, updated_at`,
+		legacy.NotesSourceRootID, legacy.RootKind, legacy.NodeKey, legacy.BackendRootKey, legacy.SourcePath).
+		Scan(&legacy.CreatedAt, &legacy.UpdatedAt); err != nil {
 		t.Fatal(err)
 	}
 	if err := goose.UpToContext(t.Context(), db, dir, 64); err != nil {
 		t.Fatal(err)
-	}
-	replay := legacy
-	replay.NotesSourceRootID = ids.NewNotesSourceRootID()
-	replay, err = service.store.UpsertSourceRoot(t.Context(), replay)
-	if err != nil || replay.NotesSourceRootID != legacy.NotesSourceRootID || !replay.CreatedAt.Equal(legacy.CreatedAt) {
-		t.Fatalf("legacy identity changed: %#v %v", replay, err)
 	}
 	if _, err := db.Exec(`UPDATE knowledge.notes_source_roots SET root_kind='project_material' WHERE notes_source_root_id=$1`, legacy.NotesSourceRootID); err == nil {
 		t.Fatal("accepted unowned project material")
@@ -240,6 +239,18 @@ func TestBoxSourcesMigrationUpgradeAndLegacyReplayPostgres(t *testing.T) {
 	var kind string
 	if err := db.QueryRow(`SELECT root_kind FROM knowledge.notes_source_roots WHERE notes_source_root_id=$1`, legacy.NotesSourceRootID).Scan(&kind); err != nil || kind != RootKindBoxTopics {
 		t.Fatalf("failed downgrade changed history: %s %v", kind, err)
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE knowledge.notes_source_roots SET root_kind=$2 WHERE notes_source_root_id=$1`, legacy.NotesSourceRootID, legacy.RootKind); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrations.Up(t.Context(), dbURL, dir); err != nil {
+		t.Fatal(err)
+	}
+	replay := legacy
+	replay.NotesSourceRootID = ids.NewNotesSourceRootID()
+	replay, err = service.store.UpsertSourceRoot(t.Context(), replay)
+	if err != nil || replay.NotesSourceRootID != legacy.NotesSourceRootID || !replay.CreatedAt.Equal(legacy.CreatedAt) || replay.SourcePath != legacy.SourcePath {
+		t.Fatalf("legacy identity changed: %#v %v", replay, err)
 	}
 }
 

@@ -80,12 +80,17 @@ type NotesCustodyBatchResult struct {
 	Wrapped    bool                    `json:"wrapped"`
 }
 
-// Final project events wake discovery; projection still verifies the complete
-// workspace/project evidence. Failed historical rows retain periodic retries.
+// Topics and library items finish in the workspace journal. A registered
+// project can finish later, after its separate project event is recorded.
 func (p NotesArchiveProjector) CompletionRevision(ctx context.Context) (string, error) {
 	var revision string
-	err := p.DB.QueryRowContext(ctx, `SELECT COALESCE(max(event_id),'') FROM events.events
-	 WHERE event_type IN ('project.archived','project.restored')`).Scan(&revision)
+	err := p.DB.QueryRowContext(ctx, `SELECT
+	 COALESCE((SELECT max(e.workspace_lifecycle_event_id)
+	   FROM storage.workspace_lifecycle_events e
+	   JOIN storage.workspace_archive_operations op USING(workspace_archive_operation_id)
+	   WHERE op.terminal_status='complete' AND op.phase IN ('archive_complete','restore_complete')), '')
+	 || ':' || COALESCE((SELECT max(event_id) FROM events.events
+	   WHERE event_type IN ('project.archived','project.restored')), '')`).Scan(&revision)
 	return revision, err
 }
 

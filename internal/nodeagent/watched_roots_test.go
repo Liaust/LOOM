@@ -122,6 +122,15 @@ func TestWatchedRootsCommandsAddStatusAndExplain(t *testing.T) {
 	}
 
 	var statusOut bytes.Buffer
+	pathKey := watchedroots.PathKey("notes", "Project.md")
+	statePath := filepath.Join(watchedroots.NewStore(store.DataDir).RootPaths("notes").PathsDir, pathKey[:2], pathKey+".json")
+	savedPathState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte("unreadable inventory must not affect status"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	opts.out = &statusOut
 	statusCmd := newWatchedRootsCommand(&opts)
 	statusCmd.SetArgs([]string{"status", "notes"})
@@ -134,6 +143,15 @@ func TestWatchedRootsCommandsAddStatusAndExplain(t *testing.T) {
 	}
 	if !statusEnvelope.OK || len(statusEnvelope.Data.Roots) != 1 || statusEnvelope.Data.Roots[0].Summary == nil {
 		t.Fatalf("unexpected status envelope %#v", statusEnvelope)
+	}
+	if got := statusEnvelope.Data.Roots[0]; got.PathCountsState != "observed" || got.PathCountsAt == nil || got.PathCounts[watchedroots.PathStatusIncluded] != 1 {
+		t.Fatalf("status must use qualified checkpoint counts: %+v", got)
+	}
+	if err := os.WriteFile(statePath, savedPathState, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if runEnvelope.Data.Persistence["path_state_reads"] == 0 || runEnvelope.Data.Persistence["path_state_writes"] == 0 {
+		t.Fatalf("missing scan costs without an output batch: %+v", runEnvelope.Data.Persistence)
 	}
 
 	var explainOut bytes.Buffer
@@ -804,7 +822,7 @@ func TestWatchedRootsRunQueuesSelectedFileSyncOutputs(t *testing.T) {
 	if err := json.Unmarshal(runOut.Bytes(), &idleEnvelope); err != nil {
 		t.Fatal(err)
 	}
-	if idleEnvelope.Data.Persistence != nil {
+	if idleEnvelope.Data.Persistence["record_reads"] != 0 || idleEnvelope.Data.Persistence["snapshot_reads"] != 0 {
 		t.Fatal("unchanged root decoded mutable queue state instead of using detached status")
 	}
 	status, err = store.LocalSyncStatus(config, state)

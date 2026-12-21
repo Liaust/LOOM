@@ -27,6 +27,7 @@ import (
 	"loom.local/loom/internal/requestctx"
 	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/serviceregistry"
+	"loom.local/loom/internal/testpg"
 )
 
 // This gate owns a real disposable PostgreSQL database supplied by the smoke
@@ -72,7 +73,7 @@ func TestApplicationPersistedDispatchOutboxLostAckIntegration(t *testing.T) {
 	if _, e = cs.UpsertProviderHealth(ctx, req, provider.ProviderID, capabilities.ProviderHealthInput{HealthStatus: capabilities.HealthStatusOK, AvailabilityStatus: capabilities.AvailabilityStatusAvailable}); e != nil {
 		t.Fatal(e)
 	}
-	for _, c := range applicationCapabilities(base) {
+	for _, c := range applicationCapabilityFixtures(base) {
 		class, _, e := cs.EnsureCapabilityClass(ctx, req, capabilities.RegisterCapabilityClassInput{Namespace: c.ClassNamespace, Name: c.ClassName, DisplayName: c.DisplayName, Form: c.Form, DefaultRiskLevel: c.RiskLevel, InputSchemaJSON: c.InputSchemaJSON, OutputSchemaJSON: c.OutputSchemaJSON, Status: capabilities.CapabilityClassStatusActive})
 		if e != nil {
 			t.Fatal(e)
@@ -93,7 +94,7 @@ func TestApplicationPersistedDispatchOutboxLostAckIntegration(t *testing.T) {
 	config := Config{NodeKey: nodeKey, ServiceManager: ServiceManagerConfig{ApplicationSocketPath: t.TempDir() + "/missing-helper.sock"}}
 	rs := routing.NewService(sqlDB)
 	for _, origin := range []string{nodeID, "main"} {
-		for _, op := range []string{"inspect", "apply", "retire"} {
+		for _, op := range []string{"inspect", "retire"} {
 			t.Run(origin+"_"+op, func(t *testing.T) {
 				q := serviceregistry.ApplicationRuntimeRequest{SchemaVersion: serviceregistry.ApplicationRuntimeSchema, Operation: op, Owner: serviceregistry.ApplicationOwner{ProjectID: "project_01ARZ3NDEKTSV4RRFFQ69G5FAV", NodeID: nodeID, Resource: "fixture"}, OperationToken: "operation-" + op, ExpectedRevision: "revision-fixture", PolicyRevision: "policy-fixture", LocationRevision: "location-fixture", CredentialRevisions: map[string]string{}, Data: map[string]serviceregistry.ApplicationDataRequest{}}
 				raw, _ := json.Marshal(q)
@@ -427,6 +428,49 @@ type applicationReportFixture struct {
 
 func newApplicationReportFixture(t *testing.T) applicationReportFixture {
 	t.Helper()
+	database, req := openApplicationReportDB(t)
+	key := "application-report-" + fmt.Sprint(time.Now().UnixNano())
+	nodeID := ids.NewNodeID()
+	if _, err := database.ExecContext(t.Context(), `INSERT INTO nodes.nodes (node_id,node_key,display_name,node_kind,node_role,runtime_class,status,owner_actor_id,metadata) VALUES ($1,$2,'Report fixture','workspace','worker','workspace-full','active',$3,'{}')`, nodeID, key, req.ActorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(t.Context(), `INSERT INTO identity.actor_node_authorizations (authorization_id,actor_id,node_id,authorization_level,status,metadata) VALUES ($1,$2,$3,5,'active','{}')`, "auth_report_"+key, req.ActorID, nodeID); err != nil {
+		t.Fatal(err)
+	}
+	cs := capabilities.NewService(database)
+	base := "workspace/" + key + "@system"
+	provider, err := cs.RegisterProvider(t.Context(), req, capabilities.RegisterProviderInput{ProviderKey: "system", CompactAddress: base, DisplayName: "Report fixture", ProviderType: capabilities.ProviderTypeSystem, NodeRef: nodeID, ScopeRef: req.ScopeID, Status: capabilities.ProviderStatusActive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.UpsertProviderHealth(t.Context(), req, provider.ProviderID, capabilities.ProviderHealthInput{HealthStatus: capabilities.HealthStatusOK, AvailabilityStatus: capabilities.AvailabilityStatusAvailable}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range applicationCapabilityFixtures(base) {
+		class, _, err := cs.EnsureCapabilityClass(t.Context(), req, capabilities.RegisterCapabilityClassInput{Namespace: c.ClassNamespace, Name: c.ClassName, DisplayName: c.DisplayName, Form: c.Form, DefaultRiskLevel: c.RiskLevel, InputSchemaJSON: c.InputSchemaJSON, OutputSchemaJSON: c.OutputSchemaJSON, Status: capabilities.CapabilityClassStatusActive})
+		if err != nil {
+			t.Fatal(err)
+		}
+		endpoint, err := cs.RegisterCapabilityEndpoint(t.Context(), req, capabilities.RegisterCapabilityEndpointInput{ProviderRef: provider.ProviderID, CapabilityClassRef: class.CapabilityClassID, EndpointName: c.EndpointName, CompactAddress: c.CompactAddress, Form: c.Form, InputSchemaJSON: c.InputSchemaJSON, OutputSchemaJSON: c.OutputSchemaJSON, RiskLevel: c.RiskLevel, ExecutionAuthorizationLevel: c.ExecutionAuthorizationLevel, Status: capabilities.EndpointStatusActive})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cs.RegisterEndpointVersion(t.Context(), req, capabilities.RegisterEndpointVersionInput{CapabilityEndpointRef: endpoint.CapabilityEndpointID, VersionLabel: "fixture-e3b", ManifestJSON: c.ManifestJSON, InputSchemaJSON: c.InputSchemaJSON, OutputSchemaJSON: c.OutputSchemaJSON, RiskLevel: c.RiskLevel, ExecutionAuthorizationLevel: c.ExecutionAuthorizationLevel, Status: capabilities.EndpointVersionStatusActive}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	credential, err := nodes.NewService(database).IssueNodeCredential(t.Context(), req, nodes.IssueNodeCredentialInput{NodeRef: nodeID, Reason: "owned report fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return applicationReportFixture{db: database, req: req, state: State{NodeID: nodeID, CredentialToken: credential.CredentialToken}, routing: routing.NewService(database), base: base}
+}
+
+func openApplicationReportDB(t *testing.T) (*sql.DB, requestctx.Context) {
+	t.Helper()
+	if os.Getenv("LOOM_TEST_DB_URL") != "" {
+		return testpg.New(t)
+	}
 	url := os.Getenv("LOOM_SERVICE_REGISTRY_TEST_DB_URL")
 	if url == "" {
 		t.Skip("owned disposable PostgreSQL URL required")
@@ -447,42 +491,9 @@ func newApplicationReportFixture(t *testing.T) applicationReportFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := "application-report-" + fmt.Sprint(time.Now().UnixNano())
-	nodeID := ids.NewNodeID()
-	if _, err := database.ExecContext(t.Context(), `INSERT INTO nodes.nodes (node_id,node_key,display_name,node_kind,node_role,runtime_class,status,owner_actor_id,metadata) VALUES ($1,$2,'Report fixture','workspace','worker','workspace-full','active',$3,'{}')`, nodeID, key, req.ActorID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.ExecContext(t.Context(), `INSERT INTO identity.actor_node_authorizations (authorization_id,actor_id,node_id,authorization_level,status,metadata) VALUES ($1,$2,$3,5,'active','{}')`, "auth_report_"+key, req.ActorID, nodeID); err != nil {
-		t.Fatal(err)
-	}
-	cs := capabilities.NewService(database)
-	base := "workspace/" + key + "@system"
-	provider, err := cs.RegisterProvider(t.Context(), req, capabilities.RegisterProviderInput{ProviderKey: "system", CompactAddress: base, DisplayName: "Report fixture", ProviderType: capabilities.ProviderTypeSystem, NodeRef: nodeID, ScopeRef: req.ScopeID, Status: capabilities.ProviderStatusActive})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cs.UpsertProviderHealth(t.Context(), req, provider.ProviderID, capabilities.ProviderHealthInput{HealthStatus: capabilities.HealthStatusOK, AvailabilityStatus: capabilities.AvailabilityStatusAvailable}); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range applicationCapabilities(base) {
-		class, _, err := cs.EnsureCapabilityClass(t.Context(), req, capabilities.RegisterCapabilityClassInput{Namespace: c.ClassNamespace, Name: c.ClassName, DisplayName: c.DisplayName, Form: c.Form, DefaultRiskLevel: c.RiskLevel, InputSchemaJSON: c.InputSchemaJSON, OutputSchemaJSON: c.OutputSchemaJSON, Status: capabilities.CapabilityClassStatusActive})
-		if err != nil {
-			t.Fatal(err)
-		}
-		endpoint, err := cs.RegisterCapabilityEndpoint(t.Context(), req, capabilities.RegisterCapabilityEndpointInput{ProviderRef: provider.ProviderID, CapabilityClassRef: class.CapabilityClassID, EndpointName: c.EndpointName, CompactAddress: c.CompactAddress, Form: c.Form, InputSchemaJSON: c.InputSchemaJSON, OutputSchemaJSON: c.OutputSchemaJSON, RiskLevel: c.RiskLevel, ExecutionAuthorizationLevel: c.ExecutionAuthorizationLevel, Status: capabilities.EndpointStatusActive})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := cs.RegisterEndpointVersion(t.Context(), req, capabilities.RegisterEndpointVersionInput{CapabilityEndpointRef: endpoint.CapabilityEndpointID, VersionLabel: "fixture-e3b", ManifestJSON: c.ManifestJSON, InputSchemaJSON: c.InputSchemaJSON, OutputSchemaJSON: c.OutputSchemaJSON, RiskLevel: c.RiskLevel, ExecutionAuthorizationLevel: c.ExecutionAuthorizationLevel, Status: capabilities.EndpointVersionStatusActive}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	credential, err := nodes.NewService(database).IssueNodeCredential(t.Context(), req, nodes.IssueNodeCredentialInput{NodeRef: nodeID, Reason: "owned report fixture"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return applicationReportFixture{db: database, req: req, state: State{NodeID: nodeID, CredentialToken: credential.CredentialToken}, routing: routing.NewService(database), base: base}
+	return database, req
 }
+
 func (f applicationReportFixture) dispatch(t *testing.T, origin, op string, input json.RawMessage) (routing.CapabilityCallOutcome, communication.Message, routing.RemoteDispatchPayload) {
 	t.Helper()
 	call, err := f.routing.Call(t.Context(), f.req, routing.CapabilityCallInput{Target: f.base + ".project.application." + op, OriginNodeRef: origin, ScopeRef: f.req.ScopeID, Input: input}, "report-"+fmt.Sprint(time.Now().UnixNano()))
@@ -773,7 +784,11 @@ func applicationReportMigrationsDir(t *testing.T) string {
 	t.Helper()
 	dir := os.Getenv("LOOM_APPLICATION_REPORT_MIGRATIONS")
 	if dir == "" {
-		return serviceRegistryMigrationsDir(t)
+		_, file, _, ok := runtime.Caller(0)
+		if !ok {
+			t.Fatal("runtime.Caller failed")
+		}
+		return filepath.Join(filepath.Dir(file), "..", "..", "migrations")
 	}
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		t.Fatal("absolute fixture migrations required")
@@ -782,4 +797,44 @@ func applicationReportMigrationsDir(t *testing.T) string {
 		t.Fatal("Linux migration fixture must be under owned /run acceptance root")
 	}
 	return dir
+}
+
+// Seed the endpoints that already exist when a node receives an admitted dispatch.
+func applicationCapabilityFixtures(address string) []capabilities.AdvertisedCapability {
+	out := []capabilities.AdvertisedCapability{}
+	for _, op := range []string{"inspect", "retire", "prerequisites"} {
+		level := 5
+		form := capabilities.CapabilityFormCommand
+		risk := capabilities.RiskLevelHigh
+		if op == "inspect" || op == "prerequisites" {
+			level = 1
+			form = capabilities.CapabilityFormQuery
+			risk = capabilities.RiskLevelLow
+		}
+		name := "project.application." + op
+		inputSchema := json.RawMessage(`{"type":"object","required":["schema_version","operation","owner","operation_token","expected_revision","expected_installation_revision","policy_revision","location_revision","credential_revisions"],"properties":{"schema_version":{"const":"application.runtime.v1"},"operation":{"const":"` + op + `"},"owner":{"type":"object"},"operation_token":{"type":"string"},"expected_revision":{"type":"string"},"expected_installation_revision":{"type":"string"},"policy_revision":{"type":"string"},"location_revision":{"type":"string"},"credential_revisions":{"type":"object"},"descriptor_digest":{"type":"string"},"manifest":{"type":"object"},"data":{"type":"object"},"rollback":{"type":"boolean"}},"additionalProperties":false}`)
+		if op == "prerequisites" {
+			inputSchema = json.RawMessage(`{"type":"object","required":["schema_version","owner"],"properties":{"schema_version":{"const":"application.prerequisites.v1"},"source_data":{"type":"string"},"owner":{"type":"object","required":["project_id","node_id","resource"],"properties":{"project_id":{"type":"string"},"node_id":{"type":"string"},"resource":{"type":"string"}},"additionalProperties":false}},"additionalProperties":false}`)
+		}
+		out = append(out, capabilities.AdvertisedCapability{
+			EndpointName:                name,
+			CompactAddress:              address + "." + name,
+			ClassNamespace:              "system",
+			ClassName:                   name,
+			DisplayName:                 "Project Application " + op,
+			Form:                        form,
+			InputSchemaJSON:             inputSchema,
+			OutputSchemaJSON:            json.RawMessage(`{"type":"object"}`),
+			RiskLevel:                   risk,
+			ExecutionAuthorizationLevel: level,
+			ManifestJSON: objectJSON(map[string]any{
+				"source":                 "loom-node-agent",
+				"handler":                "system." + name,
+				"execution":              "remote_node",
+				"explicit_authorization": true,
+				"slice_enabled":          true,
+			}),
+		})
+	}
+	return out
 }

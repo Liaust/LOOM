@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
-	"time"
 )
 
 var (
@@ -15,8 +15,12 @@ var (
 	workerKeyPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9_.:-]{0,191}$`)
 )
 
-const KindProvenanceArchivist = "provenance_archivist"
-const KindProjectContextRefresh = "project_context_refresh"
+// Historical worker rows and receipts remain readable after their runtimes leave.
+var retiredKinds = []string{
+	"automation_scheduler", KindAutomationDispatcher, KindDirectEventIngest,
+	"project_context_refresh", "provenance_archivist", KindApplicationBuilder,
+	KindJobRunner,
+}
 
 type Registry struct {
 	runtimes    map[string]Runtime
@@ -37,6 +41,9 @@ func (r *Registry) Register(runtime Runtime) error {
 	kind := strings.TrimSpace(runtime.Kind())
 	if err := ValidateWorkerKind(kind); err != nil {
 		return err
+	}
+	if slices.Contains(retiredKinds, kind) {
+		return fmt.Errorf("%w: worker %q is retired", ErrInvalid, kind)
 	}
 	if _, exists := r.runtimes[kind]; exists {
 		return fmt.Errorf("%w: worker runtime %q is already registered", ErrConflict, kind)
@@ -166,9 +173,6 @@ func normalizeKindDescriptor(descriptor KindDescriptor) (KindDescriptor, error) 
 	if descriptor.DefaultTickPolicyJSON, err = normalizeJSONObject(descriptor.DefaultTickPolicyJSON, "default_tick_policy_json"); err != nil {
 		return KindDescriptor{}, err
 	}
-	if err := validateManualOnlyWorkerPolicy(descriptor.WorkerKind, descriptor.DefaultTickPolicyJSON); err != nil {
-		return KindDescriptor{}, err
-	}
 	if descriptor.DefaultConcurrencyPolicyJSON, err = normalizeJSONObject(descriptor.DefaultConcurrencyPolicyJSON, "default_concurrency_policy_json"); err != nil {
 		return KindDescriptor{}, err
 	}
@@ -194,20 +198,6 @@ func normalizeKindDescriptor(descriptor KindDescriptor) (KindDescriptor, error) 
 		return KindDescriptor{}, err
 	}
 	return descriptor, nil
-}
-
-func validateManualOnlyWorkerPolicy(kind string, raw json.RawMessage) error {
-	if strings.TrimSpace(kind) != KindProvenanceArchivist {
-		return nil
-	}
-	policy, err := ParseTickPolicy(raw)
-	if err != nil {
-		return err
-	}
-	if policy.Mode != TickModeManual || policy.RunOnStartup || policy.NextAfter(time.Now().UTC()) != nil {
-		return fmt.Errorf("%w: worker kind %s is manual-only and cannot be scheduled", ErrInvalid, KindProvenanceArchivist)
-	}
-	return nil
 }
 
 func normalizeJSONObject(raw json.RawMessage, field string) (json.RawMessage, error) {

@@ -8,6 +8,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// LockProtection excludes other protection operations, activation and
+// rollback on the same Main state directory.
+func LockProtection(stateDir string) (*os.File, error) {
+	return acquireActivationLease(stateDir)
+}
+
 // Keep the lock inode outside the manifest directory so a refused update does
 // not create update state. Never unlink it: process exit releases the lease.
 // Main provisions this file for the deployment group; its parent stays unwritable.
@@ -37,7 +43,7 @@ func acquireActivationLease(stateDir string) (*os.File, error) {
 	}
 	if err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		file.Close()
-		return nil, fmt.Errorf("another Main update or rollback is active; wait for that owner: %w", err)
+		return nil, fmt.Errorf("another Main update or rollback is active, or protection holds the activation lock: %w", err)
 	}
 	if err = unix.Fstatat(directory, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil || held.Dev != named.Dev || held.Ino != named.Ino {
 		file.Close()

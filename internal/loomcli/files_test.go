@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"loom.local/loom/internal/response"
+	"loom.local/loom/internal/workspaceactions"
 	"loom.local/loom/internal/workspacefiles"
 	"loom.local/loom/internal/workspacenotes"
 )
@@ -46,7 +47,7 @@ func TestFilesMetadataCommandsUseBoundedOwnerActions(t *testing.T) {
 	defer server.Close()
 	config := writeProjectBackendInstallManifest(t, server.URL)
 	for _, args := range [][]string{{"start", "--path", "Notes"}, {"step", "metadata_refresh_test"}, {"status", "metadata_refresh_test"}, {"retry", "metadata_refresh_test"}} {
-		stdout, stderr, e := executeRootCommand(append([]string{"--config", config, "files", "metadata"}, args...)...)
+		stdout, stderr, e := executeOwnerCommand(ownerTestRoot(newFilesCommand), append([]string{"--config", config, "files", "metadata"}, args...)...)
 		if e != nil || !strings.Contains(stdout, "metadata_refresh_test") {
 			t.Fatalf("%s %s %v", stdout, stderr, e)
 		}
@@ -77,6 +78,14 @@ func TestFilesCommandsUseDirectFileAPI(t *testing.T) {
 				Intent:           workspacefiles.FileIntent{State: "unknown", Search: "unknown", Sources: map[string]workspacefiles.RuleSource{}},
 				RootRegistration: "unknown", DeviceLocalAvailability: "unknown", AppliedConfig: "not_checked", BackupCoverage: "not_verified",
 			}))
+		case "/v1/files/operations":
+			query := r.URL.Query()
+			if r.Method != http.MethodGet || query.Get("action") != "move" || query.Get("root") != "storage" ||
+				query.Get("to_root") != "storage" || query.Get("path") != "Library" || query.Get("to_path") != "Filed" {
+				t.Errorf("filing review did not use exact roots and paths")
+			}
+			review := workspaceactions.Classify(workspaceactions.Input{Action: "move", Root: "storage", ToRoot: "storage", Path: "Library", ToPath: "Filed"}, "/storage/Library", "/storage/Filed", nil)
+			response.WriteJSON(w, http.StatusOK, response.Success("files", review))
 		case "/v1/files/content":
 			if r.Header.Get("Range") != "bytes=2-4" {
 				t.Errorf("range %q", r.Header.Get("Range"))
@@ -96,21 +105,22 @@ func TestFilesCommandsUseDirectFileAPI(t *testing.T) {
 	}{
 		{[]string{"files", "roots"}, "/srv/loom/box"},
 		{[]string{"files", "ls", "old notes", "--root", "archive", "--limit", "2", "--show-ignored"}, "Next page: --cursor opaque_cursor"},
+		{[]string{"files", "review", "Library", "--action", "move", "--root", "storage", "--to-root", "storage", "--to-path", "Filed", "--json"}, `"decision":"ordinary"`},
 		{[]string{"files", "stat", "note.md", "--json"}, `"kind":"file"`},
 		{[]string{"files", "explain", "old notes/note.md", "--root", "archive"}, "Device-local availability: unknown"},
 		{[]string{"files", "explain", "old notes/note.md", "--root", "archive", "--json"}, `"backup_coverage":"not_verified"`},
 	} {
 		args := append([]string{"--config", config}, tc.args...)
-		stdout, stderr, err := executeRootCommand(args...)
+		stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newFilesCommand), args...)
 		if err != nil || !strings.Contains(stdout, tc.want) {
 			t.Fatalf("%v: stdout=%q stderr=%q error=%v", tc.args, stdout, stderr, err)
 		}
 	}
-	stdout, stderr, err := executeRootCommand("--config", config, "files", "read", "binary.pdf", "--offset", "2", "--length", "3")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newFilesCommand), "--config", config, "files", "read", "binary.pdf", "--offset", "2", "--length", "3")
 	if err != nil || stdout != string([]byte{0, 1, 2}) {
 		t.Fatalf("binary stream changed: %q %q %v", stdout, stderr, err)
 	}
-	if _, _, err := executeRootCommand("--config", config, "files", "read", "note.md", "--json"); err == nil {
+	if _, _, err := executeOwnerCommand(ownerTestRoot(newFilesCommand), "--config", config, "files", "read", "note.md", "--json"); err == nil {
 		t.Fatal("binary content accepted JSON output")
 	}
 }

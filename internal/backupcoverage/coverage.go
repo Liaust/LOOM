@@ -42,11 +42,13 @@ const (
 )
 
 type Options struct {
+	RecoveryProfile string
 	Boxes           boxregistry.Catalog
 	BoxCatalogError error
 	LoadBoxes       func() (boxregistry.Catalog, error)
 	// CloudRoots must come from authenticated committed archive evidence, not policy.
 	CloudRoots             []CloudRootEvidence
+	BoxCatalogReceipt      *BoxCatalogReceipt
 	ApplicationDataRoot    string
 	HermesRecovery         hermesprofile.Policy
 	HermesPolicyError      error
@@ -536,6 +538,9 @@ func Check(ctx context.Context, opts Options) (Report, error) {
 	for _, entry := range standaloneBackupContractEntries(ctx, opts) {
 		add(entry)
 	}
+	for _, entry := range primaryCloudRootEntries(opts, now) {
+		add(entry)
+	}
 	for _, entry := range boxCoverageEntries(ctx, opts, now) {
 		add(entry)
 	}
@@ -666,6 +671,10 @@ func provenanceManifestEntry(ctx context.Context, manifestPath string, manifest 
 }
 
 func resolveProvenanceManifestEntry(ctx context.Context, opts Options, fallbackPath string, fallback maintenance.BackupManifest) Entry {
+	if opts.RecoveryProfile == backupstrategy.RecoveryProfileCoreOnly {
+		return Entry{Key: "latest-provenance-ledger", Label: "latest backup recovery profile", Category: "latest_backup",
+			Status: StatusExcludedExplicitly, Policy: backupstrategy.RecoveryProfileCoreOnly, Message: "the current Core-only recovery profile excludes the retired live ledger"}
+	}
 	manifestPath := strings.TrimSpace(opts.ProvenanceManifestPath)
 	manifest := fallback
 	if manifestPath != "" {

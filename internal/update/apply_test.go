@@ -14,6 +14,7 @@ import (
 
 	"loom.local/loom/internal/backupstrategy"
 	"loom.local/loom/internal/maintenance"
+	"loom.local/loom/internal/migrations"
 )
 
 func TestApplyAcceptsExactOperationalPackageForKnownNonUserRootPlan(t *testing.T) {
@@ -47,28 +48,47 @@ func TestApplyAcceptsExactOperationalPackageForKnownNonUserRootPlan(t *testing.T
 	}
 }
 
-func TestApplyOperationalPackageFailsClosedOnSchemaHeadAndRef(t *testing.T) {
-	t.Run("schema head", func(t *testing.T) {
-		root := t.TempDir()
-		active, target, current := prepareUpdateReleases(t, root, false)
-		declareOperationalOnlyRelease(t, target)
-		packageResult, secret := validOperationalPackageForUpdate(t, root, 35)
-		result, err := Apply(context.Background(), ApplyInput{
-			Spec:    UpdateSpec{ReleasePath: target, ActivePath: current, ActiveMigrationsDir: filepath.Join(active, "migrations"), CurrentMigrationVersion: int64Ptr(36), StateDir: filepath.Join(root, "state")},
-			Runtime: devRuntime(), Yes: true, DryRun: true, AllowNonProduction: true,
-			BackupPath: packageResult.PackageDir, BackupRef: "operation-test",
-			BackupVerifier: NewOperationalPackageBackupVerifier("operation-test", packageResult.ManifestSHA256, 35, []string{secret}),
-			Now:            fixedNow,
+func TestApplyOperationalPackageSchemaPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		head    int64
+		migrate bool
+		allow   bool
+	}{
+		{"older package for code only", 35, false, true},
+		{"matching package for code only", 36, false, true},
+		{"older package for migration", 35, true, false},
+		{"future package for code only", 37, false, false},
+		{"target schema is not the pre-migration schema", 37, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			active, target, current := prepareUpdateReleases(t, root, tc.migrate)
+			declareOperationalOnlyRelease(t, target)
+			pkg, secret := validOperationalPackageForUpdate(t, root, tc.head)
+			result, err := Apply(context.Background(), ApplyInput{
+				Spec:    UpdateSpec{ReleasePath: target, ActivePath: current, ActiveMigrationsDir: filepath.Join(active, "migrations"), CurrentMigrationVersion: int64Ptr(36), StateDir: filepath.Join(root, "state")},
+				Runtime: productionMainRuntime(), Yes: true, DryRun: true,
+				BackupPath: pkg.PackageDir, BackupRef: "operation-test",
+				BackupVerifier: NewOperationalPackageBackupVerifier("operation-test", pkg.ManifestSHA256, tc.head, []string{secret}),
+				Now:            fixedNow,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.allow {
+				if result.Refused || result.Status != UpdateStatusDryRun {
+					t.Fatalf("expected verified code-only reuse: %s", result.Refusal)
+				}
+			} else if !result.Refused || !strings.Contains(result.Refusal, "schema head") {
+				t.Fatalf("expected schema-head refusal, got %s: %s", result.Status, result.Refusal)
+			}
+			assertApplyDidNotMutate(t, current, active, filepath.Join(root, "state"))
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !result.Refused || !strings.Contains(result.Refusal, "schema head") {
-			t.Fatalf("result = %#v, want schema-head refusal", result)
-		}
-		assertApplyDidNotMutate(t, current, active, filepath.Join(root, "state"))
-	})
+	}
+}
 
+func TestApplyOperationalPackageFailsClosedOnRef(t *testing.T) {
 	t.Run("registered ref", func(t *testing.T) {
 		root := t.TempDir()
 		active, target, current := prepareUpdateReleases(t, root, false)
@@ -204,11 +224,12 @@ func TestApplyProductionRequiresVerifiedBackup(t *testing.T) {
 			CurrentMigrationVersion: int64Ptr(36),
 			StateDir:                filepath.Join(root, "state"),
 		},
-		Runtime:         productionMainRuntime(),
-		Yes:             true,
-		SkipRebuild:     false,
-		SkipHealthCheck: false,
-		Now:             fixedNow,
+		Runtime:             productionMainRuntime(),
+		Yes:                 true,
+		SkipRebuild:         false,
+		SkipHealthCheck:     false,
+		Now:                 fixedNow,
+		ReadMigrationLedger: fixtureMigrationLedger,
 	})
 	if err != nil {
 		t.Fatalf("Apply returned error: %v", err)
@@ -232,11 +253,12 @@ func TestApplyProductionRequiresServiceIdentityBackupVerifier(t *testing.T) {
 			CurrentMigrationVersion: int64Ptr(36),
 			StateDir:                stateDir,
 		},
-		Runtime:    productionMainRuntime(),
-		Yes:        true,
-		BackupPath: backupPath,
-		BackupRef:  "maintenance_operation_test",
-		Now:        fixedNow,
+		Runtime:             productionMainRuntime(),
+		Yes:                 true,
+		BackupPath:          backupPath,
+		BackupRef:           "maintenance_operation_test",
+		Now:                 fixedNow,
+		ReadMigrationLedger: fixtureMigrationLedger,
 	})
 	if err != nil {
 		t.Fatalf("Apply returned error: %v", err)
@@ -344,7 +366,8 @@ func TestApplyProductionVerifierFailsClosedBeforeMutation(t *testing.T) {
 					}
 					return tt.verification(input.BackupPath, input.BackupRef)
 				},
-				Now: fixedNow,
+				Now:                 fixedNow,
+				ReadMigrationLedger: fixtureMigrationLedger,
 			})
 			if tt.wantError && err == nil {
 				t.Fatal("Apply returned nil error, want verifier error")
@@ -374,6 +397,7 @@ func TestApplyProductionVerifierSuccessProceedsOnce(t *testing.T) {
 	backupPath := filepath.Join(root, "backup")
 	backupRef := "maintenance_operation_test"
 	verifierCalls := 0
+	ledgerCalls := 0
 	runnerCalls := 0
 
 	result, err := Apply(context.Background(), ApplyInput{
@@ -399,8 +423,27 @@ func TestApplyProductionVerifierSuccessProceedsOnce(t *testing.T) {
 				BackupOperationID: backupRef,
 			}, nil
 		},
+		ReadMigrationLedger: func(_ context.Context, files []migrations.SQLFileIdentity) (int64, error) {
+			ledgerCalls++
+			if len(files) != 1 || files[0].Version != 36 {
+				t.Fatal("ledger check did not use the active inventory")
+			}
+			if (ledgerCalls == 1 && (verifierCalls != 0 || runnerCalls != 0)) ||
+				(ledgerCalls == 2 && (verifierCalls != 1 || runnerCalls != 0)) ||
+				(ledgerCalls == 3 && (verifierCalls != 1 || runnerCalls == 0)) {
+				t.Fatalf("ledger read %d with backup calls %d and runner calls %d", ledgerCalls, verifierCalls, runnerCalls)
+			}
+			if lease, err := acquireActivationLease(stateDir); err == nil {
+				lease.Close()
+				t.Fatal("ledger check ran outside the activation lease")
+			}
+			return 36, nil
+		},
 		Runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
 			runnerCalls++
+			if name == "sudo" && ledgerCalls != 3 {
+				t.Fatal("rebuild began before the final ledger check")
+			}
 			return readinessFixtureRunner(context.Background(), name, args...)
 		},
 		Now: fixedNow,
@@ -411,14 +454,24 @@ func TestApplyProductionVerifierSuccessProceedsOnce(t *testing.T) {
 	if result.Status != UpdateStatusSucceeded || result.Refused {
 		t.Fatalf("result = %#v, want succeeded", result)
 	}
-	if verifierCalls != 1 {
-		t.Fatalf("verifier calls = %d, want 1", verifierCalls)
+	if verifierCalls != 1 || ledgerCalls != 3 {
+		t.Fatalf("backup verifier calls = %d, ledger reads = %d, want 1 and 3", verifierCalls, ledgerCalls)
+	}
+	if result.Plan.Spec.CurrentMigrationVersion != nil || !result.Plan.Migrations.Evidence.RecordedVersionsMatched {
+		t.Fatal("activation did not record a live plan independent of the version hint")
 	}
 	if runnerCalls != 11 {
 		t.Fatalf("runner calls = %d, want target eval, rebuild and bracketed identity/health reads", runnerCalls)
 	}
 	if result.Manifest.BackupPath != backupPath || result.Manifest.BackupRef != backupRef {
 		t.Fatalf("manifest backup binding = (%q, %q)", result.Manifest.BackupPath, result.Manifest.BackupRef)
+	}
+	history, err := ReadUpdateManifest(result.HistoryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verify, rebuild := updateTimings(history); verify == "-" || rebuild == "-" {
+		t.Fatalf("missing measured verifier or switch: %q, %q", verify, rebuild)
 	}
 	assertSymlinkTarget(t, current, target)
 }
@@ -533,6 +586,157 @@ func TestApplyDevDrillSwitchesReleaseAndWritesManifests(t *testing.T) {
 	}
 	if _, err := os.Stat(result.HistoryPath); err != nil {
 		t.Fatalf("history manifest missing: %v", err)
+	}
+}
+
+func TestApplyActiveReleaseReceiptSupportsPreviousRollback(t *testing.T) {
+	input, active, target, _ := activationLedgerFixture(t)
+	prior := activeReleaseTestManifest(active)
+	if err := WriteReleaseManifest(filepath.Join(active, DefaultReleaseManifestFileYAML), prior); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Apply(t.Context(), input)
+	if err != nil || result.Status != UpdateStatusSucceeded {
+		t.Fatalf("apply status = %q, err = %v, refusal = %q", result.Status, err, result.Refusal)
+	}
+	assertSymlinkTarget(t, input.Spec.ActivePath, target)
+	persisted, err := ReadUpdateManifest(result.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := testResolvedReleasePath(t, active)
+	got := persisted.Active
+	if persisted.PlanHash != result.Plan.PlanHash || got.Path != active || got.ReleaseID != prior.ReleaseID ||
+		got.Version != prior.Version || got.Commit != prior.Commit || got.FlakeOutput != prior.FlakeOutput ||
+		got.ManifestPath != filepath.Join(path, DefaultReleaseManifestFileYAML) ||
+		metadataString(persisted.Metadata, "active_release_before") != active {
+		t.Fatalf("prior release in receipt = %+v, metadata = %+v", got, persisted.Metadata)
+	}
+	reverse := RollbackInput{
+		StateDir: input.Spec.StateDir, Runtime: devRuntime(), Yes: true, AllowNonProduction: true,
+		ServiceOnly: true, SkipRebuild: true, Runner: readinessFixtureRunner, Now: fixedNow,
+		DryRun: true,
+	}
+	preview, err := Rollback(t.Context(), reverse)
+	if err != nil || preview.Status != UpdateStatusDryRun || preview.Manifest.Target.ReleaseID != prior.ReleaseID ||
+		preview.Manifest.Target.Commit != prior.Commit || preview.Manifest.Target.FlakeOutput != prior.FlakeOutput {
+		t.Fatalf("wrong retained release in rollback preview: %+v %v", preview.Manifest, err)
+	}
+	assertSymlinkTarget(t, input.Spec.ActivePath, target)
+	reverse.DryRun = false
+	rollback, err := Rollback(t.Context(), reverse)
+	if err != nil || rollback.Status != UpdateStatusRolledBack || rollback.TargetPath != active ||
+		rollback.Manifest.Target.ReleaseID != prior.ReleaseID {
+		t.Fatalf("rollback status = %q, target = %q, err = %v", rollback.Status, rollback.TargetPath, err)
+	}
+	assertSymlinkTarget(t, input.Spec.ActivePath, active)
+}
+
+func TestApplyRefusesChangedActiveReleaseBeforeEffects(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(t *testing.T, active, current string)
+	}{
+		{"manifest metadata changed", func(t *testing.T, active, _ string) {
+			manifest := activeReleaseTestManifest(active)
+			manifest.Metadata = map[string]any{"note": "new fixture metadata"}
+			if err := WriteReleaseManifest(filepath.Join(active, DefaultReleaseManifestFileYAML), manifest); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"manifest replaced with identical bytes", func(t *testing.T, active, _ string) {
+			path := filepath.Join(active, DefaultReleaseManifestFileYAML)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path, path+".before"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"release directory replaced at the same path", func(t *testing.T, active, _ string) {
+			if err := os.Rename(active, active+".before"); err != nil {
+				t.Fatal(err)
+			}
+			writeMigration(t, active, "00036_current.sql")
+			if err := WriteReleaseManifest(filepath.Join(active, DefaultReleaseManifestFileYAML), activeReleaseTestManifest(active)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"current link replaced with the same target", func(t *testing.T, active, current string) {
+			if err := os.Rename(current, current+".before"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(active, current); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"checkout revision changed under an unchanged manifest", func(t *testing.T, active, _ string) {
+			runActiveReleaseGit(t, active, "commit", "--allow-empty", "-m", "replacement fixture revision")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input, active, _, coordinator := activationLedgerFixture(t)
+			if err := WriteReleaseManifest(filepath.Join(active, DefaultReleaseManifestFileYAML), activeReleaseTestManifest(active)); err != nil {
+				t.Fatal(err)
+			}
+			if tt.name == "checkout revision changed under an unchanged manifest" {
+				runActiveReleaseGit(t, active, "init", "--template=")
+				runActiveReleaseGit(t, active, "commit", "--allow-empty", "-m", "initial fixture revision")
+			}
+			verifyBackup := input.BackupVerifier
+			input.BackupVerifier = func(ctx context.Context, backup BackupVerificationInput) (maintenance.BackupVerification, error) {
+				tt.change(t, active, input.Spec.ActivePath)
+				return verifyBackup(ctx, backup)
+			}
+			input.Runner = func(context.Context, string, ...string) ([]byte, error) {
+				t.Fatal("runner reached after active release drift")
+				return nil, nil
+			}
+			result, err := Apply(t.Context(), input)
+			if err != nil || !result.Refused || !strings.Contains(result.Refusal, "active release binding changed") || coordinator.openCalls != 0 {
+				t.Fatalf("refusal = %q, err = %v, coordinator = %+v", result.Refusal, err, coordinator)
+			}
+			assertApplyDidNotMutate(t, input.Spec.ActivePath, active, input.Spec.StateDir)
+		})
+	}
+}
+
+func TestApplyRechecksActiveReleaseAfterReadinessPreparation(t *testing.T) {
+	input, active, _, coordinator := activationLedgerFixture(t)
+	path := filepath.Join(active, DefaultReleaseManifestFileYAML)
+	prior := activeReleaseTestManifest(active)
+	if err := WriteReleaseManifest(path, prior); err != nil {
+		t.Fatal(err)
+	}
+	input.Runner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "sudo" {
+			t.Fatal("rebuild reached after active release drift")
+		}
+		replacement := prior
+		replacement.ReleaseID = "release_changed_example"
+		if err := WriteReleaseManifest(path, replacement); err != nil {
+			t.Fatal(err)
+		}
+		return readinessFixtureRunner(ctx, name, args...)
+	}
+	result, err := Apply(t.Context(), input)
+	if err == nil || !strings.Contains(err.Error(), "active release binding changed") ||
+		result.Status != UpdateStatusFailed || coordinator.openCalls != 1 {
+		t.Fatalf("status = %q, err = %v, coordinator = %+v", result.Status, err, coordinator)
+	}
+	assertSymlinkTarget(t, input.Spec.ActivePath, active)
+	persisted, err := ReadUpdateManifest(result.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Maintenance == nil || persisted.Maintenance.Status != MaintenanceWindowStatusResumeRequired ||
+		persisted.Active.ReleaseID != prior.ReleaseID || metadataString(persisted.Metadata, "failed_step") != "active_release_binding" {
+		t.Fatalf("failed activation receipt = %+v", persisted)
 	}
 }
 

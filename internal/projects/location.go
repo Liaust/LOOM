@@ -307,8 +307,8 @@ func readProjectLocationSnapshotTx(ctx context.Context, tx *sql.Tx, projectID st
 func validateProjectLocationSnapshot(s ProjectLocationSnapshot) error {
 	invalid := func(reason string) error { return fmt.Errorf("%w: %s", ErrProjectLocationInvalid, reason) }
 	p, r := s.Project, s.Registration
-	if s.SchemaVersion != ProjectLocationSnapshotSchemaVersion || s.ProjectID == "" || s.ProjectID != p.ProjectID || r.ProjectID != p.ProjectID || p.ProjectScopeID == "" || p.ProjectScopeKey != "project:"+p.Slug || p.Status != "active" || p.HomeNodeID == nil {
-		return invalid("active project identity/scope required")
+	if s.SchemaVersion != ProjectLocationSnapshotSchemaVersion || s.ProjectID == "" || s.ProjectID != p.ProjectID || r.ProjectID != p.ProjectID || p.ProjectScopeID == "" || p.ProjectScopeKey != "project:"+p.Slug || p.Status == "archived" || p.HomeNodeID == nil {
+		return invalid("current project identity/scope required")
 	}
 	if r.ProjectContractRegistrationID == "" || r.RegistrationRevision <= 0 || r.RegistrationStatus != ProjectRegistrationStatusRegistered || r.ProjectRoot != s.Root || !projectLocationRootValid(s.Root) || !projectRepositoryDigestPattern.MatchString(r.ContractHash) {
 		return invalid("current registration binding required")
@@ -317,7 +317,7 @@ func validateProjectLocationSnapshot(s ProjectLocationSnapshot) error {
 		return err
 	}
 	var contract projectArchiveContractDocument
-	if json.Unmarshal(r.Contract, &contract) != nil || contract.Kind != "loom.project" || contract.SchemaVersion != r.ContractSchemaVersion || contract.Project.OwnerNode != "main" || contract.Project.Slug != p.Slug || (contract.Project.ID != p.ProjectID && (contract.Project.ID != "" || r.ContractSchemaVersion != ProjectRepositoryProjectSchemaV03)) || projectStatusFromContract(contract.Project.Status) != p.Status {
+	if json.Unmarshal(r.Contract, &contract) != nil || contract.Kind != "loom.project" || contract.SchemaVersion != r.ContractSchemaVersion || contract.Project.OwnerNode != "main" || contract.Project.Slug != p.Slug || (contract.Project.ID != p.ProjectID && (contract.Project.ID != "" || r.ContractSchemaVersion != ProjectRepositoryProjectSchemaV03)) {
 		return invalid("contract identity/owner/schema differs")
 	}
 	var metadata map[string]json.RawMessage

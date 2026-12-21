@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+helper=$(cd -- "$(dirname -- "$0")" && pwd -P)/startup-inventory
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/.loom-acceptance-startup-inventory.XXXXXXXX")
+trap 'rm -rf -- "$fixture"' EXIT
+fixture=$(cd -- "$fixture" && pwd -P)
+umask 077
+mkdir -p "$fixture/node_modules/openclaw" "$fixture/bin"
+
+if ! command -v timeout >/dev/null; then
+  if command -v gtimeout >/dev/null; then
+    ln -s "$(command -v gtimeout)" "$fixture/bin/timeout"
+  else
+    # macOS without GNU coreutils can still check the argv and validators.
+    cat > "$fixture/bin/timeout" <<'SH'
+#!/bin/sh
+[ "$1 $2 $3" = '-k 5s 45s' ] || exit 1
+shift 3
+exec "$@"
+SH
+    chmod +x "$fixture/bin/timeout"
+    printf '%s\n' 'GNU timeout unavailable. Fixture checks invocation only.'
+  fi
+fi
+
+cat > "$fixture/node_modules/openclaw/openclaw.mjs" <<'JS'
+import { existsSync, readFileSync } from "node:fs";
+const args = JSON.stringify(process.argv.slice(2));
+const commands = {
+  health: ["gateway", "health", "--json", "--timeout", "15000"],
+  inventory: ["sessions", "--all-agents", "--json", "--limit", "129"],
+};
+const name = Object.keys(commands).find((key) => JSON.stringify(commands[key]) === args);
+if (!name) process.exit(2);
+process.stderr.write("synthetic child diagnostic\n");
+process.stdout.write(readFileSync(new URL(`../../${name}.json`, import.meta.url)));
+if (existsSync(new URL(`../../${name}.fail`, import.meta.url))) process.exitCode = 1;
+JS
+
+healthy='{"ok":true,"channels":{},"sessions":{"count":0}}'
+empty='{"count":0,"totalCount":0,"limitApplied":129,"hasMore":false,"sessions":[]}'
+retained='{"count":1,"totalCount":1,"limitApplied":129,"hasMore":false,"sessions":[{"key":"agent:research:assignment-assignment_attempt_01j00000000000000000000000","agentId":"research","sessionId":"example-session-1","ignoredMetadata":"synthetic private content"}]}'
+printf '%s\n' '{"agentId":"research","namespace":"assignment","keyFile":"/unused/synthetic-key"}' > "$fixture/admission.json"
+admission="LOOM_OPENCLAW_ADMISSION_CONFIG=$fixture/admission.json"
+
+documents() {
+  printf '%s\n' "$1" > "$fixture/health.json"
+  printf '%s\n' "$2" > "$fixture/inventory.json"
+}
+
+run_helper() {
+  local mode=$1
+  shift
+  env -i "PATH=$fixture/bin:$PATH" "OPENCLAW_CONFIG_PATH=$fixture/openclaw.json" "$@" \
+    bash "$helper" "$mode" > "$fixture/stdout" 2> "$fixture/stderr"
+}
+
+expect_ok() {
+  local label=$1 mode=$2 count=$3
+  shift 3
+  if ! run_helper "$mode" "$@" || [[ -s $fixture/stderr ]] ||
+    ! printf '{"ok":true,"channels":0,"sessions":%s}\n' "$count" | cmp -s - "$fixture/stdout"; then
+    printf 'Failed success case: %s\n' "$label" >&2
+    exit 1
+  fi
+}
+
+expect_refused() {
+  local label=$1 mode=$2
+  shift 2
+  if run_helper "$mode" "$@" || [[ -s $fixture/stdout ]] ||
+    ! printf '%s\n' 'Gateway startup inventory unavailable.' | cmp -s - "$fixture/stderr"; then
+    printf 'Failed refusal case: %s\n' "$label" >&2
+    exit 1
+  fi
+}
+
+documents "$healthy" "$empty"
+expect_ok 'empty preview' empty 0
+expect_ok 'empty research profile' research 0 "$admission"
+expect_refused 'unexpected mode' other
+expect_refused 'preview with admission enabled' empty "$admission"
+expect_refused 'preview with admission variable set empty' empty LOOM_OPENCLAW_ADMISSION_CONFIG=
+expect_refused 'missing binding path' research
+expect_refused 'relative binding path' research LOOM_OPENCLAW_ADMISSION_CONFIG=admission.json
+expect_refused 'nonexistent binding file' research "LOOM_OPENCLAW_ADMISSION_CONFIG=$fixture/missing"
+ln -s admission.json "$fixture/link.json"
+expect_refused 'symlinked binding file' research "LOOM_OPENCLAW_ADMISSION_CONFIG=$fixture/link.json"
+chmod 640 "$fixture/admission.json"
+expect_refused 'group-readable binding file' research "$admission"
+chmod 600 "$fixture/admission.json"
+printf '%s\n' '{"agentId":"research","namespace":"assignment\n"}' > "$fixture/bad-scope.json"
+expect_refused 'invalid binding slug' research "LOOM_OPENCLAW_ADMISSION_CONFIG=$fixture/bad-scope.json"
+printf '{"agentId":"research","namespace":"assignment","extra":"\377"}\n' > "$fixture/bad-scope.json"
+expect_refused 'corrupt binding encoding' research "LOOM_OPENCLAW_ADMISSION_CONFIG=$fixture/bad-scope.json"
+
+documents "$healthy" "$retained"
+expect_ok 'retained row with stale zero cache' research 1 "$admission"
+expect_refused 'cached empty health cannot clear the preview' empty
+documents "$(jq '.sessions.count = 1' <<< "$healthy")" "$empty"
+expect_refused 'preview health count must also be zero' empty
+expect_ok 'retained health cache with empty inventory' research 0 "$admission"
+
+for change in '.ok = false' '.channels = []' '.channels.fixture = {}' \
+  '.sessions.count = "0"' '.sessions.count = -1' '.sessions.count = 0.5' 'del(.sessions.count)'; do
+  documents "$(jq "$change" <<< "$healthy")" "$empty"
+  expect_refused "invalid health: $change" research "$admission"
+done
+
+for change in '.hasMore = true' 'del(.hasMore)' '.limitApplied = 128' '.limitApplied = "129"' \
+  '.totalCount = 2' '.count = "1"' '.count = 0' '.sessions = {}' \
+  'del(.sessions[0].agentId)' '.sessions[0].agentId = "other"' \
+  '.sessions[0].key |= sub(":assignment-"; ":outside-")' \
+  '.sessions[0].key |= sub("assignment_attempt_01j"; "assignment_attempt_01i")' \
+  '.sessions[0].key += "\n"' '.sessions[0].sessionId = ""' '.sessions[0].sessionId += "\n"' \
+  '.sessions += [.sessions[0] | .sessionId = "example-session-2"] | .count = 2 | .totalCount = 2' \
+  '.sessions += [.sessions[0] | .key |= sub("00$"; "01")] | .count = 2 | .totalCount = 2'; do
+  documents "$healthy" "$(jq "$change" <<< "$retained")"
+  expect_refused "invalid inventory: $change" research "$admission"
+done
+
+for count in 128 129; do
+  inventory=$(jq --argjson count "$count" '
+    .sessions[0] as $row |
+    .count = $count | .totalCount = $count |
+    .sessions = [range($count) | tostring as $index | $row |
+      .key = (.key[0:-3] + (("000" + $index)[-3:])) | .sessionId = ("example-session-" + $index)]
+  ' <<< "$retained")
+  documents "$healthy" "$inventory"
+  if [[ $count == 128 ]]; then
+    expect_ok 'maximum complete inventory' research 128 "$admission"
+  else
+    expect_refused 'sentinel row exceeds cap' research "$admission"
+  fi
+done
+
+documents "$healthy" "$empty {}"
+expect_refused 'multiple inventory documents' empty
+documents "$healthy {}" "$empty"
+expect_refused 'multiple health documents' empty
+documents "$healthy" "$empty malformed"
+expect_refused 'valid inventory followed by corrupt output' empty
+documents "$healthy" "$retained"
+touch "$fixture/inventory.fail"
+expect_refused 'failing CLI cannot publish a valid-looking receipt' research "$admission"
+
+printf '%s\n' 'Startup inventory fixtures passed.'

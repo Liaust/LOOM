@@ -19,9 +19,7 @@ func RenderValidation(w io.Writer, report ValidationReport) {
 	if report.Project.OwnerNode != "" {
 		fmt.Fprintf(w, "Owner node: %s\n", report.Project.OwnerNode)
 	}
-	if report.Project.WorkState != "" {
-		fmt.Fprintf(w, "Work state: %s (metadata only)\n", report.Project.WorkState)
-	}
+
 	if provider := firstProvider(report.DerivedProviders); provider != "" {
 		fmt.Fprintf(w, "Provider: %s\n", provider)
 	}
@@ -46,14 +44,14 @@ func RenderValidation(w io.Writer, report ValidationReport) {
 			fmt.Fprintf(w, "  - %s\n", summary)
 		}
 	}
-	if discovered, activatable := connectorSummary(report.Connectors); discovered > 0 {
-		fmt.Fprintf(w, "Connectors: %d discovered, %d activatable endpoints\n", discovered, activatable)
+	if discovered := connectorCount(report.Connectors); discovered > 0 {
+		fmt.Fprintf(w, "Historical connectors: %d discovered\n", discovered)
 		for _, summary := range connectorProviderSummaries(report.Connectors) {
 			fmt.Fprintf(w, "  - %s\n", summary)
 		}
 	}
 	if capabilities := connectorCapabilityAddresses(report.Connectors); len(capabilities) > 0 {
-		fmt.Fprintf(w, "Connector capabilities: %s\n", strings.Join(capabilities, ", "))
+		fmt.Fprintf(w, "Historical connector addresses: %s\n", strings.Join(capabilities, ", "))
 	}
 	if discovered, registrable := moduleSummary(report.Modules); discovered > 0 {
 		fmt.Fprintf(w, "Modules: %d discovered, %d registrable\n", discovered, registrable)
@@ -97,9 +95,7 @@ func RenderPlan(w io.Writer, plan ProjectPlan, includeDiagnostics bool) {
 	} else {
 		fmt.Fprintf(w, "Project plan: %s\n", status)
 	}
-	if plan.Project.WorkState != "" {
-		fmt.Fprintf(w, "Work state: %s (metadata only)\n", plan.Project.WorkState)
-	}
+
 	if provider := firstProvider(plan.DerivedProviders); provider != "" {
 		fmt.Fprintf(w, "Provider: %s\n", provider)
 	}
@@ -124,14 +120,14 @@ func RenderPlan(w io.Writer, plan ProjectPlan, includeDiagnostics bool) {
 			fmt.Fprintf(w, "  - %s\n", summary)
 		}
 	}
-	if discovered, activatable := connectorSummary(plan.Connectors); discovered > 0 {
-		fmt.Fprintf(w, "Connectors: %d discovered, %d activatable endpoints\n", discovered, activatable)
+	if discovered := connectorCount(plan.Connectors); discovered > 0 {
+		fmt.Fprintf(w, "Historical connectors: %d discovered\n", discovered)
 		for _, summary := range connectorProviderSummaries(plan.Connectors) {
 			fmt.Fprintf(w, "  - %s\n", summary)
 		}
 	}
 	if capabilities := connectorCapabilityAddresses(plan.Connectors); len(capabilities) > 0 {
-		fmt.Fprintf(w, "Connector capabilities: %s\n", strings.Join(capabilities, ", "))
+		fmt.Fprintf(w, "Historical connector addresses: %s\n", strings.Join(capabilities, ", "))
 	}
 	if discovered, registrable := moduleSummary(plan.Modules); discovered > 0 {
 		fmt.Fprintf(w, "Modules: %d discovered, %d registrable\n", discovered, registrable)

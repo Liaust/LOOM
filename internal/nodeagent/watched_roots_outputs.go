@@ -2,7 +2,10 @@ package nodeagent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -27,23 +30,42 @@ func runWatchedRootReconcileAndPlan(ctx context.Context, store Store, config Con
 		}
 		return result, nil
 	}
-	// A concurrent flush must not acknowledge into a path snapshot that this scan
-	// later replaces. Use the same cross-process lock as queue and acknowledgement.
-	store, unlock, err := store.lockLocalSync(ctx)
-	if err != nil {
-		return watchedroots.ScanResult{}, err
-	}
-	defer unlock()
-	turnStarted := time.Now()
-	watchedStore := watchedroots.NewStore(store.DataDir)
+	var observationWait, observationHeld int64
+	watchedStore := watchedroots.NewStore(store.DataDir).WithObservationLock(func(commit func() error) error {
+		waitStarted := time.Now()
+		release, err := lockWatchedRootObservation(ctx, store)
+		if err != nil {
+			return err
+		}
+		lockedAt := time.Now()
+		observationWait += lockedAt.Sub(waitStarted).Nanoseconds()
+		err = commit()
+		observationHeld += time.Since(lockedAt).Nanoseconds()
+		return errors.Join(err, release())
+	})
 	result, err := watchedroots.Reconcile(ctx, watchedStore, watchedroots.ScanRequest{
-		Mode:      mode,
-		Root:      root,
-		WorkerKey: instance.WorkerKey,
+		Mode: mode, Root: root, WorkerKey: instance.WorkerKey,
 	})
 	if err != nil {
 		return watchedroots.ScanResult{}, err
 	}
+	// Walking and hashing happen outside the queue lock. Output planning and
+	// delivery retain the existing writer/redo transaction; source commits merge
+	// current ACK fields under that same writer lock, one changed path at a time.
+	lockStarted := time.Now()
+	store, unlock, err := store.lockLocalSync(ctx)
+	if err != nil {
+		return watchedroots.ScanResult{}, err
+	}
+	writerHeld := true
+	defer func() {
+		if writerHeld {
+			_ = unlock()
+		}
+	}()
+	turnStarted := time.Now()
+	lockWaitMillis := turnStarted.Sub(lockStarted).Milliseconds()
+	watchedStore = watchedroots.NewStore(store.DataDir)
 	if planOutputs && result.Status != watchedroots.RunStatusBlocked {
 		if err := validateApplicationSource(ctx, config, state, root.SafeRoot, root.Config); err != nil {
 			root.RootReachable = false
@@ -182,10 +204,29 @@ func runWatchedRootReconcileAndPlan(ctx context.Context, store Store, config Con
 		data["record_reads"], data["record_writes"], data["record_bytes"] = int64(stats.RecordReads), int64(stats.RecordWrites), stats.RecordBytes
 		data["record_page_alloc_bytes"], data["record_write_calls"] = stats.RecordPageAllocBytes, stats.RecordWriteCalls
 		data["record_index_reads"], data["record_index_build_rows"] = int64(stats.RecordIndexReads), int64(stats.RecordIndexBuildRows)
-		result.Persistence = data
+		if result.Persistence == nil {
+			result.Persistence = map[string]int64{}
+		}
+		for key, value := range data {
+			result.Persistence[key] = value
+		}
 	}
+	if result.Persistence == nil {
+		result.Persistence = map[string]int64{}
+	}
+	result.Persistence["lock_wait_millis"] = lockWaitMillis
+	result.Persistence["lock_held_millis"] = time.Since(turnStarted).Milliseconds()
+	result.Persistence["observation_lock_wait_millis"] = observationWait / int64(time.Millisecond)
+	result.Persistence["observation_lock_held_millis"] = observationHeld / int64(time.Millisecond)
+	if err := unlock(); err != nil {
+		writerHeld = false
+		return result, err
+	}
+	writerHeld = false
 	if reportToMain {
-		report := reportWatchedRootRun(ctx, store, config, state, instance, root, result, correlationID)
+		// Detached summary reads must not use the now-closed writer database.
+		reportStore := Store{ConfigPath: store.ConfigPath, StatePath: store.StatePath, DataDir: store.DataDir}
+		report := reportWatchedRootRun(ctx, reportStore, config, state, instance, root, result, correlationID)
 		result.MainReport = &report
 		if report.Status == watchedroots.OutputStatusRecorded && result.Checkpoint.RootKey != "" && result.Checkpoint.MainReportedConfigHash != root.ConfigHash {
 			result.Checkpoint.MainReportedConfigHash = root.ConfigHash
@@ -199,6 +240,46 @@ func runWatchedRootReconcileAndPlan(ctx context.Context, store Store, config Con
 		}
 	}
 	return result, nil
+}
+
+func lockWatchedRootObservation(ctx context.Context, store Store) (func() error, error) {
+	if store.syncLocked {
+		return func() error { return nil }, nil
+	}
+	wait, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	release, err := noderuntime.NewStore(store.DataDir).AcquireWorkerExecutionLock(wait, "node-agent.shared-sync-queue")
+	if err != nil {
+		return nil, err
+	}
+	// Observation does not need to open the mutable queue database. A pending
+	// redo is the exception: recover its authoritative path writes first.
+	if _, err = os.Stat(store.syncBatchJournalPath()); err == nil {
+		locked := store
+		locked.syncLocked = true
+		locked, err = locked.lockLocalSyncRecovery()
+		if err != nil {
+			_ = release()
+			return nil, err
+		}
+		return func() error { return errors.Join(locked.queueDB.Close(), release()) }, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		_ = release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func (store Store) lockLocalSyncRecovery() (Store, error) {
+	locked, err := store.openQueueRecords()
+	if err != nil {
+		return store, err
+	}
+	if err = locked.recoverSyncBatch(); err != nil {
+		_ = locked.queueDB.Close()
+		return store, err
+	}
+	return locked, nil
 }
 
 func watchedRootIncrementalOutputPaths(result watchedroots.ScanResult) ([]string, bool) {

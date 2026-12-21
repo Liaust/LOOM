@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+# Existing R009 preview only. The unit runs the root continuity check first.
+set -euo pipefail
+shopt -s inherit_errexit
+umask 077
+
+verify_media() {
+  pod exec -i bz-silo /bin/sh -s <<'MEDIA'
+set -eu
+url=http://127.0.0.1:9000/buzz-media
+signed() {
+  printf 'user = "%s:%s"\n' "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" |
+    curl -q --config - --noproxy '*' --aws-sigv4 aws:amz:us-east-1:s3 --silent --max-time 4 "$@"
+}
+[ "$(signed --head --output /dev/null --write-out '%{http_code}' "$url")" = 200 ]
+# R009 removed the bucket policy. Require the exact S3 missing-policy
+# response, and independently check that anonymous listing is denied.
+response=$(signed --max-filesize 16384 --write-out '\n%{http_code}' "$url?policy")
+case "$response" in
+  *'<Code>NoSuchBucketPolicy</Code>'*'
+404') ;;
+  *) exit 1 ;;
+esac
+[ "$(curl -q --noproxy '*' --silent --max-time 4 --output /dev/null --write-out '%{http_code}' \
+    "$url?list-type=2&max-keys=1")" = 403 ]
+MEDIA
+}
+
+tenant_error() { printf 'Buzz restart: %s\n' "$1" >&2; exit 1; }
+
+parse_tenant_binding() {
+  jq -ner --stream --arg legacy "$1" '
+    def hostname:
+      length <= 253 and (split(".") |
+        length >= 2 and
+        all(.[]; test("\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z")) and
+        (last | test("\\A([0-9]+|0x[0-9a-f]*)\\z") | not));
+
+    # Streaming preserves repeated keys. Accept just one flat object.
+    [inputs] | select(length >= 3 and length <= 4 and (last | length == 1)) |
+    .[:-1] | select(all(.[]; length == 2 and
+      (.[0] | length == 1 and (.[0] | type == "string")) and
+      (.[1] | type == "string"))) |
+    (map(.[0][0]) | sort) as $keys |
+    select($keys == ["channel", "host"] or $keys == ["channel", "from", "host"]) |
+    map({key: .[0][0], value: .[1]}) | from_entries |
+    select((.host | hostname) and
+      (.channel | test("\\A[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z")) and
+      (if has("from") then
+         (.from | hostname) and .from != .host and (.from == $legacy or .host == $legacy)
+       else true end)) |
+    [.host, .channel, (.from // "")] | @tsv
+  '
+}
+
+# /var and /var/lib have already been checked. The unprivileged unit
+# cannot replace an entry in the root-owned binding directory.
+read_tenant_binding() {
+  local dir=$1 file=$1/tenant.json metadata size
+  if [[ ! -e $dir && ! -L $dir ]]; then return; fi
+  [[ $(stat -c '%u:%a:%F' -- "$dir" 2>/dev/null) == '0:755:directory' ]] ||
+    tenant_error 'invalid tenant binding directory'
+  metadata=$(stat -c '%u:%a:%h:%F:%s' -- "$file" 2>/dev/null) ||
+    tenant_error 'could not inspect tenant binding file'
+  size=${metadata##*:}
+  [[ $metadata == "0:644:1:regular file:$size" && $size =~ ^[0-9]{1,4}$ && $size -le 4096 ]] ||
+    tenant_error 'invalid tenant binding file'
+  parse_tenant_binding "$2" 2>/dev/null < "$file" || tenant_error 'invalid tenant binding settings'
+}
+
+guard_tenant_origin() {
+  # Only validated fields enter psql, over stdin. Keep auth inside bz-pg,
+  # and suppress all SQL output including diagnostics from a failed guard.
+  {
+    printf '\\set buzz_target %s\n\\set buzz_channel %s\n\\set buzz_source %s\n' "$1" "$2" "${3:--}"
+    cat <<'SQL'
+BEGIN;
+SET LOCAL search_path = pg_catalog;
+SET LOCAL lock_timeout = '3s';
+SET LOCAL statement_timeout = '5s';
+SET LOCAL idle_in_transaction_session_timeout = '8s';
+SET LOCAL loom_buzz.target_host = :'buzz_target';
+SET LOCAL loom_buzz.channel_id = :'buzz_channel';
+SET LOCAL loom_buzz.source_host = :'buzz_source';
+LOCK TABLE public.communities, public.channels IN SHARE ROW EXCLUSIVE MODE;
+DO $guard$
+DECLARE
+  target_host CONSTANT text := current_setting('loom_buzz.target_host');
+  source_host CONSTANT text := nullif(current_setting('loom_buzz.source_host'), '-');
+  enrolled_id CONSTANT uuid := current_setting('loom_buzz.channel_id')::uuid;
+  community_before public.communities%ROWTYPE;
+  community_after public.communities%ROWTYPE;
+  channel_before public.channels%ROWTYPE;
+  channel_after public.channels%ROWTYPE;
+BEGIN
+  -- Count all communities, including inactive rows, under the write lock.
+  SELECT * INTO STRICT community_before FROM public.communities;
+  IF community_before.archived_at IS NOT NULL OR community_before.deleted_at IS NOT NULL
+     OR community_before.deletion_state IS DISTINCT FROM 'active' THEN
+    RAISE EXCEPTION 'inactive community';
+  END IF;
+
+  SELECT * INTO STRICT channel_before FROM public.channels AS c
+    WHERE c.id = enrolled_id AND c.community_id = community_before.id
+      AND c.name COLLATE "C" = 'Loom' AND c.visibility = 'private'
+      AND c.archived_at IS NULL AND c.deleted_at IS NULL AND c.auto_join IS FALSE;
+
+  IF community_before.host COLLATE "C" IS DISTINCT FROM target_host THEN
+    IF source_host IS NULL OR community_before.host COLLATE "C" IS DISTINCT FROM source_host THEN
+      RAISE EXCEPTION 'unexpected community origin';
+    END IF;
+    UPDATE public.communities SET host = target_host
+      WHERE id = community_before.id AND host COLLATE "C" = source_host;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'community origin did not change';
+    END IF;
+  END IF;
+
+  SELECT * INTO STRICT community_after FROM public.communities;
+  IF community_after.host COLLATE "C" IS DISTINCT FROM target_host OR
+     (to_jsonb(community_after) - 'host') IS DISTINCT FROM (to_jsonb(community_before) - 'host') THEN
+    RAISE EXCEPTION 'unexpected community change';
+  END IF;
+
+  SELECT * INTO STRICT channel_after FROM public.channels AS c
+    WHERE c.id = enrolled_id AND c.community_id = community_after.id;
+  IF to_jsonb(channel_after) IS DISTINCT FROM to_jsonb(channel_before) THEN
+    RAISE EXCEPTION 'unexpected channel change';
+  END IF;
+END;
+$guard$;
+COMMIT;
+SQL
+  } | pod --bounded exec -i bz-pg /bin/sh -ec '
+    : "${POSTGRES_PASSWORD:?}"
+    PGPASSWORD=$POSTGRES_PASSWORD PGCONNECT_TIMEOUT=3 \
+      exec psql -X -v ON_ERROR_STOP=1 -w --quiet -h 127.0.0.1 -U buzz -d buzz
+  ' >/dev/null 2>&1 || tenant_error 'tenant origin could not be verified or changed'
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return; fi
+
+die() { printf 'Buzz restart: %s\n' "$1" >&2; exit 1; }
+
+[[ $# == 3 && $EUID != 0 && ${RUNTIME_DIRECTORY:-} == /run/loom-buzz-v2 ]] || die 'expected the private unprivileged unit'
+[[ $(cat /proc/self/cgroup) == 0::/system.slice/loom-buzz-v2.service && $(ls /sys/class/net) == lo ]] ||
+  die 'expected the R009 cgroup in an offline network namespace'
+
+podman=$1
+conmon=$2
+oci_runtime=$3
+state=/var/lib/loom-buzz-v2
+overlay=$state/overlay
+runtime=$RUNTIME_DIRECTORY
+archive_sha=d4c24cfcb43d30335cca17a4d2591044f2369276a00fb7d915bf4dc913fb72dc
+releases=/var/lib/loom-v2-releases
+archive=$releases/$archive_sha/buzz.tar
+for dir in "$state" "$runtime"; do
+  [[ $(stat -c '%u:%a:%F' -- "$dir") == "$EUID:700:directory" ]] || die 'unexpected service directory owner or mode'
+done
+export HOME=$state/home XDG_RUNTIME_DIR=$runtime TMPDIR=$runtime LC_ALL=C
+export PATH="$PATH:${podman%/bin/podman}/libexec/podman"
+# containers/common can read these separately from containers.conf. Keep
+# implicit host mounts out of the preview alongside image-declared volumes.
+for file in /usr/share/containers/mounts.conf /etc/containers/mounts.conf "$HOME/.config/containers/mounts.conf"; do
+  if [[ -e $file || -L $file ]]; then
+    [[ -f $file && -r $file ]] || die 'could not check implicit Podman mounts'
+    if grep -E '^[[:space:]]*[^[:space:]#]' "$file" >/dev/null; then
+      die 'implicit Podman mounts are configured'
+    else
+      [[ $? == 1 ]] || die 'could not check implicit Podman mounts'
+    fi
+  fi
+done
+for dir in /var /var/lib "$releases" "$releases/$archive_sha"; do
+  [[ $(stat -c '%u:%a:%F' -- "$dir") == '0:755:directory' ]] || die 'invalid archive parent'
+done
+legacy_host=buzz.invalid
+buzz_host=$legacy_host
+allow_nip_oa=true
+pg_tenant_env=()
+tenant_channel=
+tenant_binding=$(read_tenant_binding /var/lib/loom-buzz-edge "$legacy_host") || exit 1
+if [[ -n $tenant_binding ]]; then
+  IFS=$'\t' read -r buzz_host tenant_channel from_host <<< "$tenant_binding"
+  allow_nip_oa=false
+  pg_tenant_env=(-e POSTGRES_PASSWORD)
+fi
+
+[[ $(stat -c '%u:%a:%F' -- "$archive") == '0:444:regular file' ]] || die 'invalid R009 archive'
+digest=$(sha256sum -- "$archive")
+[[ ${digest%% *} == "$archive_sha" ]] || die 'R009 archive digest changed'
+
+mkdir -- "$runtime/package" "$runtime/hooks"
+tar -xf "$archive" -C "$runtime/package" --no-same-owner --no-same-permissions
+images=$runtime/package/images.json
+
+volumes=$overlay/volumes
+check_overlay_marker() {
+  local marker=$overlay/overlay/.has-mount-program
+  [[ ! -L $marker ]] && { [[ ! -e $marker ]] || [[ -f $marker && $(cat "$marker") == false ]]; } ||
+    die 'the preview overlay store uses an external mount program'
+}
+check_overlay_marker
+pod() {
+  local -a deadline=()
+  if [[ $1 == --bounded ]]; then
+    deadline=(timeout --kill-after=2s 15s)
+    shift
+  fi
+  "${deadline[@]}" "$podman" --storage-driver=overlay --root="$overlay" --runroot="$runtime/layers" \
+    --volumepath="$volumes" --tmpdir="$runtime/tmp" --hooks-dir="$runtime/hooks" \
+    --events-backend=file --cgroup-manager=cgroupfs --conmon="$conmon" --runtime="$oci_runtime" "$@"
+}
+pod info --format json | jq -e --arg root "$overlay" --arg runroot "$runtime/layers" '
+  .host.security.rootless == true and .store.graphDriverName == "overlay" and
+  .store.graphRoot == $root and .store.runRoot == $runroot and
+  ((.store.graphOptions // {}) | has("overlay.mount_program") | not)
+' >/dev/null || die 'expected the existing native rootless overlay store'
+check_overlay_marker
+prior=$(pod ps --all --quiet)
+[[ -z $prior ]] || die 'prior containers require reconciliation'
+for volume in bz-pg-data bz-redis-data bz-media-data bz-git-data bz-state; do
+  [[ $(pod volume inspect --format '{{.Name}} {{.Driver}} {{.Mountpoint}} {{len .Options}}' "$volume") == \
+    "$volume local $volumes/$volume/_data 0" ]] || die "unexpected Podman volume identity: $volume"
+done
+
+image() { jq -er --arg key "$1" '.[$key]' "$images"; }
+for name in relay postgres redis silo mc; do
+  ref=$(image "$name")
+  [[ $ref =~ ^(ghcr.io/block/buzz|docker.io/library/(postgres|redis)|docker.io/pgsty/(mc|silo))@sha256:[a-f0-9]{64}$ ]] ||
+    die 'unexpected image in the R009 archive'
+  [[ $(pod image inspect "$ref" --format '{{.Digest}} {{.Os}} {{.Architecture}}') == \
+    "${ref#*@} linux amd64" ]] || die "missing or changed R009 image: $name"
+done
+
+keys=$state/keys
+for key in POSTGRES_PASSWORD REDISCLI_AUTH BUZZ_RELAY_PRIVATE_KEY BUZZ_GIT_HOOK_HMAC_SECRET \
+           BUZZ_S3_ACCESS_KEY BUZZ_S3_SECRET_KEY; do
+  [[ $(stat -c '%u:%a:%F' -- "$keys/$key") == "$EUID:600:regular file" ]] || die 'invalid existing key file'
+  read -r value < "$keys/$key"
+  [[ $value =~ ^[0-9a-f]{64}$ ]] || die 'invalid existing key content'
+  printf -v "$key" '%s' "$value"
+  export "$key"
+done
+unset value
+[[ $(stat -c '%u:%a:%F' -- "$keys/owner.pem") == "$EUID:600:regular file" ]] || die 'invalid existing relay owner'
+RELAY_OWNER_PUBKEY=$(openssl pkey -in "$keys/owner.pem" -pubout -outform DER |
+  tail -c 64 | od -An -v -tx1 | tr -d '[:space:]' | cut -c1-64)
+[[ $RELAY_OWNER_PUBKEY =~ ^[a-f0-9]{64}$ ]] || die 'invalid existing relay owner'
+export RELAY_OWNER_PUBKEY
+export MINIO_ROOT_USER="$BUZZ_S3_ACCESS_KEY" MINIO_ROOT_PASSWORD="$BUZZ_S3_SECRET_KEY"
+printf -v DATABASE_URL 'postgres://buzz:%s@127.0.0.1:5432/buzz' "$POSTGRES_PASSWORD"
+printf -v REDIS_URL 'redis://:%s@127.0.0.1:6379' "$REDISCLI_AUTH"
+export DATABASE_URL REDIS_URL
+
+common=(--pull=never --image-volume=ignore --cgroups=disabled --cap-drop=ALL --security-opt=no-new-privileges
+        --log-driver=k8s-file --log-opt=max-size=1mb --no-healthcheck --stop-timeout=8
+        --label loom.preview=buzz)
+join=(--network=container:bz-pg)
+started=()
+cleanup() {
+  trap - EXIT INT TERM
+  set +e
+  local index cid
+  for ((index=${#started[@]}-1; index>=0; index--)); do
+    cid=${started[index]}
+    if [[ $(pod inspect --type container --format '{{index .Config.Labels "loom.preview"}}' "$cid" 2>/dev/null) == buzz ]]; then
+      pod stop --time=6 "$cid" >/dev/null && pod rm "$cid" >/dev/null
+    fi
+  done
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+launch() {
+  local name=$1 cid
+  shift
+  cid=$(pod run -d --name "$name" "${common[@]}" "$@")
+  [[ $cid =~ ^[0-9a-f]{64}$ ]] || die "container identity unavailable: $name"
+  started+=("$cid")
+}
+ready() {
+  local name=$1
+  shift
+  for ((i=0; i<35; i++)); do
+    [[ $(pod inspect --type container --format '{{.State.Running}}' "$name") == true ]] ||
+      die "$name exited before readiness"
+    if "$@" >/dev/null 2>&1; then
+      printf '%s ready\n' "$name"
+      return 0
+    fi
+    sleep 1
+  done
+  die "$name readiness timed out"
+}
+
+# Bind the verified backing directories. Podman fails a missing bind source
+# instead of creating a named volume or chowning it on first use.
+launch bz-pg --network=none --user=postgres --entrypoint=postgres \
+  --mount "type=bind,source=$volumes/bz-pg-data/_data,target=/var/lib/postgresql/data" \
+  -e PGDATA=/var/lib/postgresql/data/pgdata "${pg_tenant_env[@]}" "$(image postgres)" \
+  -c listen_addresses=127.0.0.1 -c shared_buffers=32MB -c max_connections=35
+ready bz-pg pod exec bz-pg pg_isready -t 2 -h 127.0.0.1 -U buzz -d buzz
+launch bz-redis "${join[@]}" --user=redis \
+  --mount "type=bind,source=$volumes/bz-redis-data/_data,target=/data" \
+  -e REDISCLI_AUTH --entrypoint=/bin/sh "$(image redis)" -ec \
+  'exec redis-server - <<CONF
+bind 127.0.0.1
+requirepass $REDISCLI_AUTH
+appendonly yes
+CONF'
+redis_check() { pod exec bz-redis redis-cli ping | grep -Fxq PONG; }
+ready bz-redis redis_check
+launch bz-silo "${join[@]}" --user=1000:1000 \
+  --mount "type=bind,source=$volumes/bz-media-data/_data,target=/data" \
+  -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$(image silo)" server /data \
+  --address 127.0.0.1:9000 --console-address 127.0.0.1:9001
+ready bz-silo pod exec bz-silo curl -q --max-time 2 -fsS http://127.0.0.1:9000/minio/health/live
+verify_media >/dev/null 2>&1 || die 'existing media bucket or private policy could not be verified'
+
+if [[ -n $tenant_channel ]]; then guard_tenant_origin "$buzz_host" "$tenant_channel" "$from_host"; fi
+
+launch bz-relay "${join[@]}" \
+  --mount "type=bind,source=$volumes/bz-git-data/_data,target=/data/git" \
+  --mount "type=bind,source=$volumes/bz-state/_data,target=/var/lib/buzz" \
+  -e DATABASE_URL -e REDIS_URL -e BUZZ_RELAY_PRIVATE_KEY -e RELAY_OWNER_PUBKEY \
+  -e BUZZ_GIT_HOOK_HMAC_SECRET -e BUZZ_S3_ACCESS_KEY -e BUZZ_S3_SECRET_KEY \
+  -e BUZZ_BIND_ADDR=127.0.0.1:3000 -e BUZZ_HEALTH_PORT=8080 -e BUZZ_METRICS_PORT=9102 \
+  -e "BUZZ_DOMAIN=$buzz_host" -e "RELAY_URL=wss://$buzz_host" -e "BUZZ_CORS_ORIGINS=https://$buzz_host" \
+  -e BUZZ_REQUIRE_AUTH_TOKEN=true -e BUZZ_REQUIRE_RELAY_MEMBERSHIP=true \
+  -e "BUZZ_ALLOW_NIP_OA_AUTH=$allow_nip_oa" -e BUZZ_PUSH_ENABLED=false \
+  -e BUZZ_DB_POOL_SIZE=6 -e BUZZ_MAX_CONNECTIONS=32 -e BUZZ_MAX_CONCURRENT_HANDLERS=8 \
+  -e BUZZ_S3_ENDPOINT=http://127.0.0.1:9000 -e BUZZ_S3_ADDRESSING_STYLE=path \
+  -e BUZZ_S3_BUCKET=buzz-media -e "BUZZ_MEDIA_BASE_URL=https://$buzz_host/media" \
+  -e "BUZZ_MEDIA_SERVER_DOMAIN=$buzz_host" -e BUZZ_GIT_REPO_PATH=/data/git \
+  -e BUZZ_AUTO_MIGRATE=false -e BUZZ_GIT_CONFORMANCE_PROBE=true -e RUST_LOG=warn \
+  "$(image relay)"
+ready bz-relay pod exec bz-relay bash -ec '
+  exec 3<>/dev/tcp/127.0.0.1/8080
+  printf "GET /_readiness HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" >&3
+  read -rt 3 proto status rest <&3
+  [[ $status == 200 ]]
+'
+pod inspect --type container --format '{{.State.Pid}}' bz-relay > "$runtime/relay.pid"
+printf 'Buzz relay ready\n'
+for cid in "${started[@]}"; do pod wait --interval=10s "$cid" >/dev/null & done
+wait -n
+die 'a preview component stopped'

@@ -511,8 +511,8 @@ func TestProjectDeclarationCLIEndpointStatus(t *testing.T) {
 	var out bytes.Buffer
 	cmd := &cobra.Command{}
 	cmd.SetOut(&out)
-	renderDeclarationEndpoint(cmd, &pc.ApplicationEndpointStatus{URL: "https://webdav.apps.example.com", DNS: "satisfied", TLS: "pending", Routing: "pending"})
-	for _, want := range []string{"https://webdav.apps.example.com", "DNS: satisfied", "TLS: pending", "Route: pending"} {
+	renderDeclarationEndpoint(cmd, &pc.ApplicationEndpointStatus{URL: "https://webdav.apps.operator.invalid", DNS: "satisfied", TLS: "pending", Routing: "pending"})
+	for _, want := range []string{"https://webdav.apps.operator.invalid", "DNS: satisfied", "TLS: pending", "Route: pending"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatal("endpoint detail missing", out.String())
 		}

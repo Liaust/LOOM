@@ -3,7 +3,6 @@ package bootstrap
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,7 +10,6 @@ import (
 	"testing"
 
 	"loom.local/loom/internal/db"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/migrations"
 	"loom.local/loom/internal/nodeprofiles"
@@ -55,7 +53,7 @@ func TestEnsureProductionBootstrapIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureProductionBootstrap first returned error: %v", err)
 	}
-	if !first.Ready || !first.Created || first.BootstrapEventCount != 1 {
+	if !first.Ready || !first.Created || first.BootstrapEventCount != 0 {
 		t.Fatalf("first summary unexpected: %#v", first)
 	}
 
@@ -63,7 +61,7 @@ func TestEnsureProductionBootstrapIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureProductionBootstrap second returned error: %v", err)
 	}
-	if !second.Ready || second.Created || second.BootstrapEventCount != 1 {
+	if !second.Ready || second.Created || second.BootstrapEventCount != 0 {
 		t.Fatalf("second summary unexpected: %#v", second)
 	}
 
@@ -98,22 +96,15 @@ func TestEnsureProductionBootstrapIntegration(t *testing.T) {
 		t.Fatalf("profile assignment = %s/%s", authorityProfile, runtimeProfile)
 	}
 
-	var payloadBytes []byte
+	var installID, planHash string
 	if err := sqlDB.QueryRowContext(ctx, `
-		SELECT payload
-		FROM events.events
-		WHERE event_type = $1
-		  AND payload->>'mode' = 'production'
-		  AND payload->>'node_key' = $2
-	`, events.TypeSystemBootstrapped, input.NodeKey).Scan(&payloadBytes); err != nil {
-		t.Fatalf("read bootstrap event: %v", err)
+		SELECT metadata->>'setup_install_id', metadata->>'setup_plan_hash'
+		FROM nodes.nodes WHERE node_id = $1
+	`, first.MainNodeID).Scan(&installID, &planHash); err != nil {
+		t.Fatalf("read install evidence: %v", err)
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
-		t.Fatalf("unmarshal payload: %v", err)
-	}
-	if payload["mode"] != "production" || payload["node_key"] != input.NodeKey {
-		t.Fatalf("event payload = %#v", payload)
+	if installID != input.InstallID || planHash != input.PlanHash {
+		t.Fatalf("unexpected install evidence: %s %s", installID, planHash)
 	}
 }
 

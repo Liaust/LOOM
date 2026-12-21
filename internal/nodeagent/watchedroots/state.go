@@ -312,6 +312,12 @@ type PathChange struct {
 }
 
 type ScanResult struct {
+	inventorySnapshot         *inventoryMeta
+	inventoryHash             string
+	inventoryIncomplete       bool
+	findingsReconciled        bool
+	findingSnapshot           *findingSnapshot
+	findingReportCache        *findingReportCache
 	dirtyConsumed             []DirtyHint
 	subtreeScans              map[string]SubtreeScan
 	fullScanID, fullScanAfter string
@@ -389,12 +395,13 @@ type BackupOutputFlush struct {
 }
 
 type MainReport struct {
-	Attempted        bool   `json:"attempted"`
-	Status           string `json:"status"`
-	WatchedRootID    string `json:"watched_root_id,omitempty"`
-	FindingsReported int    `json:"findings_reported"`
-	FindingsResolved int    `json:"findings_resolved,omitempty"`
-	Error            string `json:"error,omitempty"`
+	Attempted        bool                   `json:"attempted"`
+	Status           string                 `json:"status"`
+	WatchedRootID    string                 `json:"watched_root_id,omitempty"`
+	FindingsReported int                    `json:"findings_reported"`
+	FindingsResolved int                    `json:"findings_resolved,omitempty"`
+	FindingCoverage  *FindingReportCoverage `json:"finding_coverage,omitempty"`
+	Error            string                 `json:"error,omitempty"`
 }
 
 type RootSummary struct {

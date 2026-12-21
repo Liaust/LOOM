@@ -179,6 +179,12 @@ func notesKnowledgeVisibilityPolicySQL(object string, legacySearch, archiveRead,
 }
 
 func notesKnowledgeVisibilityPolicyWithAuthoritySQL(object string, legacySearch, archiveRead, publishedRead bool, authority string) string {
+	return notesKnowledgeVisibilityPredicateSQL(object, legacySearch, archiveRead, publishedRead, authority, false)
+}
+
+// A caller joining authorized_roots as visibility_root can evaluate the same
+// object evidence without scanning that materialized root relation per object.
+func notesKnowledgeVisibilityPredicateSQL(object string, legacySearch, archiveRead, publishedRead bool, authority string, joined bool, observedEvidence ...string) string {
 	legacy := ""
 	sourceMatches := declarationWatchSourceMatchesSQL
 	if authority != "" {
@@ -225,8 +231,11 @@ func notesKnowledgeVisibilityPolicyWithAuthoritySQL(object string, legacySearch,
 		rootRelation = authority
 		enrollment = notesStatementEnrollmentSQL("visibility_root", object, archiveRead)
 	}
-	return `EXISTS (SELECT 1 FROM ` + rootRelation + ` visibility_root
-	 WHERE visibility_root.notes_source_root_id = ` + object + `.notes_source_root_id
+	evidence := notesKnowledgeSourceEvidenceSQL(object, scopeReadable, publishedRead)
+	if len(observedEvidence) > 0 {
+		evidence = observedEvidence[0]
+	}
+	condition := `visibility_root.notes_source_root_id = ` + object + `.notes_source_root_id
 	 AND ` + projectReadable + `
 	 AND ` + enrollment + `
 	 AND (` + legacy + `(
@@ -236,12 +245,21 @@ func notesKnowledgeVisibilityPolicyWithAuthoritySQL(object string, legacySearch,
 	 AND ` + object + `.metadata->'source_root'->>'source_path' = visibility_root.source_path
 	 AND ` + object + `.metadata->'source_root'->>'root_relative_path' = visibility_root.root_relative_path
 	 AND ` + declaration + `
-	 AND ` + notesKnowledgeSourceEvidenceSQL(object, scopeReadable, publishedRead) + `)))`
+	 AND ` + evidence + `))`
+	if joined {
+		return `(` + condition + `)`
+	}
+	return `EXISTS (SELECT 1 FROM ` + rootRelation + ` visibility_root WHERE ` + condition + `)`
 }
 
 // Exact-source diagnostics reuse current catalog/scope evidence but do not
 // infer root activation from it. This evidence never admits a file by itself.
 func notesKnowledgeSourceEvidenceSQL(object, scopeReadable string, publishedRead bool) string {
+	from, condition, storage := notesKnowledgeSourceEvidencePartsSQL(object, scopeReadable, publishedRead)
+	return `(EXISTS (SELECT 1 FROM ` + from + ` WHERE ` + condition + `) OR EXISTS (` + storage + `))`
+}
+
+func notesKnowledgeSourceEvidencePartsSQL(object, scopeReadable string, publishedRead bool) (string, string, string) {
 	replicaJoin := "visibility_replica.replica_id = " + object + ".metadata->'synced_object'->>'replica_id'"
 	observation := `visibility_file.latest_version_id = ` + object + `.metadata->'synced_object'->>'object_version_id'
 	 AND visibility_replica.replica_id = ` + object + `.metadata->'synced_object'->>'replica_id'
@@ -262,14 +280,14 @@ func notesKnowledgeSourceEvidenceSQL(object, scopeReadable string, publishedRead
 		}
 		observation = "((" + observation + ") OR (" + refresh + "))"
 	}
-	return `((` + object + `.storage_entry_id IS NULL AND EXISTS (
-	 SELECT 1 FROM files.file_metadata visibility_file
+	from := `files.file_metadata visibility_file
 	 JOIN objects.objects visibility_object ON visibility_object.object_id = visibility_file.object_id
 	 JOIN objects.object_versions visibility_version ON visibility_version.object_version_id = visibility_file.latest_version_id
 	 JOIN objects.object_scope_links visibility_scope ON visibility_scope.object_id = visibility_object.object_id
 	 JOIN scopes.scopes visibility_scope_owner ON visibility_scope_owner.scope_id = visibility_scope.scope_id
-	 JOIN sync.replicas visibility_replica ON ` + replicaJoin + `
-	 WHERE visibility_file.object_id = ` + object + `.metadata->'synced_object'->>'object_id'
+	 JOIN sync.replicas visibility_replica ON ` + replicaJoin
+	condition := object + `.storage_entry_id IS NULL
+	 AND visibility_file.object_id = ` + object + `.metadata->'synced_object'->>'object_id'
 	 AND ` + observation + `
 	 AND visibility_version.object_id = visibility_object.object_id
 	 AND visibility_file.index_policy IS DISTINCT FROM 'private_no_index'
@@ -279,9 +297,8 @@ func notesKnowledgeSourceEvidenceSQL(object, scopeReadable string, publishedRead
 	 AND ` + notesSyncedCurrentSourceSQL("visibility_scope_owner", "visibility_object", "visibility_version", "visibility_file") + `
 	 AND (visibility_root.root_kind NOT IN ('box_notes','box_topics','box_library') OR visibility_scope_owner.scope_key = ` + object + `.metadata->'synced_object'->>'scope_key')
 	 AND visibility_object.status = 'active' AND visibility_object.object_type = 'file' AND visibility_version.status = 'active'
-	 AND visibility_replica.replicated_kind = 'object_version' AND visibility_replica.replicated_id = visibility_version.object_version_id AND visibility_replica.freshness_state = 'fresh'
-	 )) OR EXISTS (
-	 SELECT 1 FROM storage.storage_entries visibility_entry
+	 AND visibility_replica.replicated_kind = 'object_version' AND visibility_replica.replicated_id = visibility_version.object_version_id AND visibility_replica.freshness_state = 'fresh'`
+	storage := `SELECT 1 FROM storage.storage_entries visibility_entry
 	 WHERE visibility_entry.storage_entry_id = ` + object + `.storage_entry_id
 	 AND visibility_entry.deleted_at IS NULL
 	 AND visibility_entry.availability_state = 'available'
@@ -289,8 +306,8 @@ func notesKnowledgeSourceEvidenceSQL(object, scopeReadable string, publishedRead
 	 AND visibility_entry.project_id IS NOT DISTINCT FROM ` + object + `.project_id
 	 AND visibility_entry.watched_root_key = visibility_root.backend_root_key
 	 AND visibility_entry.metadata = COALESCE(` + object + `.metadata->'storage_metadata','{}'::jsonb)
-	 AND visibility_entry.checksum_hex = COALESCE(` + object + `.metadata->'storage_entry'->>'checksum_hex','')
-	 ))`
+	 AND visibility_entry.checksum_hex = COALESCE(` + object + `.metadata->'storage_entry'->>'checksum_hex','')`
+	return from, condition, storage
 }
 
 const ignoredNotesKnowledgeContractReason = "ignored_notes_control_contract"

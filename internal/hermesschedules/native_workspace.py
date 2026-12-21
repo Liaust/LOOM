@@ -45,10 +45,12 @@ def projection(job, detail=False, profile="mina", box=None):
     return value
 
 def execute(native, home, request, alive, boxes_file=None):
-    allowed = {"operation", "source", "profile", "box_id", "id", "expected_revision", "token", "spec"}
+    allowed = {"operation", "source", "profile", "box_id", "id", "expected_revision", "token", "spec", "include_names"}
     operation = request.get("operation")
     if set(request) - allowed or operation not in ("workspace_info", "workspace_detail", "workspace_create", "workspace_edit", "workspace_pause", "workspace_resume"):
         raise ValueError("invalid workspace request")
+    if "include_names" in request and (type(request["include_names"]) is not bool or operation != "workspace_info"):
+        raise ValueError("invalid workspace names request")
     box_id, profile = request.get("box_id", ""), request.get("profile", "")
     from native_boxes import BOX, profiles, resolve
     from native_project import KEY
@@ -82,8 +84,14 @@ def execute_selected(native, home, request, alive, profile, box=None):
             return projection(job, detail, profile, box)
         if operation == "workspace_info":
             name = "MINA" if profile == "mina" else profile.replace("_", " ").replace("-", " ").title()
+            items = []
+            for job in strict_jobs(home):
+                item = project(job)
+                if request.get("include_names"):
+                    item["name"] = str(job.get("name") or item["name"])[:160]
+                items.append(item)
             return dict(selected, profiles=[dict(id=profile, name=name, timezone=zone, box_id=selected["box_id"])],
-                        items=[project(j) for j in strict_jobs(home)])
+                        items=items)
         if operation == "workspace_detail":
             job = next((j for j in strict_jobs(home) if j["id"] == request.get("id")), None)
             if not job:

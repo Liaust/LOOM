@@ -441,7 +441,7 @@ func newSyncStatusCommand(opts *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			status, err := store.LocalSyncStatus(config, state)
+			status, err := store.localSyncStatus(cmd.Context(), config, state)
 			if err != nil {
 				return err
 			}
@@ -715,9 +715,7 @@ func (s Store) lockLocalSync(ctx context.Context) (Store, func() error, error) {
 	if s.syncLocked {
 		return s, func() error { return nil }, nil
 	}
-	wait, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	unlock, err := noderuntime.NewStore(s.DataDir).AcquireWorkerExecutionLock(wait, "node-agent.shared-sync-queue")
+	unlock, err := s.acquireLocalSyncLock(ctx)
 	if err != nil {
 		return s, nil, err
 	}
@@ -739,6 +737,12 @@ func (s Store) lockLocalSync(ctx context.Context) (Store, func() error, error) {
 		return s, nil, err
 	}
 	return s, release, nil
+}
+
+func (s Store) acquireLocalSyncLock(ctx context.Context) (func() error, error) {
+	wait, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	return noderuntime.NewStore(s.DataDir).AcquireWorkerExecutionLock(wait, "node-agent.shared-sync-queue")
 }
 
 func (s Store) EnsureSyncDataDirs() error {
@@ -1575,11 +1579,10 @@ func (s Store) ApplyDeletionRequestResult(outboxItem LocalSyncOutboxItem, result
 }
 
 func (s Store) LocalSyncStatus(config Config, state State) (LocalSyncStatus, error) {
-	s, unlock, err := s.lockLocalSync(context.Background())
-	if err != nil {
-		return LocalSyncStatus{}, err
-	}
-	defer unlock()
+	return s.localSyncStatus(context.Background(), config, state)
+}
+
+func (s Store) lockedLocalSyncStatus(config Config, state State) (LocalSyncStatus, error) {
 	if s.syncBatch != nil {
 		return s.localSyncStatusUncached(config, state)
 	}
@@ -1589,11 +1592,6 @@ func (s Store) LocalSyncStatus(config Config, state State) (LocalSyncStatus, err
 }
 
 func (s Store) localSyncStatusUncached(config Config, state State) (LocalSyncStatus, error) {
-	s, unlock, err := s.lockLocalSync(context.Background())
-	if err != nil {
-		return LocalSyncStatus{}, err
-	}
-	defer unlock()
 	if err := s.EnsureSyncDataDirs(); err != nil {
 		return LocalSyncStatus{}, err
 	}
@@ -1628,22 +1626,7 @@ func (s Store) localSyncStatusUncached(config Config, state State) (LocalSyncSta
 		Conflicts: len(conflicts),
 	}
 	for _, item := range outbox {
-		switch item.Status {
-		case loomsync.ItemStatusAccepted:
-			counts.Accepted++
-		case loomsync.ItemStatusDuplicate:
-			counts.Duplicates++
-		case loomsync.ItemStatusConflicted:
-			counts.Conflicted++
-		case loomsync.ItemStatusFailed:
-			counts.Failed++
-		case localSyncStatusRetainedInternal:
-			counts.RetainedInternal++
-		case localSyncStatusRetainedSuperseded:
-			counts.RetainedSuperseded++
-		default:
-			counts.Pending++
-		}
+		syncCountDelta(&counts, item.Status, 1)
 	}
 	return LocalSyncStatus{
 		NodeID:    state.NodeID,

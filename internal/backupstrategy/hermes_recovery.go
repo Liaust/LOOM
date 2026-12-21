@@ -14,9 +14,22 @@ import (
 // or Borg's v2 walker sees the profile. Created skills and SOUL are recovered
 // inside the verified native ZIP, never by enumerating the live profile.
 func HermesArchiveBoundary(ctx context.Context, roots []DirectArchiveRoot, exclusions []DirectArchiveExclusion, policy hermesprofile.Policy, now time.Time) ([]DirectArchiveExclusion, []hermesprofile.Evidence, error) {
-	policy, _, err := policy.Resolve()
+	result, err := HermesArchiveExclusions(roots, exclusions, policy)
 	if err != nil {
 		return nil, nil, err
+	}
+	evidence, err := hermesprofile.Check(ctx, policy, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	return result, evidence, nil
+}
+
+// HermesArchiveExclusions resolves the owner's paths without opening packages.
+func HermesArchiveExclusions(roots []DirectArchiveRoot, exclusions []DirectArchiveExclusion, policy hermesprofile.Policy) ([]DirectArchiveExclusion, error) {
+	policy, _, err := policy.Resolve()
+	if err != nil {
+		return nil, err
 	}
 	workspaces := []string{policy.Workspace}
 	if policy.Identity == hermesprofile.MinaIdentity {
@@ -28,7 +41,7 @@ func HermesArchiveBoundary(ctx context.Context, roots []DirectArchiveRoot, exclu
 		for _, root := range roots {
 			rel, err := filepath.Rel(root.Path, workspace)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			if rel == ".." || strings.HasPrefix(rel, "../") {
 				// A root nested inside the native profile cannot be made safe with a
@@ -36,7 +49,7 @@ func HermesArchiveBoundary(ctx context.Context, roots []DirectArchiveRoot, exclu
 				for _, reserved := range []string{".hermes", "recovery"} {
 					nested, e := filepath.Rel(filepath.Join(workspace, reserved), root.Path)
 					if e == nil && nested != ".." && !strings.HasPrefix(nested, "../") {
-						return nil, nil, fmt.Errorf("Hermes internal path is not a cloud source root")
+						return nil, fmt.Errorf("Hermes internal path is not a cloud source root")
 					}
 				}
 				continue
@@ -61,7 +74,7 @@ func HermesArchiveBoundary(ctx context.Context, roots []DirectArchiveRoot, exclu
 						continue
 					}
 					if strings.HasPrefix(p, e.RelativePath+"/") || strings.HasPrefix(e.RelativePath, p+"/") {
-						return nil, nil, fmt.Errorf("Hermes cloud exclusion overlaps another policy")
+						return nil, fmt.Errorf("Hermes cloud exclusion overlaps another policy")
 					}
 				}
 				if !present {
@@ -71,13 +84,9 @@ func HermesArchiveBoundary(ctx context.Context, roots []DirectArchiveRoot, exclu
 		}
 	}
 	if policy.Enabled && !found {
-		return nil, nil, fmt.Errorf("selected Hermes workspace is absent from cloud roots")
+		return nil, fmt.Errorf("selected Hermes workspace is absent from cloud roots")
 	}
-	evidence, err := hermesprofile.Check(ctx, policy, now)
-	if err != nil {
-		return nil, nil, err
-	}
-	return result, evidence, nil
+	return result, nil
 }
 
 func validateHermesEvidence(evidence []hermesprofile.Evidence, roots []DirectArchiveRoot, exclusions []DirectArchiveExclusion) error {

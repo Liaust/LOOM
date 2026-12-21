@@ -2,37 +2,39 @@
 
 Use known routes directly. The single quick routing table is in
 `protocols/DEVICE-AND-TOOL-ROUTING.md`; consult it only when the surface is unclear.
-Main Chromium, an exact shared page and the Mac desktop are distinct targets.
+Choose Main Chromium in its Bot Desktop, a task-owned CLI browser, or the
+exact Mac window through its owning tool.
 
 ## Core Work Surfaces
 
 These are peers with different authority, not optional integrations beneath LOOM.
-Use the relevant surface without a compulsory sequence or calls to all three.
+Use the surface that owns the question.
 
 | Surface | Responsibility and route |
 |---|---|
-| LOOM | Files, project registration, knowledge and technical execution/state; use the owning source or supported `loom` surface. Git and original artifacts remain source authority. |
-| Basecamp | Canonical commitments, task/Kanban state, progress, blockers and the operator's input; `loom-mina-basecamp` under `protocols/BASECAMP.md`. Ordinary work maintains relevant tasks without waiting for an explicit Basecamp request. |
-| Provenance | Shared source-backed decisions, preferences, rationale and qualified project context; Main's `loom provenance`, `use-loom-provenance` and `protocols/PROVENANCE-AND-MEMORY.md`. Retrieve when prior meaning matters and selectively capture new durable meaning during work. |
+| LOOM | Original files, Box Inbox captures, direct SQL Knowledge and retained technical records. Git and original artifacts remain source authority. |
+| Shared Boards | Board tasks and handoffs for all agents. Use `loom work` and the Shared Boards guide in `search-loom-docs`. |
+| Basecamp | Canonical commitments, progress and Operator's input. Apply the Box policy first: Personal uses `loom-mina-basecamp` under `protocols/BASECAMP.md` and maintains relevant tasks; Company uses its approved account and requires approval for each write. |
 
 Human appointments, calendar events and deadlines belong in Basecamp. Hermes
-owns agentic routine timing; LOOM owns system/service/backup and capability
-schedules. A calendar entry is not an executable automation, and a successful
-run is not automatically a completed Basecamp commitment.
+owns its agentic routines. The workload and host timer own service and backup
+schedules. Use native execution history for run outcomes and Basecamp for
+commitment status.
 
 ## Supporting Runtime And Access Owners
 
 | Need | Supported owner/surface |
 |---|---|
-| Projects and repositories | LOOM project registry and owning repository contracts |
-| Jobs, workers and permissioned actions | LOOM capability and worker surfaces |
+| Projects and repositories | Original paths and owning repository contracts; preserve existing bindings |
+| Execution and job evidence | Native workload controls; LOOM job history and its own internal workers |
 | Persistent conversations, memory, native child tasks and agentic routines | Full native Hermes on Main; Desktop and Hermex are clients; see HERMES-RUNTIME.md |
+| Independent specialist sessions or goals | Native OpenClaw CLI from the approved account; Herdr observes without launching |
 | Native Codex model, thread and managed-worktree lifecycle | Native Codex controls, exact resume and supported thread reads; opening another client does not transfer ownership |
 | Desktop interaction | Native Hermes computer_use on Main; existing loom-mac MCP for the Mac; native Codex tools in Codex. ORCA is retired. |
-| Conversational continuity | Current thread plus source-attributed relevant history; LOOM Provenance is a separate ledger |
+| Conversational continuity | Current thread plus source-attributed relevant history |
 | Native/created skills | Active harness's skill tools; Hermes profile skills or Codex `.agents/skills`, without duplicate external copies |
 | Reviewed LOOM skill distribution | Repository source and supported account/admin native skill roots |
-| Credential values | Approved external store and protected runtime injection |
+| Connections and credentials | Native CLI, MCP and SSH in the selected profile; `loom connections list` describes them. Load `use-loom-1password` for new credentials; preserve existing approved stores. |
 | Named GitHub actor and portable workspace versioning | `loom-mina-gh` under `protocols/GITHUB.md`; separate Git transport gate |
 | Approved Box project work, from native Desktop or direct CLI | Main terminal and project-local tools; both reach the same approved Box files |
 
@@ -41,7 +43,7 @@ This needs no search skill, indexing wait or health preflight. Use search for
 discovery or relevant history; get exact record references directly. Use known
 commands and inspect local help only for an unfamiliar operation or actual
 mismatch; consult relevant skill/docs detail when needed. Do not invent
-capability names, arguments or installation commands. Consult
+command names, arguments or installation commands. Consult
 `protocols/LOOM-ROUTING.md` when the retrieval surface is unclear.
 
 Native Codex discovers supported account/admin and workspace skill roots. Read
@@ -57,12 +59,11 @@ No protocol read activates a connector or proves current availability.
 
 ## Managed Account Entry Points
 
-The selected MINA profile's account entry points require operator configuration
-and authenticated verification. After configuration, for ordinary task work,
-load the relevant skill and run its identity preflight; do not repeat OAuth,
-installation or an operator handoff merely because the tool is managed.
-A new host still needs deployment and authenticated verification before use.
-This template ships no credentials.
+The selected MINA profile's account entry points are already deployed and
+authenticated. For ordinary task work, load the relevant skill and run its
+identity preflight; do not repeat OAuth, installation or an operator handoff
+merely because the tool is managed. A new host still needs deployment and
+authenticated verification before use. This template ships no credentials.
 An actual refusal is evidence to report, not permission to fall back to another
 identity. Follow `OPERATING-POLICY.md` for the task's action scope.
 
@@ -108,8 +109,7 @@ intent, exact non-secret failure, current and desired setting, and source
 owner. Continue unrelated work. Do not infer sudo or credential authority from
 the blocker or from an available terminal.
 
-Never open a runtime database directly or query its tables. Retrieve sessions
-through the owning harness's native Hermes or Codex tools and semantic state
-through LOOM Provenance. Recovery must
-use a supported consistent snapshot workflow after its separate acceptance;
-copying mutable profile files is not a verified backup.
+Never open a runtime database directly. Use native session tools. The dedicated
+Knowledge database is for direct SQL and is separate from runtime state.
+Recovery uses a supported consistent snapshot; copying mutable profile files
+is not a verified backup.

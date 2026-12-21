@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'nonce-LOOM_EDITOR_STYLE_NONCE'; font-src 'self' blob:; img-src 'self' loom-file: data: blob:; frame-src loom-file:; object-src loom-file:; connect-src 'self' loom-file:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'nonce-LOOM_EDITOR_STYLE_NONCE'; font-src 'self' loom-theme: blob:; img-src 'self' loom-file: loom-theme: data: blob:; frame-src loom-file:; object-src loom-file:; connect-src 'self' loom-file:; base-uri 'none'; form-action 'none'">
   <title>Loom</title>
   <script src="theme-bootstrap.js"></script>
   <link rel="stylesheet" href="themes.css">
@@ -35,21 +35,20 @@
   </header>
   <div class="shell">
     <nav class="rail" aria-label="Workspace">
-      <button class="icon selected" id="files" data-tooltip="Files" aria-label="Files"><i data-lucide="folder-open"></i></button>
-      <button class="icon" data-section="projects" data-tooltip="Projects" aria-label="Projects"><i data-lucide="blocks"></i></button>
-      <button class="icon" data-section="activity" data-tooltip="Activity" aria-label="Activity"><i data-lucide="activity"></i></button>
-      <button class="icon" data-section="schedules" data-tooltip="Schedules" aria-label="Schedules"><i data-lucide="calendar-clock"></i></button>
-      <button class="icon" data-section="system" data-tooltip="System" aria-label="System"><i data-lucide="server-cog"></i></button>
+      <button class="icon" data-section="inbox" data-tooltip="Inbox" aria-label="Inbox"><i data-lucide="inbox"></i></button>
+      <button class="icon selected" id="files" data-tooltip="Files" aria-label="Files" aria-current="page"><i data-lucide="folder-open"></i></button>
+      <button class="icon" data-section="tasks" data-tooltip="Tasks" aria-label="Tasks"><i data-lucide="list-checks"></i></button>
+      <button class="icon" id="search-button" data-tooltip="Search" aria-label="Search"><i data-lucide="search"></i></button>
       <div class="rail-bottom">
         <button class="icon" id="update-button" hidden data-tooltip="Workspace update" aria-label="Workspace update"><i data-lucide="download"></i></button>
         <button class="icon" id="palette-button" data-tooltip="Command palette" aria-label="Command palette"><i data-lucide="command"></i></button>
         <button class="icon" id="refresh" data-tooltip="Refresh view" aria-label="Refresh view"><i data-lucide="refresh-cw"></i></button>
         <button class="icon" id="settings-button" data-tooltip="Settings" aria-label="Settings"><i data-lucide="settings"></i></button>
-        <button class="icon" id="connection-button" data-tooltip="Reconnect to Main" aria-label="Reconnect to Main"><i data-lucide="server"></i><span id="connection-dot" class="dot offline"></span></button>
+        <button class="icon" id="connection-button" data-tooltip="Workspace status" aria-label="Workspace status"><i data-lucide="circle-dot"></i><span id="connection-dot" class="dot offline"></span></button>
       </div>
     </nav>
     <aside class="navigation" id="navigation">
-      <header><span id="navigation-title" hidden></span><div id="tree-tools"><button class="icon" id="new-note" data-tooltip="New note" aria-label="New note"><i data-lucide="square-pen"></i></button><button class="icon" id="new-folder" data-tooltip="New folder" aria-label="New folder"><i data-lucide="folder-plus"></i></button><button class="icon" id="collapse-tree" data-tooltip="Collapse all folders" aria-label="Collapse all folders"><i data-lucide="fold-vertical"></i></button><button class="icon" id="hide-readme-agents" data-tooltip="Hide README.md and AGENTS.md" aria-label="Hide README.md and AGENTS.md" aria-pressed="false"><i data-lucide="eye-off"></i></button></div></header>
+      <header><span id="navigation-title" hidden></span><div id="tree-tools"><button class="icon" id="new-note" data-tooltip="New note" aria-label="New note"><i data-lucide="square-pen"></i></button><button class="icon" id="new-folder" data-tooltip="New folder" aria-label="New folder"><i data-lucide="folder-plus"></i></button><button class="icon" id="collapse-tree" data-tooltip="Collapse all folders" aria-label="Collapse all folders"><i data-lucide="fold-vertical"></i></button><button class="icon" id="hide-readme-agents" data-tooltip="File filter: Off" aria-label="File filter: Off"><i data-lucide="eye"></i></button></div></header>
       <div id="explorer-modes" role="tablist" aria-label="Explorer mode"><button class="icon" id="explorer-global" role="tab" aria-label="All files" data-tooltip="All files"><i data-lucide="folders"></i></button><button class="icon" id="explorer-focus" role="tab" aria-label="Focused folder" data-tooltip="Focused folder"><i data-lucide="focus"></i></button><button class="icon" id="explorer-knowledge" role="tab" aria-label="Knowledge" data-tooltip="Knowledge"><i data-lucide="library"></i></button><button id="explorer-scope" class="explorer-scope" hidden></button></div>
       <div id="file-tree" role="tree" aria-label="File explorer"></div>
       <div id="knowledge-navigation" hidden></div>
@@ -62,7 +61,7 @@
         <button class="icon" id="forward" data-tooltip="Forward" aria-label="Forward"><i data-lucide="arrow-right"></i></button>
         <button class="icon" id="up" data-tooltip="Parent folder" aria-label="Parent folder" hidden><i data-lucide="arrow-up"></i></button>
         <div id="breadcrumbs" class="breadcrumbs"></div>
-        <div class="document-actions" id="document-actions" hidden><span id="document-name" class="sr-only"></span><span id="document-dirty" hidden>●</span><span id="availability"></span><button class="icon" id="file-actions" data-tooltip="File actions" aria-label="File actions"><i data-lucide="ellipsis"></i></button><button class="icon" id="pin" data-tooltip="Keep offline" aria-label="Keep offline"><i data-lucide="pin"></i></button><button class="icon" id="edit" data-tooltip="Markdown source" aria-label="Markdown source"><i data-lucide="code-2"></i></button><button class="icon" id="save" data-tooltip="Save local file" aria-label="Save local file" hidden><i data-lucide="save"></i></button></div>
+        <div class="document-actions" id="document-actions" hidden><span id="document-name" class="sr-only"></span><span id="document-dirty" role="status" aria-label="Unsaved changes" hidden>●</span><button id="availability" type="button" class="file-sync-status"></button><button class="icon" id="file-actions" data-tooltip="File actions" aria-label="File actions"><i data-lucide="ellipsis"></i></button><button class="icon" id="pin" data-tooltip="Keep offline" aria-label="Keep offline"><i data-lucide="pin"></i></button><button class="icon" id="edit" data-tooltip="Markdown source" aria-label="Markdown source"><i data-lucide="code-2"></i></button><button class="icon" id="save" data-tooltip="Save local file" aria-label="Save local file" hidden><i data-lucide="save"></i></button></div>
       </header>
       <div class="work-area">
         <section id="section-pane" class="section-pane" hidden></section>
@@ -75,6 +74,7 @@
           </div>
         </section>
         <section id="directory-pane" class="directory-pane" hidden>
+          <p id="directory-status" class="section-qualification" role="status" hidden></p>
           <div class="list-heading"><span>Name</span><span>Modified</span><span>Size</span></div>
           <div id="entries" role="listbox" aria-label="Folder contents" tabindex="0"></div>
           <button id="load-more" class="load-more" hidden><i data-lucide="chevrons-down"></i><span>Load more</span></button>
@@ -90,6 +90,7 @@
     <aside id="details" class="details" hidden><header><span>Context</span><button class="icon" id="details-close" data-tooltip="Close context" aria-label="Close context"><i data-lucide="x"></i></button></header><div id="details-body"></div></aside>
   </div>
   <div id="notice" role="status" hidden></div>
+  <span id="main-connection-state" class="sr-only" role="status"></span>
   <div id="file-context-menu" class="file-context-menu" role="menu" aria-label="File actions" hidden></div>
   <dialog id="palette"><div class="palette-heading"><button class="icon" id="palette-back" data-tooltip="Back to commands" aria-label="Back to commands" hidden><i data-lucide="arrow-left"></i></button><i data-lucide="search"></i><input id="palette-input" aria-label="Open file or run command" placeholder="Open file or run command" autocomplete="off" spellcheck="false"><button class="icon" id="palette-close" aria-label="Close command palette" data-tooltip="Close"><i data-lucide="x"></i></button></div><div id="palette-kind" role="group" aria-label="Search mode" hidden></div><div id="palette-scope" hidden></div><div id="palette-hint" hidden></div><div id="palette-results" role="listbox"></div></dialog>
   <dialog id="action-dialog"></dialog>

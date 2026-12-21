@@ -14,8 +14,8 @@ the canonical root; portable instructions contain no machine-local locator.
 | `.agents/skills/<name>/SKILL.md` | Existing MINA-owned Codex skills, externally discoverable by Hermes without duplication |
 | `skills/installed/` | Installed LOOM skill sources, externally discoverable; edit their canonical source |
 | `.hermes/` | Native Hermes configuration, memory, sessions and skills plus retained attributed history |
-| `context/` | Source-attributed operational handoffs and the transferred reconciliation cursor; not a semantic ledger |
-| `automations/` | Registered script packages; timing and execution owners stay explicit, with one timer per occurrence |
+| `context/` | Source-attributed operational handoffs and retained continuity evidence |
+| `automations/` | Script sources; use their native execution and scheduling owners |
 | `investigations/` | Bounded redacted evidence and pointers to original sources |
 | `handoffs/` | Task-specific scope and evidence transfers |
 | `recovery/` | Verified published recovery packages, never scratch |
@@ -24,7 +24,7 @@ the canonical root; portable instructions contain no machine-local locator.
 
 Hermes-created skills live in `.hermes/skills`; do not shadow externally installed
 names. Its profile SOUL references the canonical root personality. Native
-conversational memory is separate from Notes and Provenance.
+conversational memory is separate from Notes and project records.
 
 Codex threads, auth and settings belong to the shared account's CODEX_HOME,
 outside this workspace. A settings profile is not a separate agent, account or

@@ -1,3 +1,10 @@
+export function pdfOpeningPage(page,searchPage,pageCount) {
+  if(searchPage===undefined)return {page};
+  if(!Number.isSafeInteger(searchPage)||searchPage<1||searchPage>pageCount)
+    return {page,qualification:'Search page unavailable in this PDF'};
+  return {page:searchPage,qualification:`Search page ${searchPage} · edition unverified`};
+}
+
 export async function fetchPdfRange(url,begin,end,length,{fetcher=fetch,signal}={}) {
   if(!Number.isSafeInteger(length)||length<=0||!Number.isSafeInteger(begin)||!Number.isSafeInteger(end)||begin<0||end<=begin||end>length)
     throw Error('Invalid PDF byte range.');

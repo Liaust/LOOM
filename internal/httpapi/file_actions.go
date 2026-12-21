@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -68,7 +69,7 @@ func fileActionReceiptMatches(input fileActionInput, op notesworkspace.Operation
 	if input.BoxID != "" && request.BoxID != "" && input.BoxID != request.BoxID {
 		return false
 	}
-	if !boxregistry.IsBoxRef(input.Root) || root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root ||
+	if (!boxregistry.IsBoxRef(input.Root) && input.Root != "storage") || root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root ||
 		op.Base.MetadataAction == nil || len(request.Content) != 0 || len(request.DirectoryTargets) != 0 ||
 		from != filepath.Join(root, op.File.RelativePath) {
 		return false
@@ -85,7 +86,7 @@ func fileActionReceiptMatches(input fileActionInput, op notesworkspace.Operation
 
 func (s Server) handleFileActions(w http.ResponseWriter, r *http.Request) {
 	cid, _ := requestMeta(r)
-	if trusted, _ := r.Context().Value(localFileTransportKey{}).(bool); !trusted {
+	if !originalFileTransport(r) {
 		s.writeError(w, cid, 403, "files.local_transport_required", "files", "actions", "File actions require the operator Unix socket.", nil)
 		return
 	}
@@ -121,7 +122,7 @@ func (s Server) handleFileActions(w http.ResponseWriter, r *http.Request) {
 	var input fileActionInput
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF || !boxregistry.IsBoxRef(input.Root) || input.Path == "" ||
+	if decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF || (!boxregistry.IsBoxRef(input.Root) && input.Root != "storage") || input.Path == "" ||
 		!strings.HasPrefix(input.OperationID, "desktop_action_") || len(input.OperationID) > 160 || input.FileID == "" || input.BaseID == "" || input.Generation == "" ||
 		(input.Kind != notesworkspace.KindRename && input.Kind != notesworkspace.KindDelete) ||
 		(input.Kind == notesworkspace.KindRename && input.Target == "") || (input.Kind == notesworkspace.KindDelete && input.Target != "") {
@@ -168,6 +169,10 @@ func (s Server) handleFileActions(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.writeDesktopNoteError(w, cid, err)
+		return
+	}
+	if input.Root == "storage" && input.Kind == notesworkspace.KindDelete {
+		s.writeFileError(w, cid, fs.ErrPermission)
 		return
 	}
 	owner, collection, relative, err := s.desktopSource(ctx, input.Root, input.Path)

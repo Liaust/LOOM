@@ -6,7 +6,7 @@ let
 in
 {
   options.loom.serviceManager = {
-    enable = lib.mkEnableOption "the allowlisted LOOM systemd service-manager helper";
+    enable = lib.mkEnableOption "the allowlisted systemd helper for project archive safeguards";
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${system}.loom-service-manager;
@@ -15,7 +15,7 @@ in
     allowlistPath = lib.mkOption {
       type = lib.types.str;
       default = "/etc/loom/service-allowlist.yaml";
-      description = "Reviewed node-local service allowlist consumed by the helper.";
+      description = "Reviewed node-local service allowlist used during project archive quiescence.";
     };
   };
 

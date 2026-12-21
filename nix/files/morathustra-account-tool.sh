@@ -85,7 +85,7 @@ for ((i=1; i<${#args[@]}; i++)); do
         --repo=*) repo="${arg#--repo=}" ;;
         -R*) repo="${arg#-R}" ;;
       esac
-      # All owners/organisations on github.com remain available, not just example-operator.
+      # All owners/organisations on github.com remain available.
       [[ "$repo" =~ ^(github\.com/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || refuse ;;
     -H|--header|--header=*|-H?*)
       if [[ "$tool" == gh && "$command_name" == api ]]; then

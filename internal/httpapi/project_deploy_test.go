@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"loom.local/loom/internal/projectapply"
@@ -10,21 +11,25 @@ import (
 
 type deploymentServiceStub struct {
 	declarationServiceStub
-	deployment pc.ProjectDeploymentRequest
 }
 
 func (s *deploymentServiceStub) Deploy(_ context.Context, p projectapply.Principal, r pc.ProjectDeploymentRequest) (pc.ProjectDeploymentResult, error) {
 	s.calls++
-	s.principal, s.deployment = p, r
+	s.principal = p
 	return pc.ProjectDeploymentResult{ProjectID: "project", NodeID: "main", Resource: r.Resource, State: "checked"}, nil
 }
 
-func TestProjectDeployHTTPUsesTrustedPrincipalAndPureCheck(t *testing.T) {
-	s := &deploymentServiceStub{}
-	h, principal := declarationTestHandler(s)
-	w := declarationHTTP(t, h, "POST", "/v1/project-deploy", `{"project_ref":"housing","node_ref":"main","resource":"intake","check":true}`)
-	if w.Code != 200 || s.calls != 1 || s.principal != principal || !s.deployment.Check || s.deployment.Resource != "intake" {
-		t.Fatalf("%d %s %+v", w.Code, w.Body, s)
+func TestLegacyProjectDeployEndpointRejectsDispatch(t *testing.T) {
+	for _, test := range []struct{ path, payload string }{
+		{"/v1/project-deploy", `{"project_ref":"fixture","resource":"app","check":true}`},
+		{"/v1/project-deploy", `{"project_ref":"fixture","resource":"app","check":false}`},
+	} {
+		s := &deploymentServiceStub{}
+		h, _ := declarationTestHandler(s)
+		w := declarationHTTP(t, h, "POST", test.path, test.payload)
+		if w.Code < 400 || !strings.Contains(w.Body.String(), "application_provisioning_retired") || s.calls != 0 {
+			t.Fatalf("%s: %d %s, calls %d", test.path, w.Code, w.Body, s.calls)
+		}
 	}
 }
 
@@ -39,10 +44,10 @@ func TestProjectDeployHTTPRejectsIdentityAndEffectInjection(t *testing.T) {
 	}
 }
 
-func TestProjectApplicationTargetEffectIsExclusive(t *testing.T) {
-	request := pc.DeclarationPlanRequest{SchemaVersion: pc.DeclarationRequestSchemaV05, ProjectRef: "housing", Effects: []pc.DeclarationEffect{pc.ApplicationDeployEffect("intake")}}
-	if err := validateDeclarationPlan(request); err != nil {
-		t.Fatal(err)
+func TestProjectApplicationTargetEffectIsRetired(t *testing.T) {
+	request := pc.DeclarationPlanRequest{SchemaVersion: pc.DeclarationRequestSchemaV05, ProjectRef: "fixture", Effects: []pc.DeclarationEffect{pc.ApplicationDeployEffect("app")}}
+	if err := validateDeclarationPlan(request); err == nil {
+		t.Fatal("targeted deployment plan accepted")
 	}
 	request.Effects = append(request.Effects, pc.DeclarationReconcile)
 	if err := validateDeclarationPlan(request); err == nil {

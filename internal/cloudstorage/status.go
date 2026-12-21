@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type StatusInput struct {
@@ -23,16 +25,19 @@ const (
 )
 
 type StatusReport struct {
-	SchemaVersion string                       `json:"schema_version"`
-	Status        string                       `json:"status"`
-	Mode          string                       `json:"mode"`
-	CheckedAt     time.Time                    `json:"checked_at"`
-	Config        ConfigSummary                `json:"config"`
-	Remote        *RemoteStatus                `json:"remote,omitempty"`
-	Roots         []RootStatus                 `json:"roots,omitempty"`
-	RemoteState   *RemoteState                 `json:"remote_state,omitempty"`
-	LockPath      string                       `json:"lock_path,omitempty"`
-	SnapshotStore *SnapshotBackendStatusReport `json:"snapshot_store,omitempty"`
+	SchemaVersion             string                       `json:"schema_version"`
+	Status                    string                       `json:"status"`
+	Mode                      string                       `json:"mode"`
+	CheckedAt                 time.Time                    `json:"checked_at"`
+	Config                    ConfigSummary                `json:"config"`
+	Remote                    *RemoteStatus                `json:"remote,omitempty"`
+	Roots                     []RootStatus                 `json:"roots,omitempty"`
+	RemoteState               *RemoteState                 `json:"remote_state,omitempty"`
+	LockPath                  string                       `json:"lock_path,omitempty"`
+	SnapshotStore             *SnapshotBackendStatusReport `json:"snapshot_store,omitempty"`
+	VerifiedFilesystemRestore *VerifiedFilesystemRestore   `json:"verified_filesystem_restore,omitempty"`
+	ProviderRemainingBytes    *int64                       `json:"provider_remaining_bytes,omitempty"`
+	ProviderCapacityStatus    string                       `json:"provider_capacity_status,omitempty"`
 }
 
 type ConfigSummary struct {
@@ -82,6 +87,13 @@ func Status(ctx context.Context, input StatusInput) (StatusReport, error) {
 		report.RemoteState = &state
 		return report, nil
 	}
+	if directory, err := openRestoreFailureDirectory(verifiedFilesystemRestoreDirectory(load.Config)); err == nil {
+		report.VerifiedFilesystemRestore = readVerifiedFilesystemRestore(directory, load.Config, report.CheckedAt)
+		_ = unix.Close(directory)
+	}
+	if load.Config.Snapshots.Borg.RootSelection == BorgFilesystems || load.Config.Snapshots.Borg.ReportProviderCapacity {
+		report.ProviderCapacityStatus = "unknown"
+	}
 	state, stateErr := LoadRemoteState(load.Config)
 	if stateErr == nil {
 		report.RemoteState = &state
@@ -130,6 +142,14 @@ func Status(ctx context.Context, input StatusInput) (StatusReport, error) {
 		report.Status = "reachable"
 		report.Remote = &probe.Status
 		report.Roots = rootStatuses(load.Config, probe.Entries)
+		if load.Config.Snapshots.Borg.ReportProviderCapacity {
+			if provider, ok := driver.(interface{ remainingBytes(context.Context) *int64 }); ok {
+				report.ProviderRemainingBytes = provider.remainingBytes(ctx)
+				if report.ProviderRemainingBytes != nil {
+					report.ProviderCapacityStatus = "observed"
+				}
+			}
+		}
 		_ = RecordRemoteSuccessAt(load.Config, probe, report.CheckedAt, "cloud.status.live")
 		if refreshed, loadErr := LoadRemoteState(load.Config); loadErr == nil {
 			report.RemoteState = &refreshed

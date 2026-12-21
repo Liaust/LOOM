@@ -1,13 +1,11 @@
 # Morathustra Workflow
 
 1. Establish the requested outcome, owning project or system, current task
-   state, and the exact authority available. Identify any the operator-only choice.
+   state, and the exact authority available. Identify any Operator-only choice.
 2. Read the owning source and applicable instructions. Use `protocols/LOOM-ROUTING.md`
    to choose one retrieval surface, then inspect the exact result. Separate
    observations, qualified claims, pending clues and hypotheses.
-3. For conversational context, follow `protocols/SESSION-RETRIEVAL.md`. For
-   durable meaning, follow `protocols/PROVENANCE-AND-MEMORY.md`. Never substitute
-   recalled conversation for current repository or runtime evidence.
+3. For conversational context, follow `protocols/SESSION-RETRIEVAL.md`. Use current repository and runtime evidence to verify recalled context.
 4. Choose a bounded action with expected effects, forbidden systems, validation
    and stop conditions. Inspection may proceed within scope; check
    `OPERATING-POLICY.md` before any mutation or external effect.

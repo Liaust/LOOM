@@ -14,7 +14,6 @@ import (
 	"loom.local/loom/internal/backupcontracts"
 	"loom.local/loom/internal/box"
 	loomerrors "loom.local/loom/internal/errors"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/idempotency"
 	"loom.local/loom/internal/projectcontracts"
 	"loom.local/loom/internal/requestctx"
@@ -444,7 +443,7 @@ func (s Server) disableBackupContract(w http.ResponseWriter, r *http.Request, re
 		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
 		return backupcontracts.LifecycleResult{}, err
 	}
-	if err := s.recordBackupContractLifecycleEvent(ctx, req, events.TypeBackupContractDisabled, key, lifecycle); err != nil {
+	if err := backupcontracts.RecordContractControl(ctx, s.services.DB, req, resolved.BoxID, key, lifecycle); err != nil {
 		return backupcontracts.LifecycleResult{}, err
 	}
 	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, lifecycle)
@@ -475,7 +474,7 @@ func (s Server) enableBackupContract(w http.ResponseWriter, r *http.Request, res
 		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
 		return backupcontracts.LifecycleResult{}, err
 	}
-	if err := s.recordBackupContractLifecycleEvent(ctx, req, events.TypeBackupContractEnabled, key, lifecycle); err != nil {
+	if err := backupcontracts.RecordContractControl(ctx, s.services.DB, req, resolved.BoxID, key, lifecycle); err != nil {
 		return backupcontracts.LifecycleResult{}, err
 	}
 	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, lifecycle)
@@ -517,11 +516,6 @@ func backupContractMutationErrorStatus(err error) int {
 	return http.StatusBadRequest
 }
 
-func (s Server) recordBackupContractLifecycleEvent(ctx context.Context, req requestctx.Context, eventType, key string, lifecycle backupcontracts.LifecycleResult) error {
-	_, err := events.NewService(s.services.DB).Append(ctx, events.AppendInput{EventType: eventType, EventLevel: "audit", Request: req, TargetKind: "backup_contract", TargetID: key, Status: lifecycle.Action, Payload: map[string]any{"node_apply_queued": lifecycle.NodeApplyQueued, "desired_revision": lifecycle.DesiredRevision}})
-	return err
-}
-
 func (s Server) deleteBackupContract(w http.ResponseWriter, r *http.Request, resolved box.Resolved, directoryRelPath string, key string, input backupcontracts.DeleteRequest) (backupcontracts.LifecycleResult, error) {
 	correlationID, ctx := requestMeta(r)
 	mutation := backupcontracts.DeleteInput{BoxRoot: resolved.RootPath, DirectoryRelPath: directoryRelPath, Key: key, DryRun: input.DryRun}
@@ -551,7 +545,7 @@ func (s Server) deleteBackupContract(w http.ResponseWriter, r *http.Request, res
 		s.failIdempotency(ctx, idemRecord, idemErr.Code, response.FailureWithIdempotency(correlationID, idemRecord.Key, idemErr))
 		return backupcontracts.LifecycleResult{}, err
 	}
-	if err := s.recordBackupContractLifecycleEvent(ctx, req, events.TypeBackupContractDeleted, key, lifecycle); err != nil {
+	if err := backupcontracts.RecordContractControl(ctx, s.services.DB, req, resolved.BoxID, key, lifecycle); err != nil {
 		return backupcontracts.LifecycleResult{}, err
 	}
 	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, lifecycle)

@@ -28,6 +28,10 @@ class BootstrapEntrypointTest(unittest.TestCase):
                 box_agent.prepare_profile(*args)
                 config_path=profile/'config.yaml';config=yaml.safe_load(config_path.read_text())
                 self.assertIs(config['terminal']['auto_source_bashrc'],False)
+                native_cli=profile/'home/bin/hermes'
+                self.assertIn('--profile tyler',native_cli.read_text())
+                self.assertIn(str(profile),native_cli.read_text())
+                self.assertEqual(native_cli.stat().st_mode & 0o777,0o700)
                 shell=(profile/'home/.bash_profile').read_text()
                 self.assertIn(str(profile/'home/bin'),shell)
                 self.assertEqual((profile/'home/.bashrc').read_text(),shell)

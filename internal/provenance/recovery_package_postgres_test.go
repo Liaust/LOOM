@@ -36,17 +36,28 @@ func TestCreateRecoveryPackagePublishesExactVerifiedSnapshotPostgres(t *testing.
 	if _, err := provenance.ApplyMigrations(ctx, sourcePool, sourceDatabase); err != nil {
 		t.Fatal(err)
 	}
-	store, err := provenance.NewStore(sourcePool)
-	if err != nil {
+	registeredAt := time.Date(2026, 8, 30, 10, 0, 0, 0, time.UTC)
+	if _, err := sourcePool.Exec(ctx, `
+		INSERT INTO provenance.candidates (
+			id, schema_version, state, domain, visibility, record_kind, claim,
+			record_context, assertion_posture, producer_id, registered_at, submitted_json, payload_json
+		) VALUES (
+			'00000000-0000-4000-8000-00000000c501', '1.0', 'pending', 'test', 'private',
+			'decision', 'package-test-claim', 'test', 'reported', 'package-test', $1, '{}', '{}'
+		)
+	`, registeredAt); err != nil {
 		t.Fatal(err)
 	}
-	registeredAt := time.Date(2026, 8, 30, 10, 0, 0, 0, time.UTC)
-	if err := store.AppendCandidate(ctx, provenance.Candidate{
-		ID: provenance.SemanticID("00000000-0000-4000-8000-00000000c501"), SchemaVersion: provenance.SchemaVersion,
-		State: "pending", Domain: "test", Visibility: "private", RecordKind: "decision",
-		Claim: "package-test-claim", RecordContext: "test", AssertionPosture: "reported",
-		ProducerID: "package-test", RegisteredAt: registeredAt, Submitted: []byte(`{}`), Payload: []byte(`{}`),
-	}); err != nil {
+	if _, err := sourcePool.Exec(ctx, `
+		INSERT INTO provenance.source_references (
+			id, candidate_id, schema_version, source_kind, status, verification_posture,
+			resolver_name, resolver_version, resolution_at, canonical_locator, submitted_json, payload_json
+		) VALUES (
+			'00000000-0000-4000-8000-00000000c502', '00000000-0000-4000-8000-00000000c501',
+			'1.0', 'git', 'resolved', 'locator_verified', 'git', '1.0', $1,
+			'git+file:///fixture', '{}', '{}'
+		)
+	`, registeredAt); err != nil {
 		t.Fatal(err)
 	}
 

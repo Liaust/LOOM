@@ -46,8 +46,6 @@ const (
 	InstallationStatusRemoved    = "removed"
 
 	NamespaceKindModule      = "module"
-	NamespaceKindProvider    = "provider"
-	NamespaceKindCapability  = "capability"
 	NamespaceKindEventPrefix = "event_prefix"
 	NamespaceKindObjectType  = "object_type"
 	NamespaceKindFilesystem  = "filesystem"
@@ -58,12 +56,6 @@ const (
 	NamespaceStatusActive   = "active"
 	NamespaceStatusDisabled = "disabled"
 	NamespaceStatusFailed   = "failed"
-
-	ExposureStatusDeclared          = "declared"
-	ExposureStatusInstalledDisabled = "installed_disabled"
-	ExposureStatusExposed           = "exposed"
-	ExposureStatusDisabled          = "disabled"
-	ExposureStatusRevoked           = "revoked"
 
 	CompatibilityStatusOK       = "ok"
 	CompatibilityStatusDegraded = "degraded"
@@ -204,17 +196,14 @@ type BackupHookDeclaration struct {
 }
 
 type ModuleRegistration struct {
-	Package        ModulePackage              `json:"package"`
-	Version        ModuleVersion              `json:"version"`
-	Requirements   []RuntimeRequirement       `json:"requirements"`
-	ObjectTypes    []ObjectTypeDeclaration    `json:"object_types"`
-	Providers      []ProviderDeclaration      `json:"providers"`
-	Capabilities   []CapabilityDeclaration    `json:"capabilities"`
-	UsageDocuments []UsageDocumentDeclaration `json:"usage_documents"`
-	BackupHooks    []BackupHookDeclaration    `json:"backup_hooks"`
-	Registered     bool                       `json:"registered"`
-	Idempotent     bool                       `json:"idempotent"`
-	Message        string                     `json:"message,omitempty"`
+	Package      ModulePackage           `json:"package"`
+	Version      ModuleVersion           `json:"version"`
+	Requirements []RuntimeRequirement    `json:"requirements"`
+	ObjectTypes  []ObjectTypeDeclaration `json:"object_types"`
+	BackupHooks  []BackupHookDeclaration `json:"backup_hooks"`
+	Registered   bool                    `json:"registered"`
+	Idempotent   bool                    `json:"idempotent"`
+	Message      string                  `json:"message,omitempty"`
 }
 
 type ModuleListItem struct {
@@ -230,15 +219,12 @@ type ModuleListItem struct {
 }
 
 type ModuleInspection struct {
-	Module         ModuleListItem             `json:"module"`
-	Versions       []ModuleVersion            `json:"versions"`
-	LatestVersion  ModuleVersion              `json:"latest_version"`
-	Requirements   []RuntimeRequirement       `json:"requirements"`
-	ObjectTypes    []ObjectTypeDeclaration    `json:"object_types"`
-	Providers      []ProviderDeclaration      `json:"providers"`
-	Capabilities   []CapabilityDeclaration    `json:"capabilities"`
-	UsageDocuments []UsageDocumentDeclaration `json:"usage_documents"`
-	BackupHooks    []BackupHookDeclaration    `json:"backup_hooks"`
+	Module        ModuleListItem          `json:"module"`
+	Versions      []ModuleVersion         `json:"versions"`
+	LatestVersion ModuleVersion           `json:"latest_version"`
+	Requirements  []RuntimeRequirement    `json:"requirements"`
+	ObjectTypes   []ObjectTypeDeclaration `json:"object_types"`
+	BackupHooks   []BackupHookDeclaration `json:"backup_hooks"`
 }
 
 type ModuleVersionInspection struct {
@@ -368,47 +354,31 @@ type ModuleHealthSnapshot struct {
 	Metadata             json.RawMessage `json:"metadata"`
 }
 
+type ModuleHealth struct {
+	ModuleInstallationID string   `json:"module_installation_id"`
+	HealthStatus         string   `json:"health_status"`
+	InstallationStatus   string   `json:"installation_status"`
+	TargetNodeStatus     string   `json:"target_node_status"`
+	NamespaceCount       int      `json:"namespace_count"`
+	MissingRequirements  []string `json:"missing_requirements"`
+	Warnings             []string `json:"warnings"`
+}
+
 type ModuleHealthDetail struct {
-	Installation  ModuleInstallation    `json:"installation"`
-	Health        ModuleHealthSnapshot  `json:"health"`
-	Namespaces    []ModuleNamespace     `json:"namespaces"`
-	Providers     []InstalledProvider   `json:"providers"`
-	Capabilities  []InstalledCapability `json:"capabilities"`
-	Compatibility CompatibilityReport   `json:"compatibility"`
+	Installation  ModuleInstallation  `json:"installation"`
+	Health        ModuleHealth        `json:"health"`
+	Namespaces    []ModuleNamespace   `json:"namespaces"`
+	Compatibility CompatibilityReport `json:"compatibility"`
 }
 
 type ModuleInstallationDetail struct {
-	Installation  ModuleInstallation    `json:"installation"`
-	Version       ModuleVersion         `json:"version"`
-	Namespaces    []ModuleNamespace     `json:"namespaces"`
-	Providers     []InstalledProvider   `json:"providers"`
-	Capabilities  []InstalledCapability `json:"capabilities"`
-	Health        *ModuleHealthSnapshot `json:"health,omitempty"`
-	Compatibility CompatibilityReport   `json:"compatibility"`
-	Idempotent    bool                  `json:"idempotent,omitempty"`
-	Message       string                `json:"message,omitempty"`
-}
-
-type ExposeModuleCapabilityInput struct {
-	InstallationRef string          `json:"installation_ref,omitempty"`
-	CapabilityRef   string          `json:"capability_ref,omitempty"`
-	Metadata        json.RawMessage `json:"metadata,omitempty"`
-}
-
-type DisableModuleCapabilityInput struct {
-	InstallationRef string          `json:"installation_ref,omitempty"`
-	CapabilityRef   string          `json:"capability_ref,omitempty"`
-	Metadata        json.RawMessage `json:"metadata,omitempty"`
-}
-
-type ModuleCapabilityExposureResult struct {
-	Installation ModuleInstallation    `json:"installation"`
-	Version      ModuleVersion         `json:"version"`
-	Provider     InstalledProvider     `json:"provider"`
-	Capability   InstalledCapability   `json:"capability"`
-	Health       *ModuleHealthSnapshot `json:"health,omitempty"`
-	Status       string                `json:"status"`
-	Message      string                `json:"message,omitempty"`
+	Installation  ModuleInstallation  `json:"installation"`
+	Version       ModuleVersion       `json:"version"`
+	Namespaces    []ModuleNamespace   `json:"namespaces"`
+	Health        *ModuleHealth       `json:"health,omitempty"`
+	Compatibility CompatibilityReport `json:"compatibility"`
+	Idempotent    bool                `json:"idempotent,omitempty"`
+	Message       string              `json:"message,omitempty"`
 }
 
 type ExportModuleBackupInput struct {

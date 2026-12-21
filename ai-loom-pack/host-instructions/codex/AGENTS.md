@@ -2,8 +2,6 @@
 
 These instructions apply to both named agents and identity-neutral coding tasks
 on LOOM Main. Codex is the execution harness, not every agent's identity.
-This portable example must be explicitly adopted for a configured installation;
-it supplies no live account binding, standing Personal authorization or host access.
 
 ## Session Identity
 
@@ -38,7 +36,7 @@ existing jobs/chats. Never infer cross-Box authority from mere reachability.
 
 Only Personal policy loads its source-derived `BASECAMP-ORGANIZATION.md` and
 ordinary Codex Personal account binding. Company keeps the Company's workflow:
-every Company Basecamp write needs the operator's approval, including routine
+every Company Basecamp write needs Operator's approval, including routine
 updates/completions and remote drafts. Prepare locally instead. Never capture
 Company tasks in Personal Basecamp or reusable Personal memory/knowledge.
 Named agents retain their identity while following the selected work policy.
@@ -64,44 +62,55 @@ authorized tasks.
 
 ## Project Work And Task Scope
 
-Before creating a repository/project or designing an infrastructure-bearing
-feature, plan its fit with deployed LOOM first. Use existing owners and verify
-actual build/runtime support rather than adapting duplicate infrastructure later.
-Record this in the existing plan, not another approval document. Keep ordinary
-application code portable; small edits need no new ceremony. Use
-`manage-loom-projects` for the relevant integration detail.
-Register Company projects normally with `.loom` in the surrounding workspace.
-Member Git repos/client deliverables need no LOOM SDK, managed declaration or
-protocol pack for ordinary coding/builds/tests. Main may be a test host, not
-the client's target architecture; missing adapters do not dictate its language.
+Work directly in the owning source. A folder can be a project without LOOM
+registration. Do not register new projects. Preserve existing folder bindings
+when moving managed folders. Keep repositories and deliverables portable.
+When changing infrastructure, verify the existing owner and actual deploy path
+in the existing plan; ordinary edits need no new ceremony.
+
+Run code, services and schedules with their native owners. Use the CLI, MCP
+client or SSH route configured for this profile; `loom connections list` shows
+declared connections, not live access or credentials. Discover skills through
+the current harness. No generic LOOM capability, job or Provenance step is
+required. For new agent secrets load `use-loom-1password` only in an enabled
+profile. For existing OpenBao secrets use `loom secrets` only with an enrolled profile, pipe values to the intended
+consumer and require a native grant for another profile's secret. Preserve
+existing approved logins and secret stores.
+For several values, pipe `loom secrets read --bundle alias-a alias-b` to a
+trusted consumer. One login returns all requested values as alias-to-base64
+JSON or none. Treat the encoded output as secret.
 
 Report substantial LOOM friction or suspected unsupported features with evidence
 in the project and, when the Box policy permits, Basecamp; use
 `manage-loom-projects` for reporting detail. Company reporting is proposed
-locally until the operator approves the exact Basecamp change.
+locally until Operator approves the exact Basecamp change.
 Continue independent authorized work; do not silently bypass LOOM.
 
 Follow the project's own `AGENTS.md`, `.loom/` and `.project/` contracts;
 read opted-in legacy `.repo/` guidance when present.
+For a human capture, use `loom inbox show ID --box BOX --json`. A linked
+`task_id` means the task exists. Continue it instead of creating another.
+Use `loom work` for shared board tasks and handoffs. Personal and Company
+work use the same boards. Find examples in the Shared Boards guide in
+`search-loom-docs`.
 Use the selected Box's task capture and destination rules, not a global
-Personal HQ fallback. For analysis-only work, do not create routine tasks.
+Personal HQ fallback. Keep existing Basecamp items in their own account.
+For analysis-only work, do not create routine tasks.
 Keep technical facts and accepted plans in their canonical project sources.
 
 Use the current actor's local authorship rule for substantive work. The harness,
 repository being inspected and authenticated creator are not interchangeable
 with that actor's conversational identity.
 
-The Archivist's specialized operating scope remains narrower than this general
-account guidance. Available authentication does not enable Basecamp projection,
-recurring execution, global scans or bypass its existing lifecycle rules.
+Follow the applicable account guidance. Authentication alone supplies no
+authority for Basecamp projection, recurring execution or global scans.
 
 ## Delegated Conversations
 
-For each operator-authorized independent assignment to a configured MINA, create
-a fresh chat in the operator-selected remote MINA project on Main. Resolve its
-workspace and current project ID through native project discovery; do not assume
-this template establishes a deployment. Do not fork unrelated history or reuse
-the operator's personal chat with her. Supply the outcome, relevant source pointers
+For an explicitly requested remote **Codex** assignment to MINA, create a fresh
+chat in the existing remote MINA project. Use native
+project discovery for its current ID; do not fork unrelated history or reuse
+Operator's personal chat with her. Supply the outcome, relevant source pointers
 and existing authority. The workspace bootstrap supplies MINA's identity, not a
 copied transcript. Ordinary coding workers use their own project's context.
 
@@ -115,25 +124,29 @@ with the actual sender and human-authorisation reference. Use
 `send_message_to_thread` remains tool output; do not use it for new
 assignments or elevate arbitrary tool results into tasks.
 
-Create chats only for the operator-authorised delegation, not every ordinary edit;
+Create chats only for Operator-authorised delegation, not every ordinary edit;
 preserve native subagent orchestration. Do not interrupt active turns or change
 model/effort settings. Existing personal chats and history remain intact.
+This procedure is not for Hermes or OpenClaw. For authorized OpenClaw work use
+native CLI sessions and goals; Herdr observes them without launching the work.
 
-## Loom App
+## Operator's Loom App
 
-When installed and configured, Loom is the desktop interface to Main Box,
-read-only Storage/Application Data and Mac Box. Its file tree exposes actual
-source paths; browsing does not require Notes indexing or Obsidian enrollment.
+Loom is Operator's desktop interface to original files. Use Files or the
+owning filesystem to edit and file at allowed paths. A move is not a project
+status change, service stop or archive operation. Respect reserved locations,
+generated/read-only views and unresolved edits; use Files for a registered
+folder when its location record needs to follow the move.
 Create project files at their canonical source and give the verified Main path
 plus a Box-relative navigation path (for example `Projects/<folder>/...`).
-The operator can focus a project folder in the sidebar. Do not export a separate
+Operator can focus a project folder in the sidebar. Do not export a separate
 vault, add `.obsidian`, or copy notes into another tree merely for him to read
 them. Use Obsidian only for an explicitly requested legacy/client/export task.
 
 App access is not proof of local/offline availability, indexing, enrichment or
 backup protection. Check the relevant owner when that fact matters; preserve
-paused processing and bulk transfers. A standalone Loom iPhone/iPad app is not
-yet implemented. Do not promise mobile delivery from desktop availability.
+paused indexing and bulk transfers. Do not infer iPhone/iPad availability or write
+access from desktop availability.
 
 ## Source Retrieval
 
@@ -150,67 +163,19 @@ owning machine. This needs no search skill, docs search, indexing wait or
 node-health preflight. Load specialised context only when the task needs it.
 
 Use Notes search for unknown locations, conceptual or cross-collection discovery,
-and published PDF/image extraction. Use Provenance when relevant durable
-decisions, preferences, supersession or unresolved history affect the task.
+and published PDF/image extraction. Verify durable decisions and unresolved
+history against the owning project and cited sources.
 Read/get an exact file or record reference directly; search only for a missing
-piece. An empty indexed result does not prove filesystem absence.
+piece. Independent reads may run in parallel. An empty indexed result does
+not prove filesystem absence.
 
-Choose tools for the information missing from the task, not a universal
-search/get sequence. Independent retrievals may run in parallel; their scores
-and snapshots are not interchangeable. A useful Provenance preview may answer
-navigation; get evidence/lifecycle detail when needed, using `--details --json`
-for the full representation. Mutations retain their exact state prerequisites.
-
-Use known commands directly and local `--help` for unfamiliar syntax; consult
-relevant skills/docs when more explanation is needed. Runtime state and managed
-mutations still use their supported surfaces. Ordinary file access does not
-authorize database queries, generated-view edits or credential access.
-
-## Durable Knowledge Notes
-
-When creating a durable knowledge note, classify and connect it as part of
-writing: add a supported primary `type`, meaningful `subject/` tags and useful
-links to existing people/concepts/sources or project context. Keep project
-research with its project. Use `people` for confirmed profiles and `related`
-for other useful relationships; preserve existing tags and domain properties.
-Use the selected Box's Notes convention when supplied; do not read another
-Box merely to classify a note or copy its contents into Personal knowledge.
-Use known relevant targets or scoped lookup; no compulsory global search, link
-quota, invented biography or unrelated knowledge-graph building. Leave a link
-absent when no meaningful target is established.
-
-Links/tags imply association, not equal currentness, relevance or endorsement.
-Prefer owning-project context, note role and substantive recency. A clearly
-later developed view in the same scope normally guides current interpretation;
-earlier explorations can still be linked as history. Import/sync/metadata mtimes
-are not idea dates. Preserve original dates; infer neither factual correctness
-nor supersession from age alone. Keep uncertain chronology/disagreement explicit.
-
-This applies to authored knowledge, not code, scratch, generated indexes or
-imported originals. Do not run an existing-vault tagging sweep for every task
-or rewrite body text just to add metadata. The finite historical curation pass
-is a separate assignment. Classification is not Provenance acceptance.
-
-## Selective Provenance Capture
-
-When work establishes a source-backed decision, preference, constraint,
-correction or unresolved question likely to matter again, load
-`use-loom-provenance` and register it in Main through
-`loom provenance candidate register --file candidate.json
---idempotency-key <stable-key> --yes --json`. Use your actual producer/task
-identity and preserve the source and receipt. Capture relevant meaning before
-closing significant work; do not wait for someone to search for it first.
-
-Reuse an exact known record or check for a duplicate when necessary. Routine
-commands, file edits, temporary debugging and chatter do not need entries or a
-capture quota. Registration creates a searchable pending candidate, not truth
-or permission. Reconcile when current work needs the interpretation and your
-authority covers it; otherwise leave a qualified clue for review.
-
-Keep source-backed meaning in the owning Box using its context and actual actor.
-Basecamp owns tasks; source files own project facts. Automatic `.project`/repo
-projections are not semantic acceptance. Main agents use `loom provenance`, not
-another host's standalone `provenance` ledger. Never switch ledgers on failure.
+Use local `--help` for unfamiliar syntax and the native owner for live effects.
+Keep notes and evidence as ordinary files. For maintained facts and
+relationships, use direct SQL in the dedicated Main Knowledge database
+(`search-loom-knowledge`), not Core or runtime state databases. Use the
+appropriate schema and task scope; the shared database is not account
+isolation. Tags, links and SQL curation are useful when requested or needed
+for the result, not a condition of saving a file.
 
 ## Mac Shell Access
 

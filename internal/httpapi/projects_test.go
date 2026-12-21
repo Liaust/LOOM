@@ -4,10 +4,8 @@ import (
 	"archive/tar"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"io"
 	"log/slog"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -18,14 +16,12 @@ import (
 	"loom.local/loom/internal/config"
 	"loom.local/loom/internal/localclient"
 	"loom.local/loom/internal/projectcontracts"
-	"loom.local/loom/internal/projectdoctor"
 	"loom.local/loom/internal/projectexport"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/projectwatch"
-	"loom.local/loom/internal/response"
 )
 
-func TestProjectLocalLoomAcceptanceThroughHTTPClient(t *testing.T) {
+func TestLegacyProjectReadAndExportThroughHTTPClient(t *testing.T) {
 	root := t.TempDir()
 	resolved := box.Resolved{RootPath: root, Profile: box.ProfileMain, OwnerNode: "main", NodeRole: "main"}
 	if _, err := box.Init(box.InitInput{Resolved: resolved}); err != nil {
@@ -42,31 +38,14 @@ func TestProjectLocalLoomAcceptanceThroughHTTPClient(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	scaffoldEnvelope, err := client.ScaffoldProject(ctx, "corr_acceptance", projectcontracts.ScaffoldOptions{
-		Name:      "Project Local Acceptance",
-		OwnerNode: "main",
-		Preset:    projectcontracts.PresetMinimal,
-		Facets:    []string{"docs"},
+	// Seed a historical source with the old constructor in the fixture.
+	scaffold, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
+		Name: "Project Local Acceptance", OwnerNode: "main", Preset: projectcontracts.PresetMinimal,
+		Facets: []string{"docs", "notes", "scripts"}, Directory: box.Inspect(resolved).DefaultProjectPath,
 	})
 	if err != nil {
-		t.Fatalf("scaffold through HTTP client: %v", err)
+		t.Fatal(err)
 	}
-	scaffold := scaffoldEnvelope.Data
-	if scaffold.ContractPath != filepath.Join(scaffold.ProjectRoot, filepath.FromSlash(projectcontracts.CanonicalRootContractPath)) {
-		t.Fatalf("canonical contract path = %q", scaffold.ContractPath)
-	}
-
-	facetsEnvelope, err := client.AddProjectFacets(ctx, "corr_acceptance", projectcontracts.AddProjectFacetsOptions{
-		ProjectRef: scaffold.Slug,
-		Facets:     []string{"notes", "scripts"},
-	})
-	if err != nil {
-		t.Fatalf("add facets through HTTP client: %v", err)
-	}
-	if got := strings.Join(facetsEnvelope.Data.AddedFacets, ","); got != "notes,scripts" {
-		t.Fatalf("added facets = %q, want notes,scripts", got)
-	}
-
 	analysisEnvelope, err := client.AnalyzeProjectContractBackend(ctx, "corr_acceptance", projectcontracts.BackendAnalysisInput{ProjectRef: scaffold.Slug})
 	if err != nil {
 		t.Fatalf("validate/plan/doctor through HTTP client: %v", err)
@@ -155,29 +134,6 @@ func TestProjectLocalLoomAcceptanceThroughHTTPClient(t *testing.T) {
 		}
 	}
 
-	projectsRoot := box.Inspect(resolved).DefaultProjectPath
-	legacyRoot := filepath.Join(projectsRoot, "legacy-acceptance")
-	writeLegacyProjectContractHTTP(t, legacyRoot, "active")
-	dryRun, err := client.MigrateProjectLayout(ctx, "corr_acceptance", projectcontracts.LayoutMigrationOptions{ProjectRef: "legacy-acceptance"})
-	if err != nil || !dryRun.Data.DryRun || len(dryRun.Data.Actions) == 0 {
-		t.Fatalf("legacy migration dry-run = %#v, err=%v", dryRun.Data, err)
-	}
-	applied, err := client.MigrateProjectLayout(ctx, "corr_acceptance", projectcontracts.LayoutMigrationOptions{ProjectRef: "legacy-acceptance", Apply: true, Yes: true})
-	if err != nil || !applied.Data.Applied || applied.Data.AfterLayout != projectcontracts.ProjectLayoutCanonical {
-		t.Fatalf("legacy migration apply = %#v, err=%v", applied.Data, err)
-	}
-	idempotent, err := client.MigrateProjectLayout(ctx, "corr_acceptance", projectcontracts.LayoutMigrationOptions{ProjectRef: "legacy-acceptance"})
-	if err != nil || len(idempotent.Data.Actions) != 0 || idempotent.Data.BeforeLayout != projectcontracts.ProjectLayoutCanonical {
-		t.Fatalf("idempotent migration = %#v, err=%v", idempotent.Data, err)
-	}
-
-	archivedRoot := filepath.Join(projectsRoot, "archived-acceptance")
-	writeLegacyProjectContractHTTP(t, archivedRoot, "archived")
-	_, err = client.MigrateProjectLayout(ctx, "corr_acceptance", projectcontracts.LayoutMigrationOptions{ProjectRef: "archived-acceptance", Apply: true, Yes: true})
-	requestErr, ok := err.(*localclient.RequestError)
-	if !ok || requestErr.StatusCode != http.StatusConflict || requestErr.Envelope.Error.Code != "project_runtime.archived" {
-		t.Fatalf("archived migration error = %#v, want project_runtime.archived conflict", err)
-	}
 }
 
 func TestBackendRegistrationInputRepositorySourceScenarios(t *testing.T) {
@@ -384,269 +340,6 @@ func TestBackendProjectExportPreservesInternalProjectSymlinks(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("backend export did not preserve the safe internal project symlink")
-	}
-}
-
-func TestProjectFacetAdditionsEndpointUsesBackendBoxProject(t *testing.T) {
-	root := t.TempDir()
-	resolved := box.Resolved{RootPath: root, Profile: box.ProfileMain, OwnerNode: "main", NodeRole: "main"}
-	if _, err := box.Init(box.InitInput{Resolved: resolved}); err != nil {
-		t.Fatalf("box init failed: %v", err)
-	}
-	status := box.Inspect(resolved)
-	if status.State != "ok" {
-		t.Fatalf("box status = %s", status.State)
-	}
-	scaffold, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
-		Name:      "OSINT Tools",
-		Slug:      "osint-tools",
-		OwnerNode: "main",
-		Directory: status.DefaultProjectPath,
-		Facets:    []string{"scripts"},
-	})
-	if err != nil {
-		t.Fatalf("scaffold project: %v", err)
-	}
-	server := NewServer(Services{
-		RuntimeConfig: config.Config{
-			NodeID:     "main",
-			NodeRole:   "main",
-			BoxPath:    root,
-			BoxProfile: box.ProfileMain,
-		},
-	}, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler()
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/project-facet-additions", strings.NewReader(`{"project_ref":"osint-tools","facets":["notes"],"dry_run":true}`))
-	res := httptest.NewRecorder()
-	server.ServeHTTP(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("dry-run status = %d body=%s", res.Code, res.Body.String())
-	}
-	var dryRun response.Envelope[projectcontracts.AddProjectFacetsResult]
-	if err := json.NewDecoder(res.Body).Decode(&dryRun); err != nil {
-		t.Fatalf("decode dry-run envelope: %v", err)
-	}
-	if !dryRun.Data.DryRun || dryRun.Data.ProjectRoot != scaffold.ProjectRoot || !testStringSliceContainsHTTP(dryRun.Data.AddedFacets, "notes") {
-		t.Fatalf("unexpected dry-run result: %#v", dryRun.Data)
-	}
-	if _, err := os.Stat(filepath.Join(scaffold.ProjectRoot, "notes")); !os.IsNotExist(err) {
-		t.Fatalf("dry-run should not create notes folder, stat err=%v", err)
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/v1/project-facet-additions", strings.NewReader(`{"project_ref":"osint-tools","facets":["notes"]}`))
-	res = httptest.NewRecorder()
-	server.ServeHTTP(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("apply status = %d body=%s", res.Code, res.Body.String())
-	}
-	var applied response.Envelope[projectcontracts.AddProjectFacetsResult]
-	if err := json.NewDecoder(res.Body).Decode(&applied); err != nil {
-		t.Fatalf("decode apply envelope: %v", err)
-	}
-	if applied.Data.DryRun || applied.Data.ProjectRoot != scaffold.ProjectRoot || !testStringSliceContainsHTTP(applied.Data.AddedFacets, "notes") {
-		t.Fatalf("unexpected apply result: %#v", applied.Data)
-	}
-	if _, err := os.Stat(filepath.Join(scaffold.ProjectRoot, ".loom", "contracts", "notes.yaml")); err != nil {
-		t.Fatalf("expected canonical notes contract after apply: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(scaffold.ProjectRoot, "notes", "README.md")); !os.IsNotExist(err) {
-		t.Fatalf("facet addition should not create a generic notes README, stat err=%v", err)
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/v1/project-contract-analyses", strings.NewReader(`{"project_ref":"osint-tools"}`))
-	res = httptest.NewRecorder()
-	server.ServeHTTP(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("analysis status = %d body=%s", res.Code, res.Body.String())
-	}
-	var analysis response.Envelope[projectdoctor.BackendAnalysisResult]
-	if err := json.NewDecoder(res.Body).Decode(&analysis); err != nil {
-		t.Fatalf("decode analysis envelope: %v", err)
-	}
-	if analysis.Data.Analysis.Loaded == nil || analysis.Data.Analysis.Loaded.RootPath != scaffold.ProjectRoot || !analysis.Data.Analysis.Report.Registerable {
-		t.Fatalf("unexpected analysis result: %#v", analysis.Data)
-	}
-	if analysis.Data.DriftStatus != projectdoctor.BackendDriftUnregistered || analysis.Data.Current {
-		t.Fatalf("expected unregistered drift without DB registration, got %#v", analysis.Data)
-	}
-}
-
-func TestProjectFacetAdditionsEndpointBootstrapsMissingBackendProject(t *testing.T) {
-	root := t.TempDir()
-	resolved := box.Resolved{RootPath: root, Profile: box.ProfileMain, OwnerNode: "main", NodeRole: "main"}
-	if _, err := box.Init(box.InitInput{Resolved: resolved}); err != nil {
-		t.Fatalf("box init failed: %v", err)
-	}
-	status := box.Inspect(resolved)
-	if status.State != "ok" {
-		t.Fatalf("box status = %s", status.State)
-	}
-	projectRoot := filepath.Join(status.DefaultProjectPath, "backend-only")
-	server := NewServer(Services{
-		RuntimeConfig: config.Config{
-			NodeID:     "main",
-			NodeRole:   "main",
-			BoxPath:    root,
-			BoxProfile: box.ProfileMain,
-		},
-	}, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler()
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/project-facet-additions", strings.NewReader(`{"project_ref":"backend-only","facets":["notes"],"dry_run":true}`))
-	res := httptest.NewRecorder()
-	server.ServeHTTP(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("dry-run status = %d body=%s", res.Code, res.Body.String())
-	}
-	var dryRun response.Envelope[projectcontracts.AddProjectFacetsResult]
-	if err := json.NewDecoder(res.Body).Decode(&dryRun); err != nil {
-		t.Fatalf("decode dry-run envelope: %v", err)
-	}
-	if !dryRun.Data.DryRun || dryRun.Data.ProjectRoot != projectRoot || !testStringSliceContainsHTTP(dryRun.Data.AddedFacets, "notes") {
-		t.Fatalf("unexpected dry-run result: %#v", dryRun.Data)
-	}
-	if _, err := os.Stat(projectRoot); !os.IsNotExist(err) {
-		t.Fatalf("dry-run should not create project root, stat err=%v", err)
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/v1/project-facet-additions", strings.NewReader(`{"project_ref":"backend-only","facets":["notes"]}`))
-	res = httptest.NewRecorder()
-	server.ServeHTTP(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("apply status = %d body=%s", res.Code, res.Body.String())
-	}
-	var applied response.Envelope[projectcontracts.AddProjectFacetsResult]
-	if err := json.NewDecoder(res.Body).Decode(&applied); err != nil {
-		t.Fatalf("decode apply envelope: %v", err)
-	}
-	if applied.Data.DryRun || applied.Data.ProjectRoot != projectRoot || !testStringSliceContainsHTTP(applied.Data.AddedFacets, "notes") {
-		t.Fatalf("unexpected apply result: %#v", applied.Data)
-	}
-	if _, err := os.Stat(filepath.Join(projectRoot, ".loom", "contracts", "notes.yaml")); err != nil {
-		t.Fatalf("expected canonical notes contract after apply: %v", err)
-	}
-}
-
-func TestProjectLayoutMigrationsEndpointDryRunApplyAndRegistrationPath(t *testing.T) {
-	root := t.TempDir()
-	resolved := box.Resolved{RootPath: root, Profile: box.ProfileMain, OwnerNode: "main", NodeRole: "main"}
-	if _, err := box.Init(box.InitInput{Resolved: resolved}); err != nil {
-		t.Fatalf("box init failed: %v", err)
-	}
-	status := box.Inspect(resolved)
-	if status.State != "ok" {
-		t.Fatalf("box status = %s", status.State)
-	}
-	projectRoot := filepath.Join(status.DefaultProjectPath, "legacy-layout")
-	writeLegacyProjectContractHTTP(t, projectRoot, "active")
-
-	server := NewServer(Services{
-		RuntimeConfig: config.Config{
-			NodeID:     "main",
-			NodeRole:   "main",
-			BoxPath:    root,
-			BoxProfile: box.ProfileMain,
-		},
-	}, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler()
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/project-layout-migrations", strings.NewReader(`{"project_ref":"legacy-layout"}`))
-	res := httptest.NewRecorder()
-	server.ServeHTTP(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("dry-run status = %d body=%s", res.Code, res.Body.String())
-	}
-	var dryRun response.Envelope[projectcontracts.LayoutMigrationResult]
-	if err := json.NewDecoder(res.Body).Decode(&dryRun); err != nil {
-		t.Fatalf("decode dry-run envelope: %v", err)
-	}
-	if !dryRun.Data.OK || !dryRun.Data.DryRun || dryRun.Data.Applied || dryRun.Data.BeforeLayout != projectcontracts.ProjectLayoutLegacy || dryRun.Data.ProjectRoot != projectRoot || len(dryRun.Data.Actions) == 0 {
-		t.Fatalf("unexpected dry-run result: %#v", dryRun.Data)
-	}
-	if strings.Join(dryRun.Data.NextActions, "\n") != strings.Join([]string{
-		"loom project validate legacy-layout --backend",
-		"loom project diff legacy-layout --backend",
-		"loom project register legacy-layout --backend",
-	}, "\n") {
-		t.Fatalf("unexpected backend next actions: %#v", dryRun.Data.NextActions)
-	}
-	if _, err := os.Stat(filepath.Join(projectRoot, filepath.FromSlash(projectcontracts.CanonicalRootContractPath))); !os.IsNotExist(err) {
-		t.Fatalf("dry-run should not create canonical contract, stat err=%v", err)
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/v1/project-layout-migrations", strings.NewReader(`{"project_ref":"legacy-layout","apply":true,"yes":true}`))
-	res = httptest.NewRecorder()
-	server.ServeHTTP(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("apply status = %d body=%s", res.Code, res.Body.String())
-	}
-	var applied response.Envelope[projectcontracts.LayoutMigrationResult]
-	if err := json.NewDecoder(res.Body).Decode(&applied); err != nil {
-		t.Fatalf("decode apply envelope: %v", err)
-	}
-	if !applied.Data.OK || applied.Data.DryRun || !applied.Data.Applied || applied.Data.BeforeLayout != projectcontracts.ProjectLayoutLegacy || applied.Data.AfterLayout != projectcontracts.ProjectLayoutCanonical || applied.Data.RecordPath == "" {
-		t.Fatalf("unexpected apply result: %#v", applied.Data)
-	}
-	canonicalPath := filepath.Join(projectRoot, filepath.FromSlash(projectcontracts.CanonicalRootContractPath))
-	if _, err := os.Stat(canonicalPath); err != nil {
-		t.Fatalf("expected canonical contract after apply: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(projectRoot, projectcontracts.LegacyRootContractPath)); !os.IsNotExist(err) {
-		t.Fatalf("expected legacy contract removal after apply, stat err=%v", err)
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/v1/project-contract-analyses", strings.NewReader(`{"project_ref":"legacy-layout"}`))
-	res = httptest.NewRecorder()
-	server.ServeHTTP(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("analysis status = %d body=%s", res.Code, res.Body.String())
-	}
-	var analysis response.Envelope[projectdoctor.BackendAnalysisResult]
-	if err := json.NewDecoder(res.Body).Decode(&analysis); err != nil {
-		t.Fatalf("decode analysis envelope: %v", err)
-	}
-	registrationInput, err := buildProjectContractRegistrationInputHTTP(analysis.Data.Analysis, "test")
-	if err != nil {
-		t.Fatalf("build registration input: %v", err)
-	}
-	if registrationInput.ContractPath != canonicalPath {
-		t.Fatalf("registration contract path = %q, want %q", registrationInput.ContractPath, canonicalPath)
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/v1/project-layout-migrations", strings.NewReader(`{"project_ref":"legacy-layout"}`))
-	res = httptest.NewRecorder()
-	server.ServeHTTP(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("idempotent dry-run status = %d body=%s", res.Code, res.Body.String())
-	}
-	var idempotent response.Envelope[projectcontracts.LayoutMigrationResult]
-	if err := json.NewDecoder(res.Body).Decode(&idempotent); err != nil {
-		t.Fatalf("decode idempotent envelope: %v", err)
-	}
-	if !idempotent.Data.OK || idempotent.Data.BeforeLayout != projectcontracts.ProjectLayoutCanonical || len(idempotent.Data.Actions) != 0 {
-		t.Fatalf("unexpected idempotent result: %#v", idempotent.Data)
-	}
-}
-
-func TestProjectLayoutMigrationsEndpointRejectsArchivedApply(t *testing.T) {
-	root := t.TempDir()
-	resolved := box.Resolved{RootPath: root, Profile: box.ProfileMain, OwnerNode: "main", NodeRole: "main"}
-	if _, err := box.Init(box.InitInput{Resolved: resolved}); err != nil {
-		t.Fatalf("box init failed: %v", err)
-	}
-	status := box.Inspect(resolved)
-	projectRoot := filepath.Join(status.DefaultProjectPath, "archived-layout")
-	writeLegacyProjectContractHTTP(t, projectRoot, "archived")
-	server := NewServer(Services{
-		RuntimeConfig: config.Config{NodeID: "main", NodeRole: "main", BoxPath: root, BoxProfile: box.ProfileMain},
-	}, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler()
-
-	req := httptest.NewRequest(http.MethodPost, "/v1/project-layout-migrations", strings.NewReader(`{"project_ref":"archived-layout","apply":true,"yes":true}`))
-	res := httptest.NewRecorder()
-	server.ServeHTTP(res, req)
-	if res.Code != http.StatusConflict || !strings.Contains(res.Body.String(), "project_runtime.archived") {
-		t.Fatalf("archived apply status = %d body=%s", res.Code, res.Body.String())
-	}
-	if _, err := os.Stat(filepath.Join(projectRoot, filepath.FromSlash(projectcontracts.CanonicalRootContractPath))); !os.IsNotExist(err) {
-		t.Fatalf("archived apply should not create canonical contract, stat err=%v", err)
 	}
 }
 

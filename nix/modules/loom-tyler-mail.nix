@@ -28,35 +28,18 @@ let
     pass = "${pkgs.pass}/bin/pass";
     systemctl = "${pkgs.systemd}/bin/systemctl";
     unit = "loom-tyler-proton-bridge.service";
-    priority_address = cfg.senderAddress;
-    display_name = cfg.displayName;
+    priority_address = "company@example.invalid";
     profile_marker = "${profile}/loom-box-owner.json";
   });
   cli = pkgs.writeShellScriptBin "loom-tyler-mail" ''
     exec ${python}/bin/python3 -B ${../files/hermes-platform}/tyler_mail.py --binding ${binding} "$@"
   '';
 in {
-  options.loom.tylerMail = {
-    enable = lib.mkEnableOption "Tyler's Main-owned Proton Mail Bridge and explicit mail client";
-    senderAddress = lib.mkOption {
-      type = lib.types.str;
-      default = "";
-      description = "Operator-verified sender address; no account is selected by the source template.";
-    };
-    displayName = lib.mkOption {
-      type = lib.types.str;
-      default = "Tyler";
-      description = "Display name for the explicitly configured mail sender.";
-    };
-  };
+  options.loom.tylerMail.enable = lib.mkEnableOption "Tyler's Main-owned Proton Mail Bridge and explicit mail client";
   config = lib.mkIf cfg.enable {
     assertions = [{
       assertion = config.loom.hermesPlatform.enable && config.loom.agents.enable;
       message = "Tyler mail requires the existing native Hermes platform and agents account.";
-    } {
-      assertion = builtins.match "[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+" cfg.senderAddress != null
-        && cfg.displayName != "";
-      message = "Tyler mail requires an explicit senderAddress and displayName verified by the operator.";
     }];
     users.users.agents.linger = true;
     users.users.agents.packages = [ cli ];

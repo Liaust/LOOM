@@ -100,6 +100,55 @@ func TestUpdateMaintenanceStatusAllowsMissingActiveManifest(t *testing.T) {
 	}
 }
 
+func TestUpdateMaintenanceResumeFailureShowsReceiptInHumanMode(t *testing.T) {
+	t.Setenv("LOOM_DB_URL", "")
+	configPath := filepath.Join(t.TempDir(), "test.env")
+	if err := os.WriteFile(configPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"human", "--plain", "--json"} {
+		t.Run(mode, func(t *testing.T) {
+			stateDir := t.TempDir()
+			manifest := update.UpdateManifest{UpdateID: "update_test", Status: update.UpdateStatusFailed,
+				Maintenance: &update.MaintenanceWindow{
+					UpdateID: "update_test", WindowID: "test_window", Status: update.MaintenanceWindowStatusResumeRequired,
+					PausePolicy: update.MaintenancePausePolicy{PauseSchedules: true},
+					Schedules: []update.MaintenancePausedItem{
+						{Ref: "schedule_resumed", PauseStatus: update.MaintenanceItemStatusPaused, ResumeStatus: update.MaintenanceItemStatusResumed},
+						{Ref: "schedule_waiting", PauseStatus: update.MaintenanceItemStatusPaused, ResumeStatus: update.MaintenanceItemStatusResumeRequired},
+					},
+				},
+			}
+			if err := update.WriteUpdateManifest(update.ActiveManifestPath(stateDir), manifest); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"--config", configPath, "update", "maintenance", "resume", "--state-dir", stateDir, "--yes", "--allow-non-production"}
+			if mode != "human" {
+				args = append(args, mode)
+			}
+			var out, stderr bytes.Buffer
+			err := Execute(args, &out, &stderr)
+			if err == nil || !strings.Contains(err.Error(), "maintenance coordinator is required to resume recorded resources") {
+				t.Fatalf("expected the unavailable coordinator error, got %v\nstdout=%s\nstderr=%s", err, &out, &stderr)
+			}
+			if mode == "--json" {
+				var envelope response.ErrorEnvelope
+				if err := json.Unmarshal(out.Bytes(), &envelope); err != nil || envelope.Error.Code == "" || stderr.Len() != 0 {
+					t.Fatalf("expected a single JSON error envelope, got stdout=%q stderr=%q (%v)", &out, &stderr, err)
+				}
+				return
+			}
+			if out.Len() != 0 || strings.Count(stderr.String(), "Error: ") != 1 {
+				t.Fatalf("expected one error and no stdout, got stdout=%q stderr=%q", &out, &stderr)
+			}
+			hasReceipt := strings.Contains(stderr.String(), "2 recorded paused, 1 resumed, 1 pending resume")
+			if hasReceipt != (mode == "human") || strings.Count(stderr.String(), "Maintenance evidence\n") > 1 {
+				t.Errorf("unexpected receipt output for %s:\n%s", mode, &stderr)
+			}
+		})
+	}
+}
+
 func TestUpdatePlanJSONDoesNotRequireDaemon(t *testing.T) {
 	releasePath := t.TempDir()
 	migrationsDir := filepath.Join(releasePath, "migrations")

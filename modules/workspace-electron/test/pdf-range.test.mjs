@@ -1,6 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {fetchPdfRange} from '../src/pdf-range.mjs';
+import {fetchPdfRange,pdfOpeningPage} from '../src/pdf-range.mjs';
+
+test('a late search page reads a bounded range and qualifies the edition',async()=>{
+  const length=72*1024*1024,begin=70*1024*1024,end=begin+256*1024;
+  const opening=pdfOpeningPage(1,83,90);
+  assert.deepEqual(opening,{page:83,qualification:'Search page 83 · edition unverified'});
+  assert.deepEqual(pdfOpeningPage(1,83,12),{page:1,qualification:'Search page unavailable in this PDF'});
+  assert.deepEqual(pdfOpeningPage(4,undefined,12),{page:4});
+  const reads=[];
+  const data=await fetchPdfRange('loom-file://preview/identity/report.pdf',begin,end,length,{fetcher:async(_url,{headers})=>{
+    reads.push(headers.Range);
+    return new Response(new Uint8Array(end-begin),{status:206,headers:{'Content-Range':`bytes ${begin}-${end-1}/${length}`,'Content-Length':String(end-begin)}});
+  }});
+  assert.deepEqual(reads,[`bytes=${begin}-${end-1}`]);
+  assert.equal(data.byteLength,256*1024);
+});
 
 test('PDF requests exact source-bound ranges, never a whole-file fallback',async()=>{
   let request;

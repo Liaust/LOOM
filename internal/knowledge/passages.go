@@ -21,6 +21,8 @@ type NotesPassageInput struct {
 	KnowledgeObjectVersionID string                `json:"knowledge_object_version_id"`
 	KnowledgeChunkID         string                `json:"knowledge_chunk_id"`
 	SourceHash               string                `json:"source_hash"`
+	// RequireCurrent is a read condition, not part of the retained citation.
+	RequireCurrent bool `json:"-"`
 }
 
 type NotesPassage struct {
@@ -30,6 +32,7 @@ type NotesPassage struct {
 	Text                 string              `json:"text"`
 	ChunkHash            string              `json:"chunk_hash"`
 	StructuralPath       string              `json:"structural_path"`
+	PDFPage              int                 `json:"pdf_page,omitempty"`
 	Historical           bool                `json:"historical"`
 	CurrentSourceContext SourceContext       `json:"current_source_context"`
 }
@@ -71,22 +74,21 @@ func (s *Service) GetNotesPassage(ctx context.Context, input NotesPassageInput) 
 	var syncedSource bool
 	args := []any{input.KnowledgeObjectID, input.KnowledgeObjectVersionID, input.KnowledgeChunkID, input.SourceHash, MaxNotesPassageTextBytes}
 	selection := notesSelectedRootSQL(notesBoxSelection(ctx), "r", &args)
+	historical := `(NOT ` + notesPublicationCurrentSQL("o", "v") + ` OR
+	 EXISTS (SELECT 1 FROM knowledge.knowledge_object_versions newer
+	 WHERE newer.knowledge_object_id=o.knowledge_object_id AND newer.version_number>v.version_number))`
+	historicalResult, currentOnly := historical, ""
+	if input.RequireCurrent {
+		historicalResult, currentOnly = "false", " AND NOT "+historical
+	}
 	// A single statement sees citation identity and current access evidence in
 	// one database snapshot. No source file, latest body or diagnostic fallback.
 	// Consolidated publication numbers rows across segments, but its chunk hash
 	// uses the segment-local index. Historical whole-document chunks share one
 	// provenance group. Recover that index without re-reading or rehashing sources.
 	err := s.store.db.QueryRowContext(ctx, `SELECT c.chunk_text,c.chunk_hash,
-	 CASE WHEN c.metadata->>'text_source'='consolidated_text' THEN
-	 (SELECT count(*) FROM knowledge.knowledge_chunks peer
-	 WHERE peer.knowledge_object_version_id=c.knowledge_object_version_id
-	 AND peer.chunk_index<=c.chunk_index
-	 AND peer.metadata->'artifact_ids' IS NOT DISTINCT FROM c.metadata->'artifact_ids'
-	 AND peer.metadata->'source_locators' IS NOT DISTINCT FROM c.metadata->'source_locators')
-	 ELSE c.chunk_index END,c.structural_path,
-	 (NOT `+notesPublicationCurrentSQL("o", "v")+` OR
-	 EXISTS (SELECT 1 FROM knowledge.knowledge_object_versions newer
-	 WHERE newer.knowledge_object_id=o.knowledge_object_id AND newer.version_number>v.version_number)),
+	 `+notesPassageHashIndexSQL+`,c.structural_path,`+notesPDFPageSQL("o", "c")+`,
+	 `+historicalResult+`,
 	 o.relative_path,o.metadata,`+notesReadContextSQL("r", "o")+`,o.source_path,
 	 COALESCE(current_version.source_path,''),r.backend_root_key,COALESCE(current_file.logical_name,''),o.storage_entry_id IS NULL
 	 FROM knowledge.knowledge_chunks c
@@ -107,9 +109,10 @@ func (s *Service) GetNotesPassage(ctx context.Context, input NotesPassageInput) 
 	 AND octet_length(c.chunk_text) BETWEEN 1 AND $5
 	 AND octet_length(c.structural_path)<=4096
 	 AND `+visibleNotesCustodyObjectSQL("o", false)+`
+	 AND `+notesObservedSourcePresentSQL("o")+`
 	 AND `+notesLifecycleSelectionSQL("o", input.SourceLifecycle)+`
-	 AND `+selection+` LIMIT 1`, args...).
-		Scan(&out.Text, &out.ChunkHash, &index, &out.StructuralPath, &out.Historical,
+	 AND `+selection+currentOnly+` LIMIT 1`, args...).
+		Scan(&out.Text, &out.ChunkHash, &index, &out.StructuralPath, &out.PDFPage, &out.Historical,
 			&relativePath, &metadata, &contextRoot, &sourcePath, &currentSourcePath, &currentBackendRoot, &currentLogicalName, &syncedSource)
 	if err != nil {
 		return NotesPassage{}, err
@@ -144,6 +147,7 @@ func (s *Service) GetNotesPassage(ctx context.Context, input NotesPassageInput) 
 			return NotesPassage{}, sql.ErrNoRows
 		}
 	}
+	input.RequireCurrent = false
 	out.NotesPassageInput, out.SchemaVersion = input, "loom.notes.passage.v1"
 	out.CurrentSourceContext = sourceContextForRoot(root, relativePath)
 	contextBytes, err := json.Marshal(out.CurrentSourceContext)
@@ -152,6 +156,16 @@ func (s *Service) GetNotesPassage(ctx context.Context, input NotesPassageInput) 
 	}
 	return out, nil
 }
+
+// Both passage reads and replication verify the chunker hash. Consolidated
+// segments preserve their local hash index when assigned global row indices.
+const notesPassageHashIndexSQL = `CASE WHEN c.metadata->>'text_source'='consolidated_text' THEN
+	 (SELECT count(*) FROM knowledge.knowledge_chunks peer
+	 WHERE peer.knowledge_object_version_id=c.knowledge_object_version_id
+	 AND peer.chunk_index<=c.chunk_index
+	 AND peer.metadata->'artifact_ids' IS NOT DISTINCT FROM c.metadata->'artifact_ids'
+	 AND peer.metadata->'source_locators' IS NOT DISTINCT FROM c.metadata->'source_locators')
+	 ELSE c.chunk_index END`
 
 func validNotesPassage(text, hash string, index int, locator string) bool {
 	return len(text) <= MaxNotesPassageTextBytes && strings.TrimSpace(text) != "" && utf8.ValidString(text) &&

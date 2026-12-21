@@ -30,6 +30,7 @@ import (
 	"loom.local/loom/internal/requestctx"
 	"loom.local/loom/internal/routing"
 	"loom.local/loom/internal/serviceregistry"
+	"loom.local/loom/internal/testpg/legacyservice"
 )
 
 // The host manager is the only simulated execution engine. Its state lives
@@ -122,7 +123,7 @@ func (r projectAcceptanceRuntime) open(t *testing.T) (*sql.DB, ProjectRuntimeSer
 		return nil
 	}
 	service.Activation = projectactivation.NewService(projectactivation.Deps{
-		Projects: projects.NewService(db), Capabilities: capabilities.NewService(db), Automation: automation.NewService(db, routing.NewService(db)),
+		Projects: projects.NewService(db), Capabilities: capabilities.NewService(db), Automation: automation.NewService(db),
 		Allowlists: serviceregistry.FileAllowlistResolver{Path: r.allowlist},
 	})
 	service.RuntimeQuiescence = NewRoutedProjectRuntimeQuiescenceVerifier(projectAcceptanceDelivery{
@@ -218,23 +219,31 @@ func newProjectAcceptanceRuntime(t *testing.T, suffix string) projectAcceptanceR
 	if err := os.WriteFile(r.allowlist, allowlistRaw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	compiled, err := serviceregistry.CompileServiceEndpoints(ctx, f.req, registry, provider, profile, record)
-	if err != nil || len(compiled.Endpoints) != 2 {
-		t.Fatal("compile active endpoint/binding fixture", err)
-	}
-	schedule, _, err := automation.NewService(db, routing.NewService(db)).EnsureSchedule(ctx, f.req, automation.CreateScheduleInput{
-		ScheduleKey: "physical-" + suffix, DisplayName: "Disposable schedule", TargetCapability: provider.CompactAddress + ".service.status",
-		InputJSON: json.RawMessage(`{}`), ScheduleKind: automation.ScheduleKindInterval, ScheduleExpr: "24h", Timezone: "UTC",
-		ScopeRef: f.req.ScopeID, ProjectRef: f.projectID, RunAsActorRef: f.req.ActorID, Status: automation.ScheduleStatusActive,
-	})
-	if err != nil {
+	legacyservice.AddBindings(t, registry, f.req, provider, record, profile.Operations...)
+	// Seed retained scheduler rows as upgrade data. The retired clock has no
+	// production creation API, but the archive still owns their disable fence.
+	scheduleKey := "physical-" + suffix
+	automationID := "automation_" + suffix
+	r.scheduleID = "schedule_" + suffix
+	if _, err := db.ExecContext(ctx, `
+		WITH fixture AS (
+			INSERT INTO automation.automations
+				(automation_id, automation_key, display_name, status, source_kind, created_by_actor_id, run_as_actor_id, scope_id, project_id)
+			VALUES ($1,$2,'Disposable schedule','active','schedule',$3,$3,$4,$5)
+			RETURNING automation_id
+		)
+		INSERT INTO automation.schedules
+			(schedule_id, automation_id, schedule_key, display_name, status, schedule_kind, schedule_expr, next_fire_at,
+			 created_by_actor_id, run_as_actor_id, scope_id, project_id)
+		SELECT $6, automation_id, $2, 'Disposable schedule', 'active', 'interval', '24h', now()+interval '24 hours',
+		       $3,$3,$4,$5 FROM fixture
+	`, automationID, scheduleKey, f.req.ActorID, f.req.ScopeID, f.projectID, r.scheduleID); err != nil {
 		t.Fatal(err)
 	}
-	r.scheduleID = schedule.Schedule.ScheduleID
 	if _, err := project.UpsertProjectScheduleRegistration(ctx, f.req, projects.UpsertProjectScheduleRegistrationInput{
-		ProjectContractRegistrationID: detail.Registration.ProjectContractRegistrationID, ProjectID: f.projectID, ScheduleKey: "daily", BackendScheduleKey: schedule.Schedule.ScheduleKey,
+		ProjectContractRegistrationID: detail.Registration.ProjectContractRegistrationID, ProjectID: f.projectID, ScheduleKey: "daily", BackendScheduleKey: scheduleKey,
 		ScheduleFolder: "schedules/daily", ScheduleManifestPath: "schedules/daily/schedule.yaml", ScheduleHash: sha256Hex([]byte("disposable")),
-		TargetCapability: provider.CompactAddress + ".service.status", AutomationID: schedule.Schedule.AutomationID, ScheduleID: r.scheduleID,
+		TargetCapability: provider.CompactAddress + ".service.status", AutomationID: automationID, ScheduleID: r.scheduleID,
 		ActivationStatus: projects.ProjectScheduleRegistrationStatusActive, Metadata: json.RawMessage(`{}`),
 	}); err != nil {
 		t.Fatal(err)

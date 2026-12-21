@@ -35,11 +35,21 @@ func (s Server) handleKnowledgeNotesPassage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	values, err := url.ParseQuery(r.URL.RawQuery)
-	valid := err == nil && (len(values) == 3 || (len(values) == 4 && len(values["source_lifecycle"]) == 1)) && len(values["source_lifecycle"]) <= 1
+	values = withoutBoundBoxSelectors(ctx, values)
+	var requireCurrent bool
+	validCurrent := true
+	if values.Has("require_current") {
+		var currentErr error
+		requireCurrent, currentErr = strconv.ParseBool(values.Get("require_current"))
+		validCurrent = currentErr == nil && len(values["require_current"]) == 1
+		values.Del("require_current")
+	}
+	valid := err == nil && validCurrent && (len(values) == 3 || (len(values) == 4 && len(values["source_lifecycle"]) == 1)) && len(values["source_lifecycle"]) <= 1
 	for _, key := range []string{"object_id", "version_id", "source_hash"} {
 		valid = valid && len(values[key]) == 1
 	}
 	input := knowledge.NotesPassageInput{
+		RequireCurrent:    requireCurrent,
 		SourceLifecycle:   knowledge.SourceLifecycleFilter(values.Get("source_lifecycle")),
 		KnowledgeChunkID:  strings.TrimPrefix(r.URL.Path, "/v1/knowledge/notes/passages/"),
 		KnowledgeObjectID: values.Get("object_id"), KnowledgeObjectVersionID: values.Get("version_id"), SourceHash: values.Get("source_hash"),
@@ -249,6 +259,10 @@ func (s Server) handleKnowledgeNotesObjectsReconcile(w http.ResponseWriter, r *h
 }
 
 func (s Server) handleKnowledgeNotesSearch(w http.ResponseWriter, r *http.Request) {
+	s.serveKnowledgeNotesSearch(w, r, nil)
+}
+
+func (s Server) serveKnowledgeNotesSearch(w http.ResponseWriter, r *http.Request, ranked rankedNotesSearchReader) {
 	correlationID, ctx := requestMeta(r)
 	if r.Method != http.MethodPost {
 		s.writeError(w, correlationID, http.StatusMethodNotAllowed, "method.not_allowed", "knowledge", r.URL.Path, "Method is not allowed.", nil)
@@ -259,6 +273,15 @@ func (s Server) handleKnowledgeNotesSearch(w http.ResponseWriter, r *http.Reques
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&input); err != nil {
 		s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "knowledge", "notes_search", "Request body is not valid notes search JSON.", err)
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(input.Mode), "ranked") {
+		w.Header().Set("Cache-Control", "private, no-store")
+		if !errors.Is(decoder.Decode(new(json.RawMessage)), io.EOF) {
+			s.writeError(w, correlationID, http.StatusBadRequest, "request.invalid_json", "knowledge", "notes_search", "Send one valid Notes search request.", nil)
+			return
+		}
+		s.serveRankedNotesSearch(w, r.WithContext(ctx), correlationID, input, ranked)
 		return
 	}
 	results, err := s.knowledgeService().SearchNotes(ctx, input)
@@ -297,6 +320,8 @@ func notesSearchFailure(err error, fallbackCode string) (int, string, string) {
 		return http.StatusGatewayTimeout, "knowledge.notes_search_timeout", "Notes search exceeded its request deadline; no complete result was returned."
 	case errors.Is(err, context.Canceled):
 		return http.StatusRequestTimeout, "knowledge.notes_search_canceled", "Notes search was canceled; no complete result was returned."
+	case errors.Is(err, knowledge.ErrNotesBM25Unavailable):
+		return http.StatusServiceUnavailable, "knowledge.notes_bm25_unavailable", "The configured Notes search backend is unavailable."
 	default:
 		return http.StatusBadRequest, fallbackCode, notesSearchFailureSummary(err)
 	}
@@ -329,7 +354,7 @@ func (s Server) handleKnowledgeNotesPipelinesStatus(w http.ResponseWriter, r *ht
 			status.Progress.PartialErrors = append(status.Progress.PartialErrors, "integrity_inspection_incomplete")
 		}
 	}
-	native, nativeErr := notesworkspacesync.ReadWorkspaceProgress(ctx, s.services.DB, time.Now().UTC())
+	native, nativeErr := notesworkspacesync.ReadWorkspaceProgress(ctx, s.services.DB, s.services.NotesWorkspaceReplica, time.Now().UTC())
 	if nativeErr != nil {
 		native.PartialErrors = append(native.PartialErrors, "workspace_receipt_unavailable")
 	}
@@ -821,7 +846,7 @@ func (s Server) handleKnowledgeNotesIndexerRun(w http.ResponseWriter, r *http.Re
 	if !proceed {
 		return
 	}
-	result, err := s.services.Workers.RunOnce(ctx, req, "main.knowledge_indexer", input)
+	result, resultKind, err := s.runNotesMaintenance(ctx, req, "main.knowledge_indexer", input)
 	if err != nil && result.Run.WorkerRunID == "" {
 		status := http.StatusBadRequest
 		if errors.Is(err, workers.ErrConflict) {
@@ -836,7 +861,7 @@ func (s Server) handleKnowledgeNotesIndexerRun(w http.ResponseWriter, r *http.Re
 		return
 	}
 	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-	s.completeIdempotency(ctx, idemRecord, "worker_run", result.Run.WorkerRunID, envelope)
+	s.completeIdempotency(ctx, idemRecord, resultKind, result.Run.WorkerRunID, envelope)
 	response.WriteJSON(w, http.StatusOK, envelope)
 }
 
@@ -868,7 +893,7 @@ func (s Server) handleKnowledgeNotesEmbedderRun(w http.ResponseWriter, r *http.R
 	if !proceed {
 		return
 	}
-	result, err := s.services.Workers.RunOnce(ctx, req, "main.knowledge_heavy", input)
+	result, resultKind, err := s.runNotesMaintenance(ctx, req, "main.knowledge_heavy", input)
 	if err != nil && result.Run.WorkerRunID == "" {
 		status := http.StatusBadRequest
 		if errors.Is(err, workers.ErrConflict) {
@@ -883,8 +908,40 @@ func (s Server) handleKnowledgeNotesEmbedderRun(w http.ResponseWriter, r *http.R
 		return
 	}
 	envelope := response.SuccessWithIdempotency(correlationID, idemRecord.Key, result)
-	s.completeIdempotency(ctx, idemRecord, "worker_run", result.Run.WorkerRunID, envelope)
+	s.completeIdempotency(ctx, idemRecord, resultKind, result.Run.WorkerRunID, envelope)
 	response.WriteJSON(w, http.StatusOK, envelope)
+}
+
+func (s Server) runNotesMaintenance(ctx context.Context, req requestctx.Context, ref string, input workers.RunOnceInput) (workers.RunOnceResult, string, error) {
+	if run := s.notesMaintenanceCall(ref); run != nil {
+		result, err := run(ctx, req)
+		return result, "notes_maintenance", err
+	}
+	result, err := s.services.Workers.RunOnce(ctx, req, ref, input)
+	return result, "worker_run", err
+}
+
+func (s Server) notesMaintenanceCall(ref string) func(context.Context, requestctx.Context) (workers.RunOnceResult, error) {
+	owner := s.services.NotesMaintenance
+	if owner == nil {
+		return nil
+	}
+	switch ref {
+	case "main.knowledge_indexer":
+		return owner.RunAdmission
+	case "main.knowledge_heavy":
+		return owner.RunHeavy
+	case "main.knowledge_embedder":
+		return owner.RunLegacyEmbedding
+	case "main.knowledge_root_reconciler":
+		return owner.RunRootRepair
+	case "main.notes_projection":
+		return owner.RunProjection
+	case "main.notes_workspace_sync":
+		return owner.RunWorkspace
+	default:
+		return nil
+	}
 }
 
 func sourceRootFilterFromRequest(r *http.Request) (knowledge.SourceRootFilter, error) {
@@ -904,6 +961,12 @@ func sourceRootFilterFromRequest(r *http.Request) (knowledge.SourceRootFilter, e
 		NodeKey:           strings.TrimSpace(query.Get("node_key")),
 		ProjectID:         strings.TrimSpace(query.Get("project_id")),
 		Status:            strings.TrimSpace(query.Get("status")),
+	}
+	if raw := strings.TrimSpace(query.Get("omit_counts")); raw != "" {
+		filter.OmitCounts, err = strconv.ParseBool(raw)
+		if err != nil {
+			return knowledge.SourceRootFilter{}, err
+		}
 	}
 	if raw := strings.TrimSpace(query.Get("include_inactive")); raw != "" {
 		value, err := strconv.ParseBool(raw)

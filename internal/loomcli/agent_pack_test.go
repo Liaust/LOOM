@@ -23,7 +23,7 @@ func agentPackFixturePath(t *testing.T) string {
 
 func executeAgentPackCommand(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	cmd := NewRootCommand()
+	cmd := ownerTestRoot(newAgentCommand)
 	output := &bytes.Buffer{}
 	cmd.SetOut(output)
 	cmd.SetErr(&bytes.Buffer{})
@@ -83,63 +83,12 @@ func TestAgentPackScaffoldWorkspaceDryRunAndApply(t *testing.T) {
 	}
 }
 
-func TestAgentPackScaffoldArchivistNamedTemplateIsPortableAndPreserving(t *testing.T) {
-	packDir, err := filepath.Abs(filepath.Join("..", "..", "ai-loom-pack"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	destination := filepath.Join(t.TempDir(), "archivist")
-	output, err := executeAgentPackCommand(t, "--json", "agent", "pack", "scaffold-workspace", "--pack-dir", packDir, "--template", "archivist", "--path", destination, "--dry-run")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plan agentpack.WorkspacePlan
-	if err := json.Unmarshal([]byte(output), &plan); err != nil || plan.Template != "archivist" || plan.Path != destination || plan.Conflicts != 0 {
-		t.Fatalf("plan=%#v decode=%v output=%s", plan, err, output)
-	}
-	if _, err := os.Stat(destination); !os.IsNotExist(err) {
-		t.Fatalf("archivist dry-run created workspace: %v", err)
-	}
-	for _, action := range plan.Actions {
-		if action.RelativePath == "memory" || strings.HasPrefix(action.RelativePath, "memory/") {
-			t.Fatalf("archivist plan contains private memory: %#v", action)
-		}
-	}
-
-	output, err = executeAgentPackCommand(t, "--json", "agent", "pack", "scaffold-workspace", "--pack-dir", packDir, "--template", "archivist", "--path", destination, "--yes")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var result agentpack.WorkspaceResult
-	if err := json.Unmarshal([]byte(output), &result); err != nil || !result.Applied || result.Template != "archivist" {
-		t.Fatalf("result=%#v decode=%v output=%s", result, err, output)
-	}
-	if _, err := os.Stat(filepath.Join(destination, "protocols", "CANDIDATE-REVIEW.md")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(destination, "memory")); !os.IsNotExist(err) {
-		t.Fatalf("archivist apply created private memory: %v", err)
-	}
-
-	identityPath := filepath.Join(destination, "ARCHIVIST.md")
-	custom := "# Archivist\n\nUser-owned extension.\n"
-	if err := os.WriteFile(identityPath, []byte(custom), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := executeAgentPackCommand(t, "agent", "pack", "scaffold-workspace", "--pack-dir", packDir, "--template", "archivist", "--path", destination, "--yes"); err != nil {
-		t.Fatal(err)
-	}
-	if payload, err := os.ReadFile(identityPath); err != nil || string(payload) != custom {
-		t.Fatalf("custom ARCHIVIST.md changed: payload=%q err=%v", payload, err)
-	}
-}
-
 func TestAgentPackScaffoldWorkspaceNamedTemplateSelectionIsGeneric(t *testing.T) {
 	packDir, err := filepath.Abs(filepath.Join("..", "..", "ai-loom-pack"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"archivist", "project", "box-notes"} {
+	for _, name := range []string{"project", "box-notes"} {
 		t.Run(name, func(t *testing.T) {
 			destination := filepath.Join(t.TempDir(), name)
 			output, err := executeAgentPackCommand(t, "--json", "agent", "pack", "scaffold-workspace", "--pack-dir", packDir, "--template", name, "--path", destination, "--dry-run")
@@ -261,7 +210,7 @@ func TestAgentPackWorkspaceRefusalHasVisibleDiagnostic(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(destination, "MORA.md"), []byte("synthetic private personality"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	command := NewRootCommand()
+	command := ownerTestRoot(newAgentCommand)
 	var output bytes.Buffer
 	command.SetOut(&output)
 	command.SetErr(&output)
@@ -358,7 +307,11 @@ func TestAgentPackMINAExplicitScaffoldPlanApplyReplayAndDefault(t *testing.T) {
 	if err := json.Unmarshal([]byte(output), &plan); err != nil {
 		t.Fatal(err)
 	}
-	if plan.Template != "mina" || plan.PackVersion != "0.6.4" || plan.Conflicts != 0 {
+	pack, err := agentpack.LoadFromPath(packDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Template != "mina" || plan.PackVersion == "" || plan.PackVersion != pack.Manifest.Version || plan.Conflicts != 0 {
 		t.Fatalf("unexpected plan: %#v", plan)
 	}
 	if _, err := os.Stat(destination); !os.IsNotExist(err) {
@@ -396,10 +349,9 @@ func workspaceExportCLIFixture(t *testing.T) string {
 		t.Fatal(err)
 	}
 	paths := []string{"ai-loom-pack/manifest.yaml", "nix/files/mina/skins/mina-matrix-teal.yaml"}
-	for _, relative := range []string{"SOUL.md", "AGENTS.md", "WORKFLOW.md", "OPERATING-POLICY.md", "WORKSPACE-MAP.md", "TOOLING.md", "protocols/README.md", "protocols/BASECAMP.md", "protocols/GITHUB.md", "protocols/CREDENTIALS.md", "protocols/EXTERNAL-MESSAGING.md", "protocols/LOOM-ROUTING.md", "protocols/PROJECT-DELEGATION.md", "protocols/PROVENANCE-AND-MEMORY.md", "protocols/SESSION-RETRIEVAL.md", "protocols/SKILL-CREATION-AND-PROMOTION.md", "protocols/DEVICE-AND-TOOL-ROUTING.md", "protocols/MAC-COMPUTER-USE.md", "handoffs/HANDOFF-TEMPLATE.md"} {
+	for _, relative := range []string{"SOUL.md", "AGENTS.md", "WORKFLOW.md", "OPERATING-POLICY.md", "WORKSPACE-MAP.md", "TOOLING.md", "protocols/README.md", "protocols/BASECAMP.md", "protocols/GITHUB.md", "protocols/CREDENTIALS.md", "protocols/EXTERNAL-MESSAGING.md", "protocols/LOOM-ROUTING.md", "protocols/PROJECT-DELEGATION.md", "protocols/SESSION-RETRIEVAL.md", "protocols/SKILL-CREATION-AND-PROMOTION.md", "protocols/DEVICE-AND-TOOL-ROUTING.md", "protocols/MAC-COMPUTER-USE.md", "handoffs/HANDOFF-TEMPLATE.md"} {
 		paths = append(paths, "ai-loom-pack/templates/mina/"+relative)
 	}
-	paths = append(paths, "ai-loom-pack/templates/mina/protocols/PROVENANCE-RECONCILIATION.md")
 	paths = append(paths, "ai-loom-pack/templates/mina/protocols/HERMES-RUNTIME.md")
 	for _, path := range paths {
 		payload, err := os.ReadFile(filepath.Join("..", "..", path))
@@ -438,7 +390,7 @@ func TestWorkspaceExportCLIPlanApplyAndRefusal(t *testing.T) {
 		if err := json.Unmarshal([]byte(output), &plan); err != nil {
 			t.Fatal(err)
 		}
-		if len(plan.Manifest.Files) != 24 || plan.Manifest.ExportID == "" || id != "" && id != plan.Manifest.ExportID {
+		if len(plan.Manifest.Files) != 22 || plan.Manifest.ExportID == "" || id != "" && id != plan.Manifest.ExportID {
 			t.Fatalf("invalid plan: %s", output)
 		}
 		id = plan.Manifest.ExportID
@@ -488,7 +440,7 @@ func TestWorkspaceExportCLIPlanApplyAndRefusal(t *testing.T) {
 		}
 	}
 	// Root silence must not swallow the actionable refusal.
-	cmd := NewRootCommand()
+	cmd := ownerTestRoot(newAgentCommand)
 	stderr := &bytes.Buffer{}
 	cmd.SetOut(&bytes.Buffer{})
 	cmd.SetErr(stderr)

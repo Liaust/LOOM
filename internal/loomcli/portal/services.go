@@ -8,8 +8,6 @@ import (
 	"loom.local/loom/internal/serviceregistry"
 )
 
-const portalServiceLogLineLimit = 20
-
 func renderServices(builder *strings.Builder, state ScreenState) {
 	data := state.Data.Services
 	records := ScreenRecordItems(state)
@@ -88,18 +86,6 @@ func renderServiceDetail(builder *strings.Builder, data ServicesData, service se
 	renderKeyValue(builder, "unit", firstNonEmpty(inspection.RuntimeProfile.Unit, "-"))
 	renderKeyValue(builder, "manager", firstNonEmpty(string(inspection.RuntimeProfile.Manager), "-"))
 	renderServiceReferences(builder, inspection.References)
-	lines := data.BoundedLogLines[firstNonEmpty(service.ProviderAddress, service.ProviderID)]
-	if len(lines) > portalServiceLogLineLimit {
-		lines = lines[:portalServiceLogLineLimit]
-	}
-	renderDetailsSection(builder, "Bounded Logs")
-	if len(lines) == 0 {
-		renderEmpty(builder, "No log result is loaded. Use Diagnostics > Read Logs for bounded, redacted output.")
-		return
-	}
-	for _, line := range lines {
-		fmt.Fprintf(builder, "  %s\n", line)
-	}
 }
 
 func renderServiceReferences(builder *strings.Builder, refs serviceregistry.RuntimeReferences) {
@@ -113,4 +99,29 @@ func renderServiceReferences(builder *strings.Builder, refs serviceregistry.Runt
 		}
 		renderKeyValue(builder, row.label, value)
 	}
+}
+
+func servicesSelectableItems(state ScreenState) []SelectableItem {
+	data := state.Data.Services
+	items := make([]SelectableItem, 0, len(data.Services))
+	for _, service := range data.Services {
+		items = append(items, SelectableItem{
+			Kind:        SelectableKindRecord,
+			Label:       firstNonEmpty(service.DisplayName, service.ProviderKey, service.ProviderAddress),
+			Description: fmt.Sprintf("registry=%s process=%s health=%s", service.RegistryState, service.ProcessState, firstNonEmpty(service.HealthStatus, "unknown")),
+			Screen:      ScreenServices,
+			RecordKind:  "service",
+			RecordRef:   firstNonEmpty(service.ProviderAddress, service.ProviderID),
+			RecordLabel: firstNonEmpty(service.DisplayName, service.ProviderKey, service.ProviderAddress),
+		})
+	}
+	return withOperationalActionGroups(state, items)
+}
+
+func serviceInspection(data ServicesData, service serviceregistry.ServiceListItem) (serviceregistry.ServiceInspection, bool) {
+	inspection, ok := data.Inspections[service.ProviderAddress]
+	if !ok {
+		inspection, ok = data.Inspections[service.ProviderID]
+	}
+	return inspection, ok
 }

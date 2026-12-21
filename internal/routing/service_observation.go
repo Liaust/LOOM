@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"loom.local/loom/internal/capabilities"
@@ -31,19 +32,18 @@ func (s Service) persistServiceManagerObservation(ctx context.Context, req reque
 	`, providerID, endpointID).Scan(&providerType, &endpointStatus, &endpointName, &metadata, &activeVersionID, &endpointVersionStatus, &bindingID, &bindingKind, &bindingStatus); err != nil {
 		return err
 	}
-	target := plannedTarget{
-		RoutePlan:             RoutePlan{ActiveEndpointVersionID: activeVersionID},
-		EndpointStatus:        endpointStatus,
-		ProviderType:          providerType,
-		EndpointName:          endpointName,
-		EndpointMetadata:      metadata,
-		EndpointVersionStatus: endpointVersionStatus,
-		RuntimeBindingID:      bindingID,
-		RuntimeBindingKind:    bindingKind,
-		RuntimeBindingStatus:  bindingStatus,
+	if providerType != capabilities.ProviderTypeService || endpointStatus != capabilities.EndpointStatusActive ||
+		activeVersionID == "" || endpointVersionStatus != capabilities.EndpointVersionStatusActive ||
+		bindingID == "" || bindingKind != capabilities.RuntimeKindServiceManager || bindingStatus != capabilities.RuntimeBindingStatusActive {
+		return nil
 	}
-	operation, ok := serviceManagementEndpointOperation(target)
-	if !ok {
+	operation, hasPrefix := strings.CutPrefix(endpointName, "service.")
+	var provenance struct {
+		Source    string `json:"source"`
+		Operation string `json:"operation"`
+	}
+	if !hasPrefix || !serviceobservation.StandardOperation(operation) || json.Unmarshal(metadata, &provenance) != nil ||
+		provenance.Source != "service_registry" || provenance.Operation != operation {
 		return nil
 	}
 	result, err := serviceobservation.Decode(resultJSON)

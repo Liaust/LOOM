@@ -1,12 +1,13 @@
 import {syntaxTree} from '@codemirror/language';
 import {frontmatter} from './frontmatter.js';
+import {parsedMarkdownText} from './markdown-presentation.js';
 const cached=new WeakMap();
 export function attachmentSpans(state){
   const tree=syntaxTree(state),prior=cached.get(state.doc);if(prior?.tree===tree)return prior.spans;
-  const text=state.doc.toString(),metadata=frontmatter(text),excluded=[],spans=[];
+  const text=parsedMarkdownText(state.doc,tree),metadata=frontmatter(text),excluded=[],spans=[];
   if(metadata.present&&metadata.error&&!metadata.end)return [];
   if(metadata.end)excluded.push([0,metadata.end]);
-  syntaxTree(state).iterate({enter(node){if(['FencedCode','CodeBlock','InlineCode','HTMLBlock','HTMLTag'].includes(node.name)){excluded.push([node.from,node.to]);return false;}}});
+  tree.iterate({enter(node){if(['FencedCode','CodeBlock','InlineCode','HTMLBlock','HTMLTag'].includes(node.name)){excluded.push([node.from,node.to]);return false;}}});
   for(const match of text.matchAll(/(?<!\\)!\[\[([^\]\n]+)\]\]|(?<!\\)!\[([^\]\n]*)\]\(([^\n]+?)\)/g)){
     const from=match.index,to=from+match[0].length;
     if(excluded.some(([a,b])=>from<b&&to>a))continue;

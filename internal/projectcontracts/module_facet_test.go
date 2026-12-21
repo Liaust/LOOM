@@ -1,6 +1,7 @@
 package projectcontracts
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,35 @@ func TestModuleFacetDiscoversRegisterablePackage(t *testing.T) {
 	}
 	if !hasPlanAction(analysis.Plan.Actions, "would_record_project_module_registration", "loom.module-facet-smoke") {
 		t.Fatalf("missing project module registration action: %#v", analysis.Plan.Actions)
+	}
+}
+
+func TestModuleFacetIgnoresHistoricalRegistryIntent(t *testing.T) {
+	root := scaffoldModuleTestProject(t)
+	replaceProjectFile(t, root, "modules/example_module/loom.module_project.yaml",
+		"  expose_after_enable: false", "  expose_after_enable: true")
+	analysis := Analyze(root)
+	if !analysis.Report.OK || len(analysis.Report.Modules) != 1 || !analysis.Report.Modules[0].RegistrationEnabled {
+		t.Fatalf("historical exposure intent blocked registration: %+v", analysis.Report.Diagnostics)
+	}
+	for address, source := range LocalProviderSources(&analysis.Report) {
+		if strings.HasPrefix(source, "module:") {
+			t.Fatalf("retired provider %s entered discovery", address)
+		}
+	}
+	for address, source := range LocalCapabilitySources(&analysis.Report) {
+		if source.Facet == "modules" {
+			t.Fatalf("retired endpoint %s entered discovery", address)
+		}
+	}
+	item, err := json.Marshal(analysis.Plan.Modules[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, retired := range []string{"exposure_plan", "provider_count", "capability_count", "execution_authorization_level"} {
+		if strings.Contains(string(item), retired) {
+			t.Fatalf("project module plan still advertises %s", retired)
+		}
 	}
 }
 
@@ -98,11 +128,17 @@ func scaffoldModuleTestProject(t *testing.T) string {
 		Name:      "Module Facet Smoke",
 		OwnerNode: "main",
 		Preset:    PresetModule,
+		Facets:    []string{"modules"},
 		Directory: dir,
 	})
 	if err != nil {
 		t.Fatalf("scaffold module project: %v", err)
 	}
+	const fixture = "../../examples/projects/everything-template/modules/example_module"
+	if err := os.CopyFS(filepath.Join(result.ProjectRoot, "modules", "example_module"), os.DirFS(fixture)); err != nil {
+		t.Fatal(err)
+	}
+	replaceProjectFile(t, result.ProjectRoot, "modules/example_module/module.json", "loom.everything-template", "loom.module-facet-smoke")
 	return result.ProjectRoot
 }
 

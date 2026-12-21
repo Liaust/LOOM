@@ -190,7 +190,13 @@ func TestSourceRootReadableCountsPrivacyAndEmptyPostgres(t *testing.T) {
 	}
 	check := func(rootID string, lifecycle SourceLifecycleFilter, want *NotesLifecycleCounts) {
 		t.Helper()
-		roots, err := f.s.store.ListReadableSourceRoots(t.Context(), SourceRootFilter{NotesSourceRootID: rootID, SourceLifecycle: lifecycle, NodeKey: f.root.NodeKey, RootKind: f.root.RootKind, SourceCategory: sourceCategory(f.root.RootKind)})
+		filter := SourceRootFilter{NotesSourceRootID: rootID, SourceLifecycle: lifecycle, NodeKey: f.root.NodeKey, RootKind: f.root.RootKind, SourceCategory: sourceCategory(f.root.RootKind)}
+		roots, err := f.s.store.ListReadableSourceRoots(t.Context(), filter)
+		filter.OmitCounts = true
+		nav, navErr := f.s.store.ListReadableSourceRoots(t.Context(), filter)
+		if navErr != nil || len(nav) != len(roots) || (len(nav) == 1 && (nav[0].NotesSourceRootID != rootID || nav[0].LifecycleCounts != nil)) {
+			t.Fatalf("navigation disagrees with visible roots for %s/%s: %d vs %d: %v", rootID, lifecycle, len(nav), len(roots), navErr)
+		}
 		if want == nil {
 			if err != nil || len(roots) != 0 {
 				t.Fatalf("excluded roots: %+v %v", roots, err)
@@ -215,5 +221,11 @@ func TestSourceRootReadableCountsPrivacyAndEmptyPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(f.root.NotesSourceRootID, SourceLifecycleFilterAll, &NotesLifecycleCounts{Active: 1, Archived: 1})
+	if _, err = f.s.store.db.Exec(`UPDATE files.file_metadata SET index_policy='private_no_index'
+	 WHERE object_id IN (SELECT metadata#>>'{synced_object,object_id}' FROM knowledge.knowledge_objects
+	 WHERE notes_source_root_id=$1)`, f.root.NotesSourceRootID); err != nil {
+		t.Fatal(err)
+	}
+	check(f.root.NotesSourceRootID, SourceLifecycleFilterAll, nil)
 	check("unknown", SourceLifecycleFilterAll, nil)
 }

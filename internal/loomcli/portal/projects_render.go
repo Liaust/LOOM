@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/capabilities"
 	"loom.local/loom/internal/projectcontracts"
 	"loom.local/loom/internal/projectdoctor"
 	"loom.local/loom/internal/projects"
@@ -69,10 +68,8 @@ func renderProjectStructure(builder *strings.Builder, state ScreenState, data Pr
 func renderProjectRuntimeView(builder *strings.Builder, state ScreenState, data ProjectsData) {
 	renderProjectAvailableActions(builder, state)
 	renderSelectedProject(builder, state, data)
-	renderProjectCapabilities(builder, state, data)
 	renderProjectServices(builder, data)
 	renderProjectAutomation(builder, state, data)
-	renderProjectRuntime(builder, state, data)
 }
 
 func renderProjectServices(builder *strings.Builder, data ProjectsData) {
@@ -144,30 +141,17 @@ func renderProjectArchiveState(builder *strings.Builder, data ProjectsData) {
 
 func renderProjectList(builder *strings.Builder, state ScreenState, data ProjectsData) {
 	renderSummarySection(builder, "Project List")
-	active, archived, paused := projectStatusCounts(data.Projects)
-	renderMetricLine(builder,
-		fmt.Sprintf("total=%d", len(data.Projects)),
-		fmt.Sprintf("active=%d", active),
-		fmt.Sprintf("archived=%d", archived),
-		fmt.Sprintf("paused=%d", paused),
-	)
+	renderMetricLine(builder, fmt.Sprintf("total=%d", len(data.Projects)))
 	if len(data.Projects) == 0 {
 		renderEmpty(builder, "No projects yet. Create one in the Box Projects folder, or use $ create project <name>.")
 		return
 	}
-	for _, group := range groupedProjectsByLifecycle(data) {
-		if len(group.Projects) == 0 {
-			continue
-		}
-		if group.Title == "Archived" {
-			renderDetailsSection(builder, group.Title)
-			renderEmpty(builder, fmt.Sprintf("%d archived project(s). They remain inspectable, but runtime actions are quarantined.", len(group.Projects)))
-		} else {
-			renderPrimarySection(builder, group.Title)
-		}
-		for _, project := range group.Projects {
-			renderProjectListRow(builder, state, data, project)
-		}
+	items := append([]projects.Project(nil), data.Projects...)
+	sort.SliceStable(items, func(i, j int) bool {
+		return strings.ToLower(projectLabel(items[i])) < strings.ToLower(projectLabel(items[j]))
+	})
+	for _, project := range items {
+		renderProjectListRow(builder, state, data, project)
 	}
 }
 
@@ -177,29 +161,28 @@ func renderSelectedProject(builder *strings.Builder, state ScreenState, data Pro
 
 	if selectedProjectArchived(data) {
 		renderAttentionSection(builder, "Archived Project")
-		renderEmpty(builder, "Runtime is disabled. Only archive inspection and restore planning actions are available.")
+		renderEmpty(builder, "Runtime is disabled. The retained original and saved recovery evidence are available for inspection.")
 	} else {
 		renderPrimarySection(builder, "Project Status")
 	}
 	renderKeyValue(builder, "name", firstNonEmpty(project.Name, project.Slug, "-"))
 	renderHealthStrip(builder,
-		portalHealthItem{Label: "lifecycle", Status: surface.Lifecycle, Detail: "", Domain: portalDomainProjects},
 		portalHealthItem{Label: "registration", Status: surface.Registration, Detail: "", Domain: portalDomainProjects},
 		portalHealthItem{Label: "activation", Status: surface.Activation, Detail: "", Domain: portalDomainProjects},
 	)
 	renderHealthStrip(builder,
 		portalHealthItem{Label: "contract", Status: surface.ContractHealth, Detail: "drift " + surface.ContractDrift, Domain: portalDomainProjects},
 		portalHealthItem{Label: "runtime", Status: surface.RuntimeHealth, Detail: "", Domain: portalDomainProjects},
-		portalHealthItem{Label: "archive", Status: surface.ArchiveState, Detail: "", Domain: portalDomainProjects},
 	)
 	renderKeyValue(builder, "next action", surface.NextAction)
-	renderKeyValue(builder, "lifecycle", renderStatus(surface.Lifecycle))
 	renderKeyValue(builder, "registration", renderStatus(surface.Registration))
 	renderKeyValue(builder, "activation", renderStatus(surface.Activation))
 	renderKeyValue(builder, "contract health", renderStatus(surface.ContractHealth))
 	renderKeyValue(builder, "contract drift", renderStatus(surface.ContractDrift))
 	renderKeyValue(builder, "runtime", renderStatus(surface.RuntimeHealth))
-	renderKeyValue(builder, "archive", renderStatus(surface.ArchiveState))
+	if selectedProjectArchived(data) {
+		renderKeyValue(builder, "retained archive", renderStatus(surface.ArchiveState))
+	}
 	renderDetailsSection(builder, "Project Metadata")
 	renderKeyValue(builder, "backend owner", firstNonEmpty(surface.BackendOwner, "-"))
 	renderKeyValue(builder, "facets", projectFacetsSummary(surface.Facets))
@@ -212,7 +195,7 @@ func renderSelectedProject(builder *strings.Builder, state ScreenState, data Pro
 			renderKeyValue(builder, "contract", contractPath)
 		}
 		if layout == projectcontracts.ProjectLayoutLegacy || layout == projectcontracts.ProjectLayoutCanonicalWithLegacy {
-			renderKeyValue(builder, "compatibility", "migration available in Structure actions")
+			renderKeyValue(builder, "compatibility", "original declaration is available for inspection")
 		}
 	}
 	if state.RawDetails {
@@ -241,7 +224,7 @@ func renderProjectDetailSections(builder *strings.Builder, state ScreenState, da
 			key:     ProjectExplorerRuntime,
 			label:   "Runtime",
 			status:  projectRuntimeStatus(data),
-			summary: fmt.Sprintf("providers=%d capabilities=%d schedules=%d endpoints=%d", len(data.Providers), len(data.Capabilities), len(data.Schedules), len(data.DirectEventEndpoints)),
+			summary: fmt.Sprintf("services=%d workflows=%d schedules=%d endpoints=%d", len(data.Services), len(data.Workflows), len(data.Schedules), len(data.DirectEventEndpoints)),
 		},
 		{
 			key:     ProjectExplorerStorage,
@@ -253,7 +236,7 @@ func renderProjectDetailSections(builder *strings.Builder, state ScreenState, da
 			key:     ProjectExplorerTimeline,
 			label:   "Timeline",
 			status:  projectActivityStatus(data),
-			summary: fmt.Sprintf("jobs=%d failed_jobs=%d calls=%d invocations=%d", len(data.Jobs), len(data.FailedJobs), len(data.CapabilityCalls), len(data.Invocations)),
+			summary: fmt.Sprintf("jobs=%d failed_jobs=%d invocations=%d", len(data.Jobs), len(data.FailedJobs), len(data.Invocations)),
 		},
 	}
 	for _, row := range rows {
@@ -360,35 +343,6 @@ func renderProjectValidationAndPlan(builder *strings.Builder, state ScreenState,
 				portalRenderContext().Styles.Muted.Render(right),
 			)
 		}
-	}
-}
-
-func renderProjectCapabilities(builder *strings.Builder, state ScreenState, data ProjectsData) {
-	renderPrimarySection(builder, "Capabilities")
-	if len(data.Providers) == 0 && len(data.Capabilities) == 0 {
-		renderEmpty(builder, "No project-owned capabilities returned by the backend.")
-		return
-	}
-	for _, provider := range data.Providers {
-		ref := firstNonEmpty(provider.Provider.CompactAddress, provider.Provider.ProviderKey, provider.Provider.ProviderID)
-		marker := projectSelectionMarker(state, "project_provider", ref)
-		fmt.Fprintf(builder, "%s provider %s  %s  %s\n",
-			marker,
-			portalRenderContext().Styles.Text.Render(providerLabel(provider)),
-			renderStatus(provider.Provider.Status),
-			firstNonEmpty(provider.Provider.ProviderType, "-"),
-		)
-	}
-	for _, capability := range data.Capabilities {
-		address := firstNonEmpty(capability.CapabilityEndpoint.CompactAddress, capability.CapabilityEndpoint.CapabilityEndpointID)
-		marker := projectSelectionMarker(state, "project_capability", address)
-		fmt.Fprintf(builder, "%s %s  %s  risk=%s  runtime=%s\n",
-			marker,
-			portalRenderContext().Styles.Text.Render(address),
-			renderStatus(capability.CapabilityEndpoint.Status),
-			firstNonEmpty(capability.CapabilityEndpoint.RiskLevel, "-"),
-			firstNonEmpty(runtimeKindForCapability(data, capability), "-"),
-		)
 	}
 }
 
@@ -501,41 +455,11 @@ func renderProjectDataPolicy(builder *strings.Builder, state ScreenState, data P
 	fmt.Fprintf(builder, "%s Backup Status  %d roots  %s\n", projectSelectionMarker(state, "project_backup_status", data.SelectedProjectRef+".backup_status"), data.BackupStatus.BackupRoots, protection)
 }
 
-func renderProjectRuntime(builder *strings.Builder, state ScreenState, data ProjectsData) {
-	renderDetailsSection(builder, "Runtime")
-	if len(data.RuntimeBindings) == 0 {
-		renderEmpty(builder, "No runtime bindings returned for project providers.")
-		return
-	}
-	counts := map[string]int{}
-	for _, binding := range data.RuntimeBindings {
-		counts[firstNonEmpty(binding.Binding.RuntimeKind, "-")]++
-	}
-	metrics := []string{}
-	for kind, count := range counts {
-		metrics = append(metrics, fmt.Sprintf("%s: %d", kind, count))
-	}
-	renderMetricLine(builder, metrics...)
-	for idx, binding := range data.RuntimeBindings {
-		if idx >= 5 {
-			break
-		}
-		marker := projectSelectionMarker(state, "project_runtime_binding", binding.Binding.RuntimeBindingID)
-		fmt.Fprintf(builder, "%s %s  %s  %s\n",
-			marker,
-			firstNonEmpty(binding.Endpoint.CompactAddress, binding.Binding.RuntimeBindingID),
-			renderStatus(binding.Binding.Status),
-			firstNonEmpty(binding.Binding.RuntimeKind, "-"),
-		)
-	}
-}
-
 func renderProjectActivity(builder *strings.Builder, state ScreenState, data ProjectsData) {
 	renderPrimarySection(builder, "Recent Activity")
 	renderMetricLine(builder,
 		fmt.Sprintf("jobs: %d", len(data.Jobs)),
 		fmt.Sprintf("failed jobs: %d", len(data.FailedJobs)),
-		fmt.Sprintf("capability calls: %d", len(data.CapabilityCalls)),
 		fmt.Sprintf("invocations: %d", len(data.Invocations)),
 	)
 	jobRows := 0
@@ -555,102 +479,10 @@ func renderProjectActivity(builder *strings.Builder, state ScreenState, data Pro
 		fmt.Fprintf(builder, "%s job %s  %s  %s\n", marker, jobLabel(job), renderStatus(job.Status), firstNonEmpty(job.JobType, "-"))
 		jobRows++
 	}
-	for idx, call := range data.CapabilityCalls {
-		if idx >= 3 {
-			break
-		}
-		marker := projectSelectionMarker(state, "project_capability_call", call.CapabilityCallID)
-		fmt.Fprintf(builder, "%s call %s  %s  %s\n", marker, firstNonEmpty(call.Operation, call.CapabilityCallID), renderStatus(call.Status), firstNonEmpty(call.ExecutionMode, "-"))
-	}
 }
 
 func projectLabel(project projects.Project) string {
 	return firstNonEmpty(project.Name, project.Slug, project.ProjectID)
-}
-
-type projectLifecycleGroup struct {
-	Title    string
-	Projects []projects.Project
-}
-
-func groupedProjectsByLifecycle(data ProjectsData) []projectLifecycleGroup {
-	groups := []projectLifecycleGroup{
-		{Title: "Active"},
-		{Title: "Draft / Needs Setup"},
-		{Title: "Paused"},
-		{Title: "Archived"},
-	}
-	for _, project := range data.Projects {
-		switch projectLifecycleGroupIndex(project.Status) {
-		case 1:
-			groups[1].Projects = append(groups[1].Projects, project)
-		case 2:
-			groups[2].Projects = append(groups[2].Projects, project)
-		case 3:
-			groups[3].Projects = append(groups[3].Projects, project)
-		default:
-			groups[0].Projects = append(groups[0].Projects, project)
-		}
-	}
-	for idx := range groups {
-		sort.SliceStable(groups[idx].Projects, func(i, j int) bool {
-			left := groups[idx].Projects[i]
-			right := groups[idx].Projects[j]
-			leftRank := projectHomeAttentionRank(left, data)
-			rightRank := projectHomeAttentionRank(right, data)
-			if leftRank != rightRank {
-				return leftRank > rightRank
-			}
-			return strings.ToLower(projectLabel(left)) < strings.ToLower(projectLabel(right))
-		})
-	}
-	return groups
-}
-
-func projectHomeAttentionRank(project projects.Project, data ProjectsData) int {
-	if projectArchived(project) {
-		return 0
-	}
-	status := strings.TrimSpace(strings.ToLower(project.Status))
-	switch status {
-	case "blocked", "invalid", "needs_setup", "not_registered":
-		return 40
-	case "paused", "disabled", "disabled_by_policy":
-		return 10
-	}
-	if projectRef(project) != data.SelectedProjectRef {
-		return 0
-	}
-	surface := projectSurfaceStatus(data)
-	rank := 0
-	for _, value := range []string{surface.ContractHealth, surface.ContractDrift, surface.RuntimeHealth, surface.Registration, surface.Activation} {
-		if projectSurfaceValueNeedsAttention(value) {
-			rank += 10
-		}
-	}
-	return rank
-}
-
-func projectSurfaceValueNeedsAttention(value string) bool {
-	switch strings.TrimSpace(strings.ToLower(value)) {
-	case "", "-", "ok", "current", "active", "registered", "healthy", "enabled", projects.ProjectActivationStatusBaseActive:
-		return false
-	default:
-		return true
-	}
-}
-
-func projectLifecycleGroupIndex(status string) int {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "archived", "retired":
-		return 3
-	case "paused", "disabled", "disabled_by_policy":
-		return 2
-	case "draft", "created", "pending", "planned", "needs_setup", "not_registered", "invalid", "blocked":
-		return 1
-	default:
-		return 0
-	}
 }
 
 func renderProjectListRow(builder *strings.Builder, state ScreenState, data ProjectsData, project projects.Project) {
@@ -659,44 +491,22 @@ func renderProjectListRow(builder *strings.Builder, state ScreenState, data Proj
 	if projectRecordSelected(state, "project", ref) {
 		marker = portalRenderContext().Styles.SelectedMarker.Render(">")
 	}
-	status := project.Status
 	facets := "-"
 	if ref == data.SelectedProjectRef {
-		surface := projectSurfaceStatus(data)
-		if projectArchived(project) || strings.EqualFold(surface.Lifecycle, "archived") {
-			status = "archived"
-		} else {
-			status = firstNonEmpty(surface.Activation, surface.Registration, status)
-		}
-		facets = projectFacetsSummary(surface.Facets)
+		facets = projectFacetsSummary(projectSurfaceStatus(data).Facets)
 	}
 	detail := strings.TrimSpace(project.ProjectType)
 	if detail == "" {
 		detail = "project"
 	}
 	owner := firstNonEmpty(ptrOrDash(project.HomeNodeID), "-")
-	fmt.Fprintf(builder, "%s %s  %s  %s  owner=%s  facets=%s\n",
+	fmt.Fprintf(builder, "%s %s  %s  owner=%s  facets=%s\n",
 		marker,
 		portalRenderContext().Styles.Text.Render(projectLabel(project)),
-		renderStatus(status),
 		portalRenderContext().Styles.Muted.Render(detail),
 		owner,
 		facets,
 	)
-}
-
-func projectStatusCounts(projectsList []projects.Project) (active int, archived int, paused int) {
-	for _, project := range projectsList {
-		switch strings.ToLower(strings.TrimSpace(project.Status)) {
-		case "archived":
-			archived++
-		case "paused":
-			paused++
-		default:
-			active++
-		}
-	}
-	return active, archived, paused
 }
 
 func projectRef(project projects.Project) string {
@@ -942,7 +752,7 @@ func projectRuntimeStatus(data ProjectsData) string {
 	if len(data.InvocationFailures) > 0 || len(data.FailedJobs) > 0 {
 		return "needs_attention"
 	}
-	if len(data.Providers) == 0 && len(data.Capabilities) == 0 && len(data.RuntimeBindings) == 0 && len(data.Schedules) == 0 && len(data.DirectEventEndpoints) == 0 {
+	if len(data.Services) == 0 && len(data.Workflows) == 0 && len(data.Schedules) == 0 && len(data.DirectEventEndpoints) == 0 {
 		return "empty"
 	}
 	return "ok"
@@ -962,21 +772,10 @@ func projectActivityStatus(data ProjectsData) string {
 	if len(data.FailedJobs) > 0 || len(data.InvocationFailures) > 0 {
 		return "failed"
 	}
-	if len(data.Jobs) == 0 && len(data.CapabilityCalls) == 0 && len(data.Invocations) == 0 {
+	if len(data.Jobs) == 0 && len(data.Invocations) == 0 {
 		return "empty"
 	}
 	return "ok"
-}
-
-func runtimeKindForCapability(data ProjectsData, capability capabilities.CapabilityListItem) string {
-	endpointID := capability.CapabilityEndpoint.CapabilityEndpointID
-	address := capability.CapabilityEndpoint.CompactAddress
-	for _, binding := range data.RuntimeBindings {
-		if binding.Endpoint.CapabilityEndpointID == endpointID || binding.Endpoint.CompactAddress == address {
-			return binding.Binding.RuntimeKind
-		}
-	}
-	return ""
 }
 
 func projectRecordSelected(state ScreenState, kind string, ref string) bool {

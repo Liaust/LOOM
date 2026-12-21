@@ -164,21 +164,46 @@ func TestPathOperationStaleBaseAndCollision(t *testing.T) {
 			contents(t, name, "B")
 		})
 	}
-	for _, bindingOnly := range []bool{false, true} {
-		t.Run(map[bool]string{false: "bytes", true: "reserved-identity"}[bindingOnly], func(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(map[bool]string{false: "bytes", true: "pending-create"}[pending], func(t *testing.T) {
 			s, _, r := fixture(t)
 			write(t, filepath.Join(r.root, "note.md"), "A")
-			if bindingOnly {
-				readBase(t, s, "new.md")
+			if pending {
+				target := readBase(t, s, "new.md")
+				if _, err := s.Receive(t.Context(), Request{OperationID: "target-create", FileID: target.File.ID, BaseID: target.Base.ID, Generation: target.Base.Generation, Content: []byte("proposed")}); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				write(t, filepath.Join(r.root, "new.md"), "occupant")
 			}
 			receivePath(t, s, "rename", KindRename, "new.md", readBase(t, s, "note.md"))
-			apply(t, s, "rename", Conflict)
-			contents(t, filepath.Join(r.root, "note.md"), "A")
-			if !bindingOnly {
+			if pending {
+				apply(t, s, "rename", Held)
+				apply(t, s, "target-create", Accepted)
+				contents(t, filepath.Join(r.root, "new.md"), "proposed")
+			} else {
+				apply(t, s, "rename", Conflict)
 				contents(t, filepath.Join(r.root, "new.md"), "occupant")
 			}
+			contents(t, filepath.Join(r.root, "note.md"), "A")
+		})
+	}
+}
+func TestVacantDestinationKeepsDifferentSpellingBound(t *testing.T) {
+	for _, alias := range []struct{ bound, destination string }{
+		{"Report.md", "report.md"},
+		{"Straße.md", "Strasse.md"},
+	} {
+		t.Run(alias.bound, func(t *testing.T) {
+			s, m, r := fixture(t)
+			write(t, filepath.Join(r.root, "note.md"), "original")
+			reserved := readBase(t, s, alias.bound)
+			receivePath(t, s, "rename", KindRename, alias.destination, readBase(t, s, "note.md"))
+			apply(t, s, "rename", Conflict)
+			if file := m.files[reserved.File.ID]; file.Deleted {
+				t.Fatal("an alias retired the exact historical binding")
+			}
+			contents(t, filepath.Join(r.root, "note.md"), "original")
 		})
 	}
 }

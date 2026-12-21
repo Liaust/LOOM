@@ -20,13 +20,19 @@ import (
 
 const (
 	ConnectorActivationStatusDisabled = "disabled"
-	ConnectorActivationStatusPending  = "pending_later_slice"
-	ConnectorActivationStatusBlocked  = "blocked"
+	ConnectorActivationStatusRetired  = "retired"
 )
 
-func validateConnectorFacet(loaded LoadedProject, contract ProjectContract, add func(Diagnostic)) []ConnectorFacetItem {
+func validateConnectorFacet(loaded LoadedProject, contract ProjectContract, reportDiagnostic func(Diagnostic)) []ConnectorFacetItem {
 	if !contract.Facets["connectors"] {
 		return nil
+	}
+	// Keep diagnostics on historical connector files without gating adoption.
+	add := func(d Diagnostic) {
+		if d.Severity == SeverityError {
+			d.Severity = SeverityWarning
+		}
+		reportDiagnostic(d)
 	}
 	root := filepath.Join(loaded.RootPath, "connectors")
 	entries, err := projectFacetEntries(loaded, "connectors")
@@ -147,10 +153,7 @@ func validateConnectorPackage(loaded LoadedProject, project ProjectContract, fol
 	item.RuntimeBaseDir = normalized.Runtime.BaseDir
 	item.Metadata = normalized.Metadata
 	if item.ProviderStatus != "disabled" {
-		item.ActivationStatus = ConnectorActivationStatusPending
-	}
-	if !projectConnectorRuntimeSupported(item.RuntimeKind) {
-		item.ActivationStatus = ConnectorActivationStatusBlocked
+		item.ActivationStatus = ConnectorActivationStatusRetired
 	}
 
 	validateConnectorContractBasics(normalized, manifestPath, add)
@@ -297,8 +300,6 @@ func validateConnectorContractBasics(contract ConnectorContract, manifestPath st
 	}
 	if !capabilities.ValidRuntimeKind(contract.Runtime.Kind) {
 		add(Diagnostic{Severity: SeverityError, Code: "connector.runtime_kind_invalid", Message: "runtime.kind is not supported", File: manifestPath, Field: "runtime.kind"})
-	} else if !projectConnectorRuntimeSupported(contract.Runtime.Kind) {
-		add(Diagnostic{Severity: SeverityWarning, Code: "connector.runtime_not_activatable", Message: "connector runtime " + contract.Runtime.Kind + " is known but activation is deferred until a later slice", File: manifestPath, Field: "runtime.kind"})
 	}
 	if _, err := normalizeRelativePath(contract.Runtime.BaseDir); err != nil {
 		add(Diagnostic{Severity: SeverityError, Code: "connector.runtime_base_dir_unsafe", Message: "runtime.base_dir is unsafe: " + contract.Runtime.BaseDir, File: manifestPath, Field: "runtime.base_dir"})
@@ -393,8 +394,6 @@ func validateConnectorCapabilities(connectorRoot, manifestPath string, contract 
 		}
 		if !capabilities.ValidRuntimeKind(capability.RuntimeKind) {
 			add(Diagnostic{Severity: SeverityError, Code: "connector.capability_runtime_kind_invalid", Message: "capability runtime kind is not supported", File: manifestPath, Field: field + ".runtime.kind"})
-		} else if !projectConnectorRuntimeSupported(capability.RuntimeKind) {
-			add(Diagnostic{Severity: SeverityWarning, Code: "connector.capability_runtime_not_activatable", Message: "capability runtime " + capability.RuntimeKind + " is known but activation is deferred until a later slice", File: manifestPath, Field: field + ".runtime.kind"})
 		}
 		switch capability.RuntimeKind {
 		case capabilities.RuntimeKindScript:
@@ -518,22 +517,14 @@ func validConnectorContractStatus(status string) bool {
 	}
 }
 
-func connectorSummary(items []ConnectorFacetItem) (discovered, activatable int) {
+func connectorCount(items []ConnectorFacetItem) int {
+	count := 0
 	for _, item := range items {
-		if item.ManifestPath == "" {
-			continue
-		}
-		discovered++
-		if item.ContractStatus == "disabled" || !projectConnectorRuntimeSupported(item.RuntimeKind) {
-			continue
-		}
-		for _, capability := range item.Capabilities {
-			if capability.ContractStatus != "disabled" && projectConnectorRuntimeSupported(capability.RuntimeKind) {
-				activatable++
-			}
+		if item.ManifestPath != "" {
+			count++
 		}
 	}
-	return discovered, activatable
+	return count
 }
 
 func connectorProviderSummaries(items []ConnectorFacetItem) []string {
@@ -600,7 +591,12 @@ func validateConnectorDeclarativeRuntime(item *ConnectorCapabilityItem, contract
 		config = map[string]any{}
 	}
 	raw := connectorProfileJSON(config)
-	validation := capabilityruntime.NormalizeAndValidate(item.RuntimeKind, raw, capabilityruntime.ValidationModeRegister)
+	var validation capabilityruntime.ValidationResult
+	if item.RuntimeKind == capabilities.RuntimeKindCommand {
+		_, validation = capabilityruntime.DecodeCommand(raw)
+	} else {
+		_, validation = capabilityruntime.DecodeHTTP(raw)
+	}
 	if !validation.Valid {
 		for _, diag := range validation.Errors {
 			add(Diagnostic{
@@ -615,15 +611,6 @@ func validateConnectorDeclarativeRuntime(item *ConnectorCapabilityItem, contract
 	}
 	item.RuntimeConfigJSON = validation.Config
 	item.ImplementationHash = connectorImplementationHash(contract, spec, item)
-}
-
-func projectConnectorRuntimeSupported(kind string) bool {
-	switch strings.TrimSpace(kind) {
-	case capabilities.RuntimeKindScript, capabilities.RuntimeKindCommand, capabilities.RuntimeKindHTTP:
-		return true
-	default:
-		return false
-	}
 }
 
 func diagnosticFieldSuffix(field string) string {

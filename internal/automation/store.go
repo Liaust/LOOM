@@ -58,28 +58,6 @@ func scheduleSelectSQL() string {
 	`
 }
 
-func scheduleInsertSQL() string {
-	return `
-		INSERT INTO automation.schedules (
-			schedule_id, automation_id, schedule_key, display_name, description,
-			status, schedule_kind, schedule_expr, timezone, start_at, next_fire_at,
-			input_json, target_profile_json, misfire_profile_json, concurrency_profile_json,
-			approval_profile_json, timeout_profile_json, retry_profile_json,
-			created_by_actor_id, run_as_actor_id, scope_id, project_id, metadata_json
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb,
-		        $14::jsonb, $15::jsonb, $16::jsonb, $17::jsonb, $18::jsonb,
-		        $19, $20, $21, $22, $23::jsonb)
-		RETURNING schedule_id, automation_id, schedule_key, display_name, description,
-		          status, schedule_kind, schedule_expr, timezone, start_at, next_fire_at,
-		          last_fire_at, last_schedule_fire_id, input_json, target_profile_json,
-		          misfire_profile_json, concurrency_profile_json, approval_profile_json,
-		          timeout_profile_json, retry_profile_json, created_by_actor_id,
-		          run_as_actor_id, scope_id, project_id, created_at, updated_at,
-		          metadata_json
-	`
-}
-
 func scheduleFireSelectSQL() string {
 	return `
 		SELECT schedule_fire_id, schedule_id, automation_id, scheduled_for, status,

@@ -9,6 +9,4 @@ This clean source baseline intentionally does not include private development
 history, machine runbooks, account records, or operator receipts. It preserves
 the implementation and existing regression tests, not a second private ledger.
 
-The .project directory here manages development of LOOM itself. Separately,
-LOOM can scaffold a portable .project contract in user projects alongside their
-.loom resource declarations. See [development state](../docs/developer/repository-development-state.md).
+See the [build guide](../docs/operations/installation.md) for a fresh checkout.

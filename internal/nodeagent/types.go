@@ -96,6 +96,7 @@ type PollState struct {
 	LastMessageID   string    `json:"last_message_id,omitempty"`
 }
 
+// AdvertisementState preserves historical receipts across node state updates.
 type AdvertisementState struct {
 	ProviderAdvertisementID string    `json:"provider_advertisement_id"`
 	Status                  string    `json:"status"`

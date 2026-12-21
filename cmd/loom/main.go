@@ -8,6 +8,6 @@ import (
 
 func main() {
 	if err := loomcli.Execute(os.Args[1:], os.Stdout, os.Stderr); err != nil {
-		os.Exit(1)
+		os.Exit(loomcli.ExitCode(err))
 	}
 }

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/filesystemmeta"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/requestctx"
@@ -187,12 +186,6 @@ func ingestObjectMetadataTx(ctx context.Context, tx *sql.Tx, req requestctx.Cont
 		return SyncItemResult{}, nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE objects.objects SET metadata=metadata || $2::jsonb,updated_at=now() WHERE object_id=$1`, p.ObjectID, patch); err != nil {
-		return SyncItemResult{}, nil, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{EventType: events.TypeSyncSourceMetadataObserved, EventLevel: "node_activity",
-		Request: req, ScopeID: req.ScopeID, TargetKind: "object", TargetID: p.ObjectID, Status: "accepted", Result: "synced",
-		VisibilityClass: "internal", Payload: map[string]any{"object_id": p.ObjectID, "version_id": p.VersionID,
-			"source_node_id": nodeID, "sequence": item.LocalSequence, "observation_hash": digest}}); err != nil {
 		return SyncItemResult{}, nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO knowledge.pending_source_admissions(object_version_id) VALUES($1)

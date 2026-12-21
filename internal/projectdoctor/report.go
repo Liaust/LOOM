@@ -629,31 +629,11 @@ func directEventChecks(registrations []projects.ProjectDirectEventRegistration) 
 func connectorChecks(registrations []projects.ProjectConnectorRegistration) []Check {
 	out := make([]Check, 0, len(registrations))
 	for _, registration := range registrations {
-		status := StatusOK
-		summary := "Project connector is active."
-		switch registration.ActivationStatus {
-		case projects.ProjectConnectorRegistrationStatusDisabled:
-			status = StatusSkipped
-			summary = "Project connector is disabled."
-		case projects.ProjectConnectorRegistrationStatusBlocked:
-			status = StatusBlocked
-			summary = "Project connector is blocked."
-		case projects.ProjectConnectorRegistrationStatusStale:
-			status = StatusWarning
-			summary = "Project connector is stale."
-		case projects.ProjectConnectorRegistrationStatusRegistered:
-			status = StatusWarning
-			summary = "Project connector is registered but not active."
-		}
-		if registration.ActivationStatus == projects.ProjectConnectorRegistrationStatusActive && registration.ActiveCapabilityCount < registration.CapabilityCount {
-			status = StatusWarning
-			summary = "Project connector has inactive capability endpoints."
-		}
 		out = append(out, Check{
 			Key:        "connectors." + registration.ConnectorKey,
 			Title:      "Connector " + registration.ConnectorKey,
-			Status:     status,
-			Summary:    summary,
+			Status:     StatusSkipped,
+			Summary:    fmt.Sprintf("Historical connector registration (%s). Use the connector directly.", registration.ActivationStatus),
 			Facet:      "connectors",
 			SubjectRef: firstNonEmpty(registration.ProviderAddress, registration.ConnectorKey),
 			Metadata:   json.RawMessage(`{}`),
@@ -758,23 +738,17 @@ func workflowChecks(detail *projects.ProjectRegistrationDetail) []Check {
 		key := firstNonEmpty(workflow.Key, workflow.WorkflowID)
 		seen[key] = true
 		status := StatusWarning
-		summary := "Workflow contract is design-only and has no callable endpoint."
+		summary := "Workflow contract is retained for reference. Run the workflow through its own program or service."
 		subjectRef := firstNonEmpty(workflow.CapabilityAddress, workflow.ScriptCapabilityAddress, workflow.WorkflowID, workflow.Key)
 		if workflow.ContractStatus == "disabled" {
 			status = StatusSkipped
 			summary = "Workflow contract is disabled."
 		} else if workflow.ImplementationKind == projectcontracts.WorkflowImplementationPlaceholder {
 			status = StatusWarning
-			summary = "Workflow contract is design-only and will not register a callable endpoint."
+			summary = "Workflow contract is a design reference."
 		} else if registration, ok := registered[key]; ok {
 			status, summary = workflowRegistrationCheckStatus(workflow, registration)
 			subjectRef = firstNonEmpty(registration.CapabilityAddress, subjectRef)
-		} else if workflow.ExposeEnabled && strings.TrimSpace(workflow.CapabilityAddress) != "" {
-			status = StatusBlocked
-			summary = "Workflow is exposed in the contract but has no project workflow registration row."
-		} else {
-			status = StatusWarning
-			summary = "Workflow is not exposed as a callable capability."
 		}
 		out = append(out, Check{
 			Key:        "workflows." + firstNonEmpty(workflow.WorkflowID, workflow.Key),
@@ -809,11 +783,11 @@ func workflowRegistrationCheckStatus(workflow projectcontracts.WorkflowFacetItem
 	case projects.ProjectWorkflowRegistrationStatusDisabled:
 		return StatusSkipped, "Workflow registration is disabled."
 	case projects.ProjectWorkflowRegistrationStatusStale:
-		return StatusWarning, "Workflow registration is stale and should be reactivated."
+		return StatusWarning, "Historical workflow registration is stale. Run the workflow through its own program or service."
 	case projects.ProjectWorkflowRegistrationStatusBlocked:
 		return StatusBlocked, "Workflow registration is blocked."
 	case projects.ProjectWorkflowRegistrationStatusRegistered:
-		return StatusWarning, "Workflow registration exists but is not active yet."
+		return StatusWarning, "Historical workflow registration was never activated."
 	}
 	if registration.ActivationStatus != projects.ProjectWorkflowRegistrationStatusActive {
 		return StatusUnknown, "Workflow registration has an unknown activation status."
@@ -835,9 +809,9 @@ func workflowRegistrationCheckStatus(workflow projectcontracts.WorkflowFacetItem
 		return StatusWarning, "Workflow contract hash differs from the active workflow registration."
 	}
 	if workflow.ImplementationKind == projectcontracts.WorkflowImplementationScript {
-		return StatusOK, "Script-backed workflow shim has an active workflow capability endpoint."
+		return StatusOK, "Historical script-backed workflow references are complete."
 	}
-	return StatusOK, "Executable workflow has active package, capability endpoint, endpoint version, and runtime binding rows."
+	return StatusOK, "Historical workflow package, endpoint, version, and binding references are complete."
 }
 
 func workflowRegistrationOnlyCheckStatus(registration projects.ProjectWorkflowRegistration) (Status, string) {

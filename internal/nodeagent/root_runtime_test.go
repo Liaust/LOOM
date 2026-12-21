@@ -10,15 +10,26 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"loom.local/loom/internal/backupcontracts"
 	"loom.local/loom/internal/communication"
+	"loom.local/loom/internal/idempotency"
 	noderuntime "loom.local/loom/internal/nodeagent/runtime"
 	"loom.local/loom/internal/nodes"
 	"loom.local/loom/internal/response"
+	"loom.local/loom/internal/routing"
 )
+
+func TestNodeAgentOmitsRetiredProviderCommands(t *testing.T) {
+	for _, command := range NewRootCommand().Commands() {
+		if command.Name() == "providers" || command.Name() == "advertise" {
+			t.Errorf("retired command remains registered: %s", command.Name())
+		}
+	}
+}
 
 func TestRuntimeWorkerHistoryRequiresConfirmation(t *testing.T) {
 	opts := rootOptions{out: &bytes.Buffer{}, errOut: &bytes.Buffer{}}
@@ -194,6 +205,10 @@ func TestHeartbeatWorkerSendsHeartbeatAndRecordsRun(t *testing.T) {
 		NodeID:           "node_test",
 		NodeCredentialID: "node_credential_test",
 		CredentialToken:  "node_cred_secret",
+		LastAdvertisement: &AdvertisementState{
+			ProviderAdvertisementID: "historical_receipt",
+			Status:                  "approved",
+		},
 	})
 	runtimeStore := noderuntime.NewStore(store.DataDir)
 	if err := runtimeStore.EnsureDefaultInstances(noderuntime.DefaultInstanceInput{}); err != nil {
@@ -213,6 +228,9 @@ func TestHeartbeatWorkerSendsHeartbeatAndRecordsRun(t *testing.T) {
 	}
 	if state.LastHeartbeat == nil || state.LastHeartbeat.NodeHeartbeatID != "node_heartbeat_test" {
 		t.Fatalf("expected last heartbeat state, got %#v", state.LastHeartbeat)
+	}
+	if state.LastAdvertisement == nil || state.LastAdvertisement.ProviderAdvertisementID != "historical_receipt" {
+		t.Fatal("heartbeat discarded a historical advertisement receipt")
 	}
 }
 
@@ -404,10 +422,11 @@ func TestPollReconcilesProtectedFolderAndSendsAuthenticatedAck(t *testing.T) {
 	}
 }
 
-func TestPollNoFlushAndOutboxFlush(t *testing.T) {
+func TestPendingStatusDispatchFlushWithoutProviderRegistry(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	ackCalls := 0
+	var ackCalls, resultCalls atomic.Int32
+	const capabilityAddress = "workspace/workspace-test@system.status.read"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/node-agent/poll":
@@ -417,21 +436,32 @@ func TestPollNoFlushAndOutboxFlush(t *testing.T) {
 					CommunicationMessageID: "communication_message_no_flush",
 					NodeID:                 "node_test",
 					Direction:              communication.DirectionMainToNode,
-					Kind:                   communication.KindMainPing,
+					Kind:                   communication.KindCapabilityDispatch,
 					Status:                 communication.StatusDelivered,
-					PayloadJSON:            json.RawMessage(`{"text":"queued"}`),
+					PayloadJSON: mustMarshalJSON(routing.RemoteDispatchPayload{
+						RouteID:              "route_test",
+						CapabilityCallID:     "capability_call_test",
+						TargetNodeID:         "node_test",
+						ProviderID:           "provider_test",
+						ProviderAddress:      "workspace/workspace-test@system",
+						CapabilityEndpointID: "endpoint_test",
+						CapabilityAddress:    capabilityAddress,
+						Operation:            "capability:" + capabilityAddress,
+					}),
 				}},
 				MaxMessages: 10,
 				ClaimedAt:   time.Now().UTC(),
 			}))
 		case "/v1/node-agent/ack":
-			ackCalls++
+			ackCalls.Add(1)
 			var input communication.AckInput
 			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Fatalf("decode ack: %v", err)
+				t.Error("decode ack:", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			if input.CredentialToken != "node_cred_secret" || input.CommunicationMessageRef != "communication_message_no_flush" {
-				t.Fatalf("unexpected ack input %#v", input)
+				t.Error("ACK lacked the expected message reference or node credential")
 			}
 			_ = json.NewEncoder(w).Encode(response.Success("corr-poll", communication.AckResult{
 				Message: communication.Message{
@@ -446,8 +476,30 @@ func TestPollNoFlushAndOutboxFlush(t *testing.T) {
 					AckStatus:              communication.AckStatusCompleted,
 				},
 			}))
+		case "/v1/node-agent/capability-result":
+			resultCalls.Add(1)
+			var input routing.RemoteResultInput
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+				t.Error("decode status result:", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if input.NodeRef != "node_test" || input.CredentialToken != "node_cred_secret" {
+				t.Error("status result lacked node credentials")
+			}
+			if input.IdempotencyKey != "capability.result.node_test.capability_call_test" || r.Header.Get(idempotency.Header) != input.IdempotencyKey {
+				t.Error("status result lacked its stable idempotency key")
+			}
+			payload := input.Payload
+			if payload.RouteID != "route_test" || payload.CapabilityCallID != "capability_call_test" || payload.CapabilityAddress != capabilityAddress || payload.ExecutionStatus != routing.CapabilityCallStatusCompleted || payloadString(payload.ResultJSON, "node_key") != "workspace-test" {
+				t.Errorf("unexpected status result: %+v", payload)
+			}
+			response.WriteJSON(w, http.StatusOK, response.Success("corr-poll", routing.RemoteResultOutcome{
+				MessageID: "status_result_test", Status: routing.CapabilityCallStatusCompleted,
+			}))
 		default:
-			t.Fatalf("unexpected path %s", r.URL.Path)
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
 		}
 	}))
 	defer server.Close()
@@ -469,10 +521,10 @@ func TestPollNoFlushAndOutboxFlush(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pollOnce no-flush failed: %v", err)
 	}
-	if ackCalls != 0 {
-		t.Fatalf("expected no ack calls before flush, got %d", ackCalls)
+	if ackCalls.Load() != 0 || resultCalls.Load() != 0 {
+		t.Fatalf("sent before flush: ACKs=%d results=%d", ackCalls.Load(), resultCalls.Load())
 	}
-	if len(result.Processed) != 1 || result.Processed[0].RuntimeAckOutboxStatus != noderuntime.OutboxStatusPending {
+	if len(result.Processed) != 1 || result.Processed[0].RuntimeAckOutboxStatus != noderuntime.OutboxStatusPending || result.Processed[0].RuntimeCapabilityResultOutboxStatus != noderuntime.OutboxStatusPending {
 		t.Fatalf("expected pending runtime outbox, got %#v", result)
 	}
 	runtimeStore := noderuntime.NewStore(store.DataDir)
@@ -480,8 +532,8 @@ func TestPollNoFlushAndOutboxFlush(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OutboxSummary failed: %v", err)
 	}
-	if summary.Counts[noderuntime.OutboxStatusPending] != 1 {
-		t.Fatalf("expected one pending outbox item, got %#v", summary)
+	if summary.Counts[noderuntime.OutboxStatusPending] != 2 {
+		t.Fatalf("expected pending ACK and status result, got %#v", summary)
 	}
 
 	env := noderuntime.RuntimeEnv(store.ConfigPath, store.StatePath, store.DataDir, "node_test", "workspace-test", server.URL, true)
@@ -489,8 +541,8 @@ func TestPollNoFlushAndOutboxFlush(t *testing.T) {
 	if err != nil {
 		t.Fatalf("flushDueOutbox failed: %v", err)
 	}
-	if ackCalls != 1 || flush.Done != 1 || flush.Summary.Counts[noderuntime.OutboxStatusPending] != 0 {
-		t.Fatalf("unexpected flush result ackCalls=%d flush=%#v", ackCalls, flush)
+	if ackCalls.Load() != 1 || resultCalls.Load() != 1 || flush.Done != 2 || flush.Summary.Counts[noderuntime.OutboxStatusPending] != 0 {
+		t.Fatalf("unexpected flush result ACKs=%d results=%d flush=%#v", ackCalls.Load(), resultCalls.Load(), flush)
 	}
 	if _, err := os.Stat(filepath.Join(store.DataDir, "outbox", "communication_ack_no_flush.json")); err != nil {
 		t.Fatalf("expected legacy ack outbox file after flush: %v", err)

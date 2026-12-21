@@ -25,7 +25,7 @@ func TestHermesScheduleCLIWireAndUnavailableJSON(t *testing.T) {
 			})
 			defer stop()
 			var stdout, stderr bytes.Buffer
-			err := Execute([]string{"--socket", socket, "--json", "schedules", "hermes"}, &stdout, &stderr)
+			err := executeOwnerProcess([]cliOwner{newSchedulesCommand}, []string{"--socket", socket, "--json", "schedules", "hermes"}, &stdout, &stderr)
 			out := stdout.String()
 			if (err == nil) != (availability == hermesschedules.Available) {
 				t.Fatalf("availability=%s err=%v", availability, err)
@@ -61,7 +61,7 @@ func TestHermesScheduleCLICompleteDisplay(t *testing.T) {
 	})
 	defer stop()
 	var out, stderr bytes.Buffer
-	if err := Execute([]string{"--socket", socket, "schedules", "hermes"}, &out, &stderr); err != nil {
+	if err := executeOwnerProcess([]cliOwner{newSchedulesCommand}, []string{"--socket", socket, "schedules", "hermes"}, &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{`expression="0 9 * * MON-FRI"`, "minutes=30", "run_at=2026-09-28T17:00:00.123456+02:00", "paused_at=2026-09-28T17:00:00.123456+02:00", "stored_next=2026-09-28T17:00:00.123456+02:00", "result_at=2026-09-28T17:00:00.123456+02:00", "Observed: 2026-09-28T17:00:00.123456+02:00", "Store updated:", "enabled=unknown", "stored_state=unknown", "last_result=unknown", "delivery=unknown", "delivery=error_reported", "timezone=unknown", "current_completion=unknown", "project=project_test resource=review profile=mina retired=true"} {
@@ -72,7 +72,7 @@ func TestHermesScheduleCLICompleteDisplay(t *testing.T) {
 	obs.Availability = hermesschedules.Malformed
 	out.Reset()
 	stderr.Reset()
-	if err := Execute([]string{"--socket", socket, "schedules", "hermes"}, &out, &stderr); err == nil {
+	if err := executeOwnerProcess([]cliOwner{newSchedulesCommand}, []string{"--socket", socket, "schedules", "hermes"}, &out, &stderr); err == nil {
 		t.Fatal("unavailable exited successfully")
 	}
 	if strings.Contains(out.String(), "expression=") || strings.Contains(out.String(), "No native jobs") || stderr.Len() != 0 {
@@ -85,7 +85,7 @@ func TestHermesScheduleCLICancellation(t *testing.T) {
 	defer stop()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	cmd := NewRootCommand()
+	cmd := ownerTestRoot(newSchedulesCommand)
 	cmd.SetContext(ctx)
 	var out bytes.Buffer
 	cmd.SetOut(&out)

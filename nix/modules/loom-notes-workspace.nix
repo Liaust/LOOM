@@ -1,33 +1,7 @@
 { config, lib, pkgs, self, ... }:
 let
   cfg = config.loom.notesWorkspace;
-  recoveryConfig = pkgs.writeText "loom-notes-recovery.json" (builtins.toJSON {
-    runtime_config = cfg.runtimeConfigPath;
-    cloud_config = config.loom.cloud.configPath;
-    state_dir = cfg.stateDir;
-    enrollment_inventory = "${cfg.stateDir}/enrollment.json";
-    collections = cfg.recovery.collections;
-    source_writers = cfg.recovery.sourceWriters;
-    couch_dir = "/var/lib/couchdb";
-    secrets_dir = "/var/lib/loom-notes-workspace-secrets";
-    database = config.loom.postgres.database;
-    operational_root = "${config.loom.dataDir}/backups/operational";
-    capture_format = cfg.recovery.captureFormat;
-    capacity = {
-      mode = cfg.recovery.capacity.mode;
-      operational_budget_bytes = cfg.recovery.capacity.operationalBudgetGiB * 1024 * 1024 * 1024;
-      notes_budget_bytes = cfg.recovery.capacity.notesBudgetGiB * 1024 * 1024 * 1024;
-      operational_free_floor_bytes = cfg.recovery.capacity.operationalFreeFloorGiB * 1024 * 1024 * 1024;
-      notes_free_floor_bytes = cfg.recovery.capacity.notesFreeFloorGiB * 1024 * 1024 * 1024;
-      max_pending = cfg.recovery.capacity.maxPending;
-    };
-    destination = "/srv/loom/application-data/notes-recovery";
-    staging = "/srv/loom/.notes-recovery-staging";
-    held_staging = "/srv/loom/application-data/notes-recovery-held";
-    loom = "${config.loom.service.cliPackage}/bin/loom";
-    client = cfg.recovery.client;
-    client_script = "${../../scripts/loom-notes-client-snapshot.py}";
-  });
+  recoveryCommand = import ../lib/notes-recovery-command.nix { inherit config lib pkgs; };
   retentionConfig = pkgs.writeText "loom-local-retention.json" (builtins.toJSON {
     mode = cfg.recovery.retention.mode;
     policy_revision = cfg.recovery.retention.policyRevision;
@@ -56,6 +30,19 @@ in {
     };
     recovery = {
       enable = lib.mkEnableOption "a protected daily Notes recovery cohort";
+      retiredInventory = lib.mkOption {
+        type = lib.types.nullOr (lib.types.submodule {
+          options.path = lib.mkOption { type = lib.types.str; };
+          options.sha256 = lib.mkOption { type = lib.types.str; };
+          options.retainedPaths = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [];
+            description = "Exact required paths for historical Notes state, including retired replicas outside the current replica root.";
+          };
+        });
+        default = null;
+        description = "Exact private file and lowercase SHA-256 of the reviewed Notes recovery inventory data retained at delivery retirement. Requires both delivery owners to be disabled.";
+      };
       captureFormat = lib.mkOption {
         type = lib.types.enum [ "self-contained-v1" "reference-v2" ];
         default = "self-contained-v1";
@@ -119,38 +106,32 @@ in {
     };
   };
   config = lib.mkMerge [
+    (lib.mkIf cfg.recovery.enable recoveryCommand)
     (lib.mkIf cfg.recovery.enable {
       systemd.services.loomd.environment = lib.mkIf (cfg.recovery.capacity.mode == "enforce") {
         LOOM_BACKUP_LOCAL_BUDGET_BYTES = toString (cfg.recovery.capacity.operationalBudgetGiB * 1024 * 1024 * 1024);
         LOOM_BACKUP_FREE_FLOOR_BYTES = toString (cfg.recovery.capacity.operationalFreeFloorGiB * 1024 * 1024 * 1024);
       };
       assertions = [{
-        assertion = cfg.enable && cfg.couchDB.enable;
-        message = "Notes recovery requires the native worker, CouchDB and its resolved source inventory.";
+        assertion = if cfg.recovery.retiredInventory == null then cfg.enable && cfg.couchDB.enable else
+          !cfg.enable && !cfg.couchDB.enable && !config.services.couchdb.enable && config.loom.service.enable
+          && lib.hasPrefix "/" cfg.recovery.retiredInventory.path
+          && !(lib.hasPrefix "/nix/store/" cfg.recovery.retiredInventory.path)
+          && builtins.match "[0-9a-f]{64}" cfg.recovery.retiredInventory.sha256 != null;
+        message = "Notes recovery requires active delivery, or both delivery owners disabled with a pinned private retirement inventory and loomd enabled.";
       }];
       systemd.tmpfiles.rules = [
-        "d /srv/loom/.notes-recovery-staging 0700 root root - -"
-        "d /srv/loom/application-data/notes-recovery 0700 root root - -"
-        "d /srv/loom/application-data/notes-recovery-held 0700 root root - -"
         "d ${config.loom.dataDir}/notes-recovery-publications 0755 root root - -"
         "f ${config.loom.dataDir}/backups/operational.retention.lock 0640 loom loom - -"
       ];
       systemd.services.loom-notes-recovery = {
         description = "Capture protected Notes state and its exact operational package";
-        after = [ "loomd.service" ];
-        requires = [ "loomd.service" ];
         path = [ pkgs.coreutils pkgs.util-linux pkgs.acl pkgs.gnutar pkgs.gzip pkgs.pigz pkgs.systemd pkgs.openssh config.services.postgresql.package ];
         serviceConfig = {
           Type = "oneshot";
+          Restart = "no";
           User = "root";
           UMask = "0077";
-          # Coherent database/archive capture currently takes about 30 minutes.
-          # Leave headroom before the unchanged 03:00 daily backup.
-          TimeoutStartSec = 2700;
-          ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/loom-notes-recovery.py} ${recoveryConfig}";
-          # Run after the capture cgroup is dead, including timeout/SIGKILL.
-          # Restores transport and clears only the lock-fenced pause marker.
-          ExecStopPost = "${pkgs.python3}/bin/python3 ${../../scripts/loom-notes-recovery.py} --cleanup ${recoveryConfig}";
         };
       };
       systemd.timers.loom-notes-recovery = {

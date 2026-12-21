@@ -10,11 +10,61 @@ import (
 	"strconv"
 
 	"loom.local/loom/internal/correlation"
+	"loom.local/loom/internal/notesworkspace"
 	"loom.local/loom/internal/response"
 	"loom.local/loom/internal/workspaceactions"
 	"loom.local/loom/internal/workspacefiles"
 	"loom.local/loom/internal/workspacenotes"
 )
+
+type CreatedFile struct {
+	Entry workspacefiles.Entry `json:"entry"`
+	State string               `json:"state"`
+}
+
+func (c Client) CreateFile(ctx context.Context, correlationID string, input workspacefiles.CreateInput) (response.Envelope[CreatedFile], error) {
+	return doJSON[CreatedFile](c, ctx, http.MethodPost, "/v1/files/create", correlationID, input)
+}
+
+type FileMutationBase struct {
+	Root       string              `json:"root"`
+	Path       string              `json:"path"`
+	File       notesworkspace.File `json:"file"`
+	BaseID     string              `json:"base_id"`
+	Generation string              `json:"generation"`
+	Exists     bool                `json:"exists"`
+	Text       string              `json:"text"`
+}
+
+func (c Client) FileMutationBase(ctx context.Context, correlationID, root, path string, text bool) (response.Envelope[FileMutationBase], error) {
+	query := url.Values{"root": {root}, "path": {path}}
+	endpoint := "actions"
+	if text {
+		endpoint = "note"
+	}
+	return doJSON[FileMutationBase](c, ctx, http.MethodGet, "/v1/files/"+endpoint+"?"+query.Encode(), correlationID, nil)
+}
+
+type FileMutationReceipt struct {
+	ID          string `json:"id,omitempty"`
+	OperationID string `json:"operation_id,omitempty"`
+	State       string `json:"state"`
+	Reason      string `json:"reason,omitempty"`
+	PlanHash    string `json:"plan_hash,omitempty"`
+	Root        string `json:"root,omitempty"`
+	Path        string `json:"path,omitempty"`
+	From        string `json:"from,omitempty"`
+	To          string `json:"to,omitempty"`
+	FromRoot    string `json:"from_root,omitempty"`
+	ToRoot      string `json:"to_root,omitempty"`
+	Source      string `json:"source,omitempty"`
+	Destination string `json:"destination,omitempty"`
+	Project     string `json:"project,omitempty"`
+}
+
+func (c Client) SubmitFileMutation(ctx context.Context, correlationID, endpoint string, input any) (response.Envelope[FileMutationReceipt], error) {
+	return doJSON[FileMutationReceipt](c, ctx, http.MethodPost, "/v1/files/"+endpoint, correlationID, input)
+}
 
 func (c Client) FileOperationReview(ctx context.Context, correlationID string, in workspaceactions.Input) (response.Envelope[workspaceactions.Review], error) {
 	query := url.Values{"action": {in.Action}, "root": {in.Root}, "path": {in.Path}, "to_root": {in.ToRoot}, "to_path": {in.ToPath}}
@@ -62,6 +112,17 @@ func (c Client) FileEntries(ctx context.Context, correlationID string, input wor
 func (c Client) FileStat(ctx context.Context, correlationID, root, relative string) (response.Envelope[workspacefiles.Entry], error) {
 	query := url.Values{"root": {root}, "path": {relative}}
 	return doJSON[workspacefiles.Entry](c, ctx, http.MethodGet, "/v1/files/stat?"+query.Encode(), correlationID, nil)
+}
+
+func (c Client) FindFiles(ctx context.Context, correlationID string, input workspacefiles.SearchInput) (response.Envelope[workspacefiles.SearchPage], error) {
+	query := url.Values{"root": {input.Root}, "path": {input.Path}, "query": {input.Query}}
+	if input.Limit != 0 {
+		query.Set("limit", strconv.Itoa(input.Limit))
+	}
+	if input.Cursor != "" {
+		query.Set("cursor", input.Cursor)
+	}
+	return doJSON[workspacefiles.SearchPage](c, ctx, http.MethodGet, "/v1/files/search?"+query.Encode(), correlationID, nil)
 }
 
 func (c Client) FileArchiveMembers(ctx context.Context, correlationID, root, relative string) (response.Envelope[workspacefiles.ArchiveListing], error) {

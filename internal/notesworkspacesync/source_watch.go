@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -151,13 +152,35 @@ func (w *nativeSourceWatch) run(ctx context.Context, maxDirs int) {
 		}
 		return true
 	}
+	repairParent := func(relative string) bool {
+		folder := path.Dir(relative)
+		if folder == "." || !inventoryContains(w.scope.Prefix, folder) {
+			folder = ""
+		}
+		return commit(folder)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case _, ok := <-w.watcher.Errors:
+		case watchErr, ok := <-w.watcher.Errors:
 			if !ok {
 				return
+			}
+			// kqueue may lose a name between enumerating a directory change
+			// and attaching its file watch. Its directory watch is still
+			// open, so verify that location and repair just its parent.
+			var vanished *os.PathError
+			if errors.As(watchErr, &vanished) && vanished.Op == "lstat" && errors.Is(vanished, os.ErrNotExist) {
+				relative, err := filepath.Rel(w.scope.Root, vanished.Path)
+				relative = filepath.ToSlash(relative)
+				if err == nil && relative != "." && relative != w.scope.Prefix && relative != ".." &&
+					!strings.HasPrefix(relative, "../") && inventoryContains(w.scope.Prefix, relative) {
+					if (inventoryPath(relative) && !commit(relative)) || !repairParent(relative) {
+						return
+					}
+					continue
+				}
 			}
 			commit("")
 			return // overflow/failed watch triggers durable repair
@@ -192,6 +215,14 @@ func (w *nativeSourceWatch) run(ctx context.Context, maxDirs int) {
 			if !commit(relative) {
 				return
 			}
+			if relative != "" && event.Op&fsnotify.Rename != 0 {
+				// Some backends report only the old name. The owner can repair
+				// its containing directory without treating the absent source
+				// as evidence of the destination.
+				if !repairParent(relative) {
+					return
+				}
+			}
 		}
 	}
 }
@@ -218,9 +249,13 @@ func (r *Runtime) SourceHint(ctx context.Context, scope InventoryScope, relative
 	} else {
 		r.layoutDependencies.invalidate(layoutPathKey(scope.Collection, relative), true, true)
 	}
+	r.wakeSource()
+	return nil
+}
+
+func (r *Runtime) wakeSource() {
 	r.sourceRevision.Add(1)
 	if r.Wake != nil {
 		r.Wake()
 	}
-	return nil
 }

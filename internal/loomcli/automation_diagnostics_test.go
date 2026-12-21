@@ -18,6 +18,11 @@ func TestAutomationDiagnosticsStatusScope(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.SetOut(&out)
 	renderScheduleStatus(cmd, automation.ScheduleStatus{MissedFireCount: 4, FailedInvocationCount: 2})
+	for _, want := range []string{"scheduler is retired", "loom schedules hermes", "Recorded next fire:", "Recorded dispatcher:"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing historical context %q in %s", want, out.String())
+		}
+	}
 	for _, want := range []string{"retained history excluding archived-project automations", "not a recent window", "missed=4", "failed_or_attention=2", "waiting_approval", "requires_manual_action, not hard failures"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %q in %s", want, out.String())
@@ -44,7 +49,7 @@ func TestAutomationDiagnosticsScheduleHumanAndJSON(t *testing.T) {
 		response.WriteJSON(w, http.StatusOK, response.Success("inspect", detail))
 	})
 	defer stop()
-	out, stderr, err := executeRootCommand("--socket", socket, "schedule", "inspect", "--", "schedule_test")
+	out, stderr, err := executeOwnerCommand(ownerTestRoot(newScheduleCommand), "--socket", socket, "schedule", "inspect", "--", "schedule_test")
 	if err != nil {
 		t.Fatalf("inspect: %v %s", err, stderr)
 	}
@@ -61,7 +66,7 @@ func TestAutomationDiagnosticsScheduleHumanAndJSON(t *testing.T) {
 			t.Errorf("non-whitelisted field leaked: %s", out)
 		}
 	}
-	out, stderr, err = executeRootCommand("--json", "--socket", socket, "schedule", "inspect", "schedule_test")
+	out, stderr, err = executeOwnerCommand(ownerTestRoot(newScheduleCommand), "--json", "--socket", socket, "schedule", "inspect", "schedule_test")
 	var got response.Envelope[automation.ScheduleDetail]
 	if err != nil || json.Unmarshal([]byte(out), &got) != nil || got.Data.Schedule.RunAsActorID != detail.Schedule.RunAsActorID || !bytes.Equal(got.Data.Schedule.InputJSON, detail.Schedule.InputJSON) || !got.Data.Schedule.LastFireAt.Equal(last) {
 		t.Fatalf("JSON payload changed: %s %v %s", out, err, stderr)

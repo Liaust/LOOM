@@ -31,8 +31,6 @@ func TestScriptFacetDiscoversDisabledExposure(t *testing.T) {
 	if script.Form != capabilities.CapabilityFormJob {
 		t.Fatalf("form = %q", script.Form)
 	}
-	assertPlanAction(t, analysis.Plan.Actions, "would_register_script", "hello_world")
-	assertPlanAction(t, analysis.Plan.Actions, "would_skip_disabled_script_exposure", "hello_world")
 }
 
 func TestScriptFacetEnabledExposureProducesCapabilityAddress(t *testing.T) {
@@ -59,8 +57,6 @@ func TestScriptFacetEnabledExposureProducesCapabilityAddress(t *testing.T) {
 	if script.ActivationStatus != ScriptActivationStatusPending {
 		t.Fatalf("activation status = %q", script.ActivationStatus)
 	}
-	assertPlanAction(t, analysis.Plan.Actions, "would_register_capability_endpoint", "main@script-smoke.hello_world")
-	assertPlanAction(t, analysis.Plan.Actions, "would_register_script_runtime_binding", "main@script-smoke.hello_world")
 }
 
 func TestScriptFacetParsesCredentialRequirements(t *testing.T) {
@@ -79,7 +75,9 @@ func TestScriptFacetParsesCredentialRequirements(t *testing.T) {
 	if string(script.CredentialJSON) == "" || string(script.CredentialJSON) == "{}" {
 		t.Fatalf("credential requirements JSON should not be empty: %s", script.CredentialJSON)
 	}
-	assertPlanAction(t, analysis.Plan.Actions, "would_require_runtime_credential", "telegram.bot_token")
+	if hasPlanAction(analysis.Plan.Actions, "would_require_runtime_credential", "telegram.bot_token") {
+		t.Fatal("historical script metadata must not require a LOOM runtime credential")
+	}
 }
 
 func TestScriptFacetReportsManifestAndEntrypointDiagnostics(t *testing.T) {

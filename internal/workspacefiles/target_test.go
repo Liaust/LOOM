@@ -2,6 +2,7 @@ package workspacefiles
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,6 +25,19 @@ func TestInspectionDoesNotGrantStorageWriteAuthority(t *testing.T) {
 	for _, p := range []string{"../outside", "/absolute"} {
 		if _, err := s.InspectTarget("storage", p); err == nil {
 			t.Fatalf("unsafe path %q admitted", p)
+		}
+	}
+}
+
+func TestInspectTargetPathValidatesWithoutARoot(t *testing.T) {
+	for input, want := range map[string]string{"": ".", ".": ".", "Projects/new": "Projects/new"} {
+		if got, err := InspectTargetPath(input); err != nil || got != want {
+			t.Errorf("path %q = %q, %v; want %q", input, got, err, want)
+		}
+	}
+	for _, input := range []string{"../outside", "Projects/../outside", "/absolute", "Projects//new", "project/.loom/state/index.db"} {
+		if _, err := InspectTargetPath(input); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("path %q: got %v, want ErrInvalidPath", input, err)
 		}
 	}
 }

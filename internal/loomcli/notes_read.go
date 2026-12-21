@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"loom.local/loom/internal/boxregistry"
 	"loom.local/loom/internal/correlation"
 	loomerrors "loom.local/loom/internal/errors"
 	"loom.local/loom/internal/knowledge"
@@ -113,10 +115,27 @@ func newNotesFilesCommand(opts *options) *cobra.Command {
 }
 
 func renderFileSearchResults(cmd *cobra.Command, opts *options, result knowledge.FileSearchResultSet) {
-	if len(result.Results) == 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "No matching current files.")
+	out := cmd.OutOrStdout()
+	if opts.plainOutput {
+		out = cmd.ErrOrStderr()
 	}
-	for _, file := range result.Results {
+	if len(result.Results) == 0 {
+		fmt.Fprintln(out, "No matches in the available search coverage.")
+	}
+	if result.Limit > 0 {
+		fmt.Fprintf(out, "Returned %d (limit %d).\n", len(result.Results), result.Limit)
+	}
+	selection := ""
+	if opts.boxRef != "" {
+		ref := opts.boxRef
+		if !boxregistry.IsBoxRef("box:" + ref) {
+			ref = "'" + strings.ReplaceAll(ref, "'", "'\\''") + "'"
+		}
+		selection = " --box " + ref
+	} else if opts.allBoxes {
+		selection = " --all-boxes"
+	}
+	for i, file := range result.Results {
 		if opts.plainOutput {
 			fmt.Fprintln(cmd.OutOrStdout(), file.FileID)
 			continue
@@ -126,13 +145,21 @@ func renderFileSearchResults(cmd *cobra.Command, opts *options, result knowledge
 			fmt.Fprintf(cmd.OutOrStdout(), " | %s", file.Project)
 		}
 		fmt.Fprintln(cmd.OutOrStdout())
+		if file.PDFPage > 0 {
+			fmt.Fprintf(cmd.OutOrStdout(), "  Indexed page %d (open edition unverified)\n", file.PDFPage)
+		} else if file.Location != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "  Location %s\n", file.Location)
+		}
 		if file.Excerpt != "" {
 			fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", file.Excerpt)
 		} else {
 			fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", file.Content)
 		}
+		if file.PassageFollowup != nil && file.PassageFollowup.SourceLifecycle != "" && knowledge.ValidateNotesPassageInput(*file.PassageFollowup) == nil {
+			fmt.Fprint(cmd.OutOrStdout(), verifiedPassageFollowupLine(file.PassageFollowup, i+1, selection))
+		}
 	}
 	if result.Notice != "" {
-		fmt.Fprintln(cmd.OutOrStdout(), result.Notice)
+		fmt.Fprintln(out, result.Notice)
 	}
 }

@@ -75,6 +75,8 @@ type BeginInput struct {
 	Request   any
 	TTL       time.Duration
 	Metadata  json.RawMessage
+	// ExistingOnly looks up an original receipt without starting an effect.
+	ExistingOnly bool
 }
 
 type BeginResult struct {
@@ -120,6 +122,17 @@ func (s Service) Begin(ctx context.Context, input BeginInput) (BeginResult, erro
 	})
 	if err != nil {
 		return BeginResult{}, err
+	}
+
+	if input.ExistingOnly {
+		record, err := s.find(ctx, input.ScopeKind, input.ScopeRef, input.Key)
+		if errors.Is(err, sql.ErrNoRows) {
+			return BeginResult{Decision: DecisionNew}, nil
+		}
+		if err != nil {
+			return BeginResult{}, err
+		}
+		return existingDecision(record, requestHash, true), nil
 	}
 
 	id := ids.NewIdempotencyID()
@@ -170,20 +183,24 @@ func (s Service) Begin(ctx context.Context, input BeginInput) (BeginResult, erro
 	if err != nil {
 		return BeginResult{}, err
 	}
+	return existingDecision(record, requestHash, false), nil
+}
+
+func existingDecision(record Record, requestHash string, existingOnly bool) BeginResult {
 	if record.RequestHash != requestHash {
-		return BeginResult{Record: record, Decision: DecisionConflict}, nil
+		return BeginResult{Record: record, Decision: DecisionConflict}
 	}
-	if time.Now().UTC().After(record.ExpiresAt) {
-		return BeginResult{Record: record, Decision: DecisionExpired}, nil
+	if !existingOnly && time.Now().UTC().After(record.ExpiresAt) {
+		return BeginResult{Record: record, Decision: DecisionExpired}
 	}
 
 	switch record.Status {
 	case StatusCompleted:
-		return BeginResult{Record: record, Decision: DecisionReplayCompleted}, nil
+		return BeginResult{Record: record, Decision: DecisionReplayCompleted}
 	case StatusFailed:
-		return BeginResult{Record: record, Decision: DecisionReplayFailed}, nil
+		return BeginResult{Record: record, Decision: DecisionReplayFailed}
 	default:
-		return BeginResult{Record: record, Decision: DecisionInProgress}, nil
+		return BeginResult{Record: record, Decision: DecisionInProgress}
 	}
 }
 

@@ -22,7 +22,8 @@ async function fixture(t){
     files.set(key(root,'Notes'),{id:root+'-folder',directory:true,text:'',version:1});
     files.set(key(root,'Notes/a.md'),{id:root+'-a',text:root,version:1});
   }
-  const snapshot=(root,p,f)=>({root,path:p,file:{file_id:f?.id||root+p},base_id:`base_${f?.version||0}`,generation:'g',exists:Boolean(f&&!f.deleted),text:f?.text||'',hash:digest(Buffer.from(f?.text||''))});
+  const snapshot=(root,p,f,directory=f?.directory)=>({root,path:p,file:{file_id:f?.id||root+p,relative_path:p,path_version:f?.pathVersion,
+    ...(directory?{entry_kind:'directory'}:{})},base_id:`base_${f?.version||0}`,generation:'g',exists:Boolean(f&&!f.deleted),text:f?.text||'',hash:digest(Buffer.from(f?.text||''))});
   const remote={offline:false,async json(endpoint,q,o={}){
     if(this.offline)throw Error('Network unavailable');
     const b=o.body||q,root=b.root;
@@ -33,13 +34,15 @@ async function fixture(t){
     }
     if(endpoint==='entries')return {data:{entries:[...files].filter(([k,f])=>{const [r,p]=JSON.parse(k);return r===root&&path.posix.dirname(p)===q.path&&!f.deleted;}).map(([k,f])=>{const [,p]=JSON.parse(k);return {relative_path:p,name:path.posix.basename(p),kind:f.directory?'directory':'file',size:Buffer.byteLength(f.text),revision:String(f.version)};}),has_more:false}};
     assert.equal(endpoint,'note');
-    if(o.method!=='POST')return {data:snapshot(root,q.path,files.get(key(root,q.path)))};
+    if(o.method!=='POST')return {data:snapshot(root,q.path,files.get(key(root,q.path)),q.directory==='true')};
     submitted.push(structuredClone(b));
     if(receipts.has(b.operation_id))return {data:receipts.get(b.operation_id)};
     const f=files.get(key(root,b.path))||{version:0,id:b.file_id};
-    const p=b.target||b.path,next={...f,text:b.kind==='edit'?b.text:f.text,version:f.version+1,directory:b.directory,deleted:b.kind==='delete'};
+    const p=b.target||b.path,next={...f,text:b.kind==='edit'?b.text:b.kind==='delete'?'':f.text,version:f.version+1,
+      pathVersion:(f.pathVersion??0)+(b.kind!=='edit'||b.directory?1:0),directory:b.directory,deleted:b.kind==='delete'};
     if(b.target)files.delete(key(root,b.path));files.set(key(root,p),next);
-    const result={operation_id:b.operation_id,state:'accepted',note:snapshot(root,p,next)};receipts.set(b.operation_id,result);return {data:result};
+    const note=snapshot(root,p,next);if(next.deleted)note.file.deleted=true;
+    const result={root,box_id:root===company?'company':'personal',operation_id:b.operation_id,state:'accepted',note};receipts.set(b.operation_id,result);return {data:result};
   }};
   let notes=new NotesSync(directory,remote,{boxes:roots()});await notes.init();
   const selections=new SelectedFolders(notes,{},remote);
@@ -76,7 +79,7 @@ test('selected-folder coverage, watcher identities, absence and move-follow stay
   assert.equal(selections.list().length,2);assert.equal(selections.watchers.size,2);
   assert.equal(notes.db.prepare('SELECT COUNT(*) AS n FROM sync_selections').get().n,1);
   assert.equal(notes.db.prepare('SELECT COUNT(*) AS n FROM box_sync_selections').get().n,1);
-  files.delete(key(company,'Notes/a.md'));selections.sourceChanged(['Notes'],false,company);await selections.running;
+  files.get(key(company,'Notes/a.md')).deleted=true;selections.sourceChanged(['Notes'],false,company);await selections.running;
   assert.equal(notes.get(company,'Notes/a.md'),undefined);assert.equal(notes.get('box','Notes/a.md').text,'box');
   selections.followMove('Notes','Renamed',company);
   assert.equal(selections.list().find(s=>s.id===companySelection.id).path,'Renamed');

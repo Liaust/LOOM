@@ -13,10 +13,11 @@ import (
 
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/projects"
+	"loom.local/loom/internal/testpg"
 )
 
 func TestProjectLocationTransactionPostgres(t *testing.T) {
-	database, req := projectRepositoryTransactionDatabase(t)
+	database, req := testpg.New(t)
 	ctx := context.Background()
 	service := projects.NewService(database)
 	fixture := newRepositoryRegistrationFixture("location", projects.ProjectRepositoryProjectSchemaV04, projects.ProjectRepositoryReposSchemaV04,
@@ -29,7 +30,7 @@ func TestProjectLocationTransactionPostgres(t *testing.T) {
 		`UPDATE projects.repositories SET lifecycle_status='archived', metadata='{"retained":true}' WHERE owning_project_id=$1`,
 		`UPDATE projects.project_repository_memberships SET lifecycle_status='archived', metadata='{"preserve":true}' WHERE project_id=$1`,
 		`UPDATE projects.project_repository_observations SET observation_posture='observed', observed_at=now(), observation_json='{"head":"abc"}', observation_revision=4 WHERE project_id=$1`,
-		`UPDATE projects.projects SET metadata=metadata || '{"large":9007199254740993,"unrelated":{"keep":true}}' WHERE project_id=$1`,
+		`UPDATE projects.projects SET status='paused',metadata=metadata || '{"large":9007199254740993,"unrelated":{"keep":true}}' WHERE project_id=$1`,
 	} {
 		if _, err := database.ExecContext(ctx, query, fixture.ProjectID); err != nil {
 			t.Fatal(err)

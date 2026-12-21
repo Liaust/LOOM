@@ -38,10 +38,18 @@ func relatedProjectsExceptCustody(ctx context.Context, db Queryer, from, to, cus
 	rows, err := db.QueryContext(ctx, `WITH roots AS (
  SELECT p.project_id,p.slug,p.name,p.status,
  CASE WHEN p.status='archived' AND 'workspace:'||COALESCE(p.archive_state->>'operation_id','')=$3 THEN ''
- WHEN p.status='archived' THEN storage.resolve_custody_path('workspace:'||COALESCE(p.archive_state->>'operation_id',''),COALESCE(p.archive_state->>'archive_path',''))
+ WHEN p.status='archived' THEN COALESCE(c.current_path,p.archive_state->>'archive_path','')
  ELSE COALESCE(NULLIF(r.project_root,''),p.metadata#>>'{v0_3_project_contract,project_root}','') END AS root,
  md5(jsonb_build_array(p.status,p.archive_state,r.project_root,r.registration_revision,r.contract_hash)::text) AS revision
  FROM projects.projects p LEFT JOIN projects.project_contract_registrations r USING(project_id)
+ LEFT JOIN LATERAL (
+  SELECT l.current_prefix||substr(p.archive_state->>'archive_path',length(l.original_prefix)+1) AS current_path
+  FROM storage.custody_locations l
+  WHERE p.status='archived' AND l.custody_id='workspace:'||COALESCE(p.archive_state->>'operation_id','')
+  AND (p.archive_state->>'archive_path'=l.original_prefix OR
+       left(p.archive_state->>'archive_path',length(l.original_prefix)+1)=l.original_prefix||'/')
+  ORDER BY length(l.original_prefix) DESC LIMIT 1
+ ) c ON true
 )
 SELECT project_id,slug,name,status,root,revision FROM roots WHERE root<>'' AND
  ($1=root OR left($1,length(root)+1)=root||'/' OR left(root,length($1)+1)=$1||'/'
@@ -72,8 +80,11 @@ ORDER BY root,project_id LIMIT 65`, from, to, custody)
 }
 
 // GuardOrdinaryMove fences roots and ancestors, but permits ordinary files and
-// folders inside a project. The lifecycle owner, not this guard, moves projects.
+// folders inside a project. The project location owner moves registered roots.
 func GuardOrdinaryMove(ctx context.Context, db Queryer, from, to string) error {
+	if err := GuardManagedPaths(ctx, db, from, to); err != nil {
+		return err
+	}
 	items, err := RelatedProjects(ctx, db, from, to)
 	return guardProjectRoots(items, err, from, to)
 }
@@ -93,8 +104,11 @@ func guardProjectRoots(items []Project, err error, from, to string) error {
 		return err
 	}
 	for _, p := range items {
+		if p.Status == "archived" && (Within(from, p.Root) || to != "" && Within(to, p.Root)) {
+			return ErrManagedPath
+		}
 		if Within(p.Root, from) || to != "" && Within(p.Root, to) {
-			return fmt.Errorf("project %s requires its reviewed lifecycle or relocation operation; an ordinary folder move/removal cannot change its registered root", p.Slug)
+			return fmt.Errorf("project %s requires a reviewed location change for its registered root", p.Slug)
 		}
 	}
 	return nil

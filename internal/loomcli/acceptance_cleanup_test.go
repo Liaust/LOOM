@@ -65,7 +65,7 @@ func TestSupportAcceptanceCleanupCommandJSONDryRun(t *testing.T) {
 	if err := os.MkdirAll(fixture, 0o755); err != nil {
 		t.Fatalf("mkdir fixture: %v", err)
 	}
-	stdout, stderr, err := executeRootCommand("--json", "support", "acceptance", "cleanup", "--root", root)
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newSupportCommand), "--json", "support", "acceptance", "cleanup", "--root", root)
 	if err != nil {
 		t.Fatalf("support acceptance cleanup returned error: %v stderr=%s", err, stderr)
 	}

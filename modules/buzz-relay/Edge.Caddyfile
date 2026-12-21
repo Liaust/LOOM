@@ -1,0 +1,38 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+	servers {
+		protocols h1 h2
+		strict_sni_host on
+	}
+}
+
+https://{$LOOM_BUZZ_HOST}:9443 {
+	bind {$LOOM_BUZZ_MAIN}
+	tls {$CREDENTIALS_DIRECTORY}/chain.pem {$CREDENTIALS_DIRECTORY}/key.pem
+
+	@outside not remote_ip {$LOOM_BUZZ_MAC} {$LOOM_BUZZ_PHONE}
+	@read {
+		method GET
+		path / /api/join-policy
+	}
+	@write {
+		method POST
+		path /query /events
+	}
+	route {
+		respond @outside 403
+		handle @read {
+			reverse_proxy unix//run/loom-buzz-upstream.sock {
+				header_up Host {$LOOM_BUZZ_HOST}
+			}
+		}
+		handle @write {
+			reverse_proxy unix//run/loom-buzz-upstream.sock {
+				header_up Host {$LOOM_BUZZ_HOST}
+			}
+		}
+		respond 404
+	}
+}

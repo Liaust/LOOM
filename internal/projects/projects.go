@@ -11,7 +11,6 @@ import (
 	"unicode"
 
 	"loom.local/loom/internal/boxregistry"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/requestctx"
 )
@@ -254,23 +253,6 @@ func (s Service) UpdateProjectArchiveState(ctx context.Context, req requestctx.C
 	`, project.ProjectScopeID); err != nil {
 		return Project{}, err
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeProjectArchived,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    updated.ProjectScopeID,
-		TargetKind: "project",
-		TargetID:   updated.ProjectID,
-		Status:     "archived",
-		Result:     "ok",
-		Payload: map[string]any{
-			"project_id":    updated.ProjectID,
-			"project_slug":  updated.Slug,
-			"archive_state": json.RawMessage(state),
-		},
-	}); err != nil {
-		return Project{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return Project{}, err
 	}
@@ -366,7 +348,7 @@ func createProjectTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, in
 			return CreateResult{}, fmt.Errorf("resolve home node: %w", err)
 		}
 	}
-	scope, scopeCreated, err := ensureProjectScopeTx(ctx, tx, req, input.Slug, input.Name, homeNodeID)
+	scope, _, err := ensureProjectScopeTx(ctx, tx, req, input.Slug, input.Name, homeNodeID)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -395,36 +377,7 @@ func createProjectTx(ctx context.Context, tx *sql.Tx, req requestctx.Context, in
 	project.DefaultPolicyRef = &policyID
 	project.DefaultWorkspaceViewID = &workspaceViewID
 
-	eventSource := strings.TrimSpace(options.EventSource)
-	if eventSource == "" {
-		eventSource = "project.create"
-	}
-	eventIDs := []string{}
-	if scopeCreated {
-		event, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType: events.TypeScopeCreated, EventLevel: "audit", Request: req,
-			ScopeID: scope.ScopeID, TargetKind: "scope", TargetID: scope.ScopeID,
-			Status: "created", Result: "ok", VisibilityClass: "internal",
-			Payload: map[string]any{"scope_type": scope.ScopeType, "scope_key": scope.ScopeKey, "slug": scope.Slug, "source": eventSource},
-		})
-		if err != nil {
-			return CreateResult{}, err
-		}
-		eventIDs = append(eventIDs, event.EventID)
-	}
-	for _, eventInput := range []events.AppendInput{
-		{EventType: events.TypeProjectCreated, EventLevel: "audit", Request: req, ScopeID: scope.ScopeID, TargetKind: "project", TargetID: projectID, Status: "created", Result: "ok", Payload: map[string]any{"project_id": projectID, "slug": input.Slug, "scope_id": scope.ScopeID, "scope_key": scope.ScopeKey}, VisibilityClass: "internal"},
-		{EventType: events.TypeProjectPolicyCreated, EventLevel: "audit", Request: req, ScopeID: scope.ScopeID, TargetKind: "project_policy_profile", TargetID: policyID, Status: "created", Result: "ok", Payload: map[string]any{"project_id": projectID, "project_policy_profile_id": policyID, "visibility": "private"}, VisibilityClass: "internal"},
-		{EventType: events.TypeProjectMemberAdded, EventLevel: "audit", Request: req, ScopeID: scope.ScopeID, TargetKind: "project_membership", TargetID: membershipID, Status: "created", Result: "ok", Payload: map[string]any{"project_id": projectID, "project_membership_id": membershipID, "actor_id": req.ActorID, "role": "owner"}, VisibilityClass: "internal"},
-		{EventType: events.TypeProjectWorkspaceViewCreated, EventLevel: "audit", Request: req, ScopeID: scope.ScopeID, TargetKind: "workspace_view", TargetID: workspaceViewID, Status: "created", Result: "ok", Payload: map[string]any{"project_id": projectID, "workspace_view_id": workspaceViewID, "view_kind": "metadata_only"}, VisibilityClass: "internal"},
-	} {
-		event, err := events.AppendTx(ctx, tx, eventInput)
-		if err != nil {
-			return CreateResult{}, err
-		}
-		eventIDs = append(eventIDs, event.EventID)
-	}
-	return CreateResult{Project: ProjectDetail{Project: project}, Created: true, EventIDs: eventIDs}, nil
+	return CreateResult{Project: ProjectDetail{Project: project}, Created: true}, nil
 }
 
 func getProjectByIDOrSlugTx(ctx context.Context, tx *sql.Tx, projectID, slug string, forUpdate bool) (Project, error) {

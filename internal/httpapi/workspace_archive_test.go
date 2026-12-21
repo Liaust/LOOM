@@ -34,11 +34,9 @@ func TestWorkspaceArchiveTypedRoutesUseExactCapabilities(t *testing.T) {
 		name, method, path, capability string
 		body                           any
 	}{
-		{"plan", http.MethodPost, "/v1/storage/workspace-archive/plan", capabilities.WorkspaceArchivePlanCapability, storagearchive.WorkspaceArchivePlanRequest{Kind: storagearchive.WorkspaceKindTopic, ObjectID: "topic_object", Slug: "topic-one", Reason: "archive"}},
 		{"apply", http.MethodPost, "/v1/storage/workspace-archive/apply", capabilities.WorkspaceArchiveApplyCapability, storagearchive.WorkspaceMoveApplyRequest{Plan: archiveReview, PlanDigest: workspaceHTTPDigest, Confirm: true}},
 		{"inspect", http.MethodGet, "/v1/storage/workspace-archive/inspect?operation_id=" + workspaceHTTPOperation, capabilities.WorkspaceArchiveInspectCapability, nil},
 		{"recover", http.MethodPost, "/v1/storage/workspace-archive/recover", capabilities.WorkspaceArchiveRecoverCapability, storagearchive.WorkspaceMoveRecoverRequest{OperationID: workspaceHTTPOperation, PlanDigest: workspaceHTTPDigest, Confirm: true}},
-		{"restore-plan", http.MethodPost, "/v1/storage/workspace-archive/restore-plan", capabilities.WorkspaceArchiveRestorePlanCapability, storagearchive.WorkspaceRestorePlanRequest{ArchiveOperationID: workspaceHTTPArchive, Reason: "restore"}},
 		{"restore-apply", http.MethodPost, "/v1/storage/workspace-archive/restore-apply", capabilities.WorkspaceArchiveRestoreApplyCapability, storagearchive.WorkspaceMoveApplyRequest{Plan: restoreReview, PlanDigest: workspaceHTTPDigest, Confirm: true}},
 	}
 	for _, test := range tests {
@@ -59,8 +57,8 @@ func TestWorkspaceArchiveTypedRoutesUseExactCapabilities(t *testing.T) {
 			}
 		})
 	}
-	if service.archivePlanActor != workspaceHTTPActorID || service.restorePlanActor != workspaceHTTPActorID {
-		t.Fatalf("plan actors archive=%q restore=%q", service.archivePlanActor, service.restorePlanActor)
+	if service.reviewCalls != 2 || service.recoverCalls != 1 {
+		t.Fatalf("expected two receipt reads and one deliberate recovery: %+v", service)
 	}
 }
 
@@ -76,8 +74,8 @@ func TestPolicyWorkspaceArchiveAuthorizerBindsAuthenticatedContextAndNoRawFilesy
 	if err := authorizer.Authorize(context.Background(), req, capability); err != nil {
 		t.Fatal(err)
 	}
-	if stub.input.Operation != "capability:"+capability || !strings.Contains(string(stub.input.Metadata), `"filesystem_authority":"none"`) {
-		t.Fatalf("policy input=%#v", stub.input)
+	if stub.address != capability {
+		t.Fatalf("policy address=%q", stub.address)
 	}
 	stub.explanation.Context.ActorID = "actor_substituted"
 	if err := authorizer.Authorize(context.Background(), req, capability); err == nil || !strings.Contains(err.Error(), "does not match authenticated request") {
@@ -101,7 +99,7 @@ func TestPolicyWorkspaceArchiveAuthorizerBindsAuthenticatedContextAndNoRawFilesy
 	}
 }
 
-func TestWorkspaceArchiveMutationsRequireConfirmationDigestAndActorBinding(t *testing.T) {
+func TestWorkspaceArchiveReplayRequiresConfirmationDigestAndActorBinding(t *testing.T) {
 	tests := []struct {
 		name string
 		body storagearchive.WorkspaceMoveApplyRequest
@@ -124,20 +122,49 @@ func TestWorkspaceArchiveMutationsRequireConfirmationDigestAndActorBinding(t *te
 			payload, _ := json.Marshal(test.body)
 			recorder := httptest.NewRecorder()
 			server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/storage/workspace-archive/apply", bytes.NewReader(payload)))
-			if recorder.Code != http.StatusBadRequest || service.replanCalls != 0 || service.applyCalls != 0 {
-				t.Fatalf("status=%d replan=%d apply=%d body=%s", recorder.Code, service.replanCalls, service.applyCalls, recorder.Body.String())
+			if recorder.Code != http.StatusBadRequest || service.reviewCalls != 0 || service.recoverCalls != 0 {
+				t.Fatalf("status=%d review=%d recover=%d body=%s", recorder.Code, service.reviewCalls, service.recoverCalls, recorder.Body.String())
 			}
 		})
 	}
 }
 
-func TestWorkspaceArchivePlanRejectsArbitraryRootFields(t *testing.T) {
-	service := &workspaceArchiveHTTPServiceFake{}
+func TestWorkspaceArchivePlanningIsRetiredBeforeOwnerLookup(t *testing.T) {
+	authorizer := &workspaceArchiveAuthorizerFake{}
+	server := workspaceArchiveTestServer(nil, authorizer).Handler()
+	for _, action := range []string{"plan", "restore-plan"} {
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/storage/workspace-archive/"+action, strings.NewReader("{}")))
+		if recorder.Code != http.StatusGone || !strings.Contains(recorder.Body.String(), "workspace_archive.retired") || authorizer.last() != "" {
+			t.Fatalf("%s status=%d body=%s", action, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
+func TestWorkspaceArchiveReplayWithoutAnIntentReturnsGone(t *testing.T) {
+	service := &workspaceArchiveHTTPServiceFake{reviewError: storagearchive.ErrWorkspaceArchiveNotCommitted}
 	server := workspaceArchiveTestServer(service, &workspaceArchiveAuthorizerFake{}).Handler()
-	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/storage/workspace-archive/plan", strings.NewReader(`{"kind":"topic","object_id":"topic_object","slug":"topic-one","reason":"archive","box_root":"/tmp/other"}`)))
-	if recorder.Code != http.StatusBadRequest || service.archivePlanActor != "" {
-		t.Fatalf("status=%d service_actor=%q body=%s", recorder.Code, service.archivePlanActor, recorder.Body.String())
+	for _, entry := range []struct {
+		action string
+		kind   storagearchive.WorkspaceOperationKind
+	}{
+		{"apply", storagearchive.WorkspaceOperationArchive},
+		{"restore-apply", storagearchive.WorkspaceOperationRestore},
+	} {
+		body, err := json.Marshal(storagearchive.WorkspaceMoveApplyRequest{
+			Plan: workspaceArchiveHTTPReview(entry.kind), PlanDigest: workspaceHTTPDigest, Confirm: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/storage/workspace-archive/"+entry.action, bytes.NewReader(body)))
+		if recorder.Code != http.StatusGone || !strings.Contains(recorder.Body.String(), "workspace_archive.retired") {
+			t.Fatalf("%s status=%d body=%s", entry.action, recorder.Code, recorder.Body.String())
+		}
+	}
+	if service.reviewCalls != 2 || service.recoverCalls != 0 {
+		t.Fatalf("compatibility retry crossed into recovery: %+v", service)
 	}
 }
 
@@ -165,44 +192,33 @@ func TestWorkspaceArchiveAuthorizationAndRecoverBindingFailClosed(t *testing.T) 
 }
 
 type workspaceArchiveHTTPServiceFake struct {
-	archivePlanActor, restorePlanActor string
-	replanCalls, applyCalls            int
-	inspectCalls, recoverCalls         int
+	inspectActorID             string
+	reviewError                error
+	reviewCalls                int
+	inspectCalls, recoverCalls int
 }
 
 type workspaceArchivePolicyStub struct {
 	explanation policy.PolicyExplanation
-	input       policy.DecisionInput
+	address     string
 }
 
-func (stub *workspaceArchivePolicyStub) Explain(_ context.Context, _ requestctx.Context, input policy.DecisionInput) (policy.PolicyExplanation, error) {
-	stub.input = input
+func (stub *workspaceArchivePolicyStub) ExplainWorkspaceArchive(_ context.Context, _ requestctx.Context, address string) (policy.PolicyExplanation, error) {
+	stub.address = address
 	return stub.explanation, nil
 }
 
-func (f *workspaceArchiveHTTPServiceFake) ReviewArchivePlan(_ context.Context, input storagearchive.WorkspaceArchivePlanInput) (storagearchive.WorkspaceMovePlanReview, error) {
-	f.archivePlanActor = input.ActorID
-	return workspaceArchiveHTTPReview(storagearchive.WorkspaceOperationArchive), nil
-}
-func (f *workspaceArchiveHTTPServiceFake) ReviewRestorePlan(_ context.Context, input storagearchive.WorkspaceRestorePlanInput) (storagearchive.WorkspaceMovePlanReview, error) {
-	f.restorePlanActor = input.ActorID
-	return workspaceArchiveHTTPReview(storagearchive.WorkspaceOperationRestore), nil
-}
-func (f *workspaceArchiveHTTPServiceFake) ReplanReviewed(_ context.Context, review storagearchive.WorkspaceMovePlanReview) (storagearchive.WorkspaceArchivePlan, error) {
-	f.replanCalls++
-	return storagearchive.WorkspaceArchivePlan{OperationKind: review.OperationKind, PlanDigest: review.PlanDigest}, nil
-}
-func (f *workspaceArchiveHTTPServiceFake) ApplyArchive(context.Context, storagearchive.WorkspaceArchivePlan, string) (storagearchive.WorkspaceArchiveInspection, error) {
-	f.applyCalls++
-	return workspaceArchiveHTTPInspection(storagearchive.WorkspaceOperationArchive), nil
-}
-func (f *workspaceArchiveHTTPServiceFake) ApplyRestore(context.Context, storagearchive.WorkspaceArchivePlan, string) (storagearchive.WorkspaceArchiveInspection, error) {
-	f.applyCalls++
-	return workspaceArchiveHTTPInspection(storagearchive.WorkspaceOperationRestore), nil
+func (f *workspaceArchiveHTTPServiceFake) InspectReviewedOperation(_ context.Context, review storagearchive.WorkspaceMovePlanReview) (storagearchive.WorkspaceArchiveInspection, error) {
+	f.reviewCalls++
+	return workspaceArchiveHTTPInspection(review.OperationKind), f.reviewError
 }
 func (f *workspaceArchiveHTTPServiceFake) InspectOperation(context.Context, string) (storagearchive.WorkspaceArchiveInspection, error) {
 	f.inspectCalls++
-	return workspaceArchiveHTTPInspection(storagearchive.WorkspaceOperationArchive), nil
+	inspection := workspaceArchiveHTTPInspection(storagearchive.WorkspaceOperationArchive)
+	if f.inspectActorID != "" {
+		inspection.Operation.ActorID = f.inspectActorID
+	}
+	return inspection, nil
 }
 func (f *workspaceArchiveHTTPServiceFake) RecoverOperation(context.Context, string) (storagearchive.WorkspaceArchiveInspection, error) {
 	f.recoverCalls++

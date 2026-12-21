@@ -18,10 +18,8 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
-LOCK = json.loads((REPO / 'nix/locks/mac-computer-use.json').read_text())
-if not os.environ.get('HERMES_NATIVE_ENV'):
-    raise RuntimeError('Set HERMES_NATIVE_ENV to the pinned Hermes Python environment before running packaging tests')
-ENV = Path(os.environ['HERMES_NATIVE_ENV'])
+LOCK = json.loads((REPO / '.project/features/main-mac-agent-computer-use/dependency_lock.json').read_text())
+ENV = Path(LOCK['hermes']['interpreter']).parent.parent
 HERMES_PACKAGE = REPO / 'nix/packages/hermes-agent.nix'
 BRIDGE_PACKAGE = REPO / 'nix/packages/mac-computer-use-bridge.nix'
 PATCH = REPO / 'nix/patches/hermes-mac-computer-use.patch'
@@ -31,7 +29,7 @@ def patch_program():
     text = HERMES_PACKAGE.read_text()
     program = text.split("<<'PYMACPATCH'\n", 1)[1].split('\nPYMACPATCH', 1)[0]
     for name, value in {
-        '${../locks/mac-computer-use.json}': str(REPO / 'nix/locks/mac-computer-use.json'),
+        '${../../.project/features/main-mac-agent-computer-use/dependency_lock.json}': str(REPO / '.project/features/main-mac-agent-computer-use/dependency_lock.json'),
         '${upstream.hermesVenv}': str(ENV), '${../patches/hermes-mac-computer-use.patch}': str(PATCH),
         '${patchTool}/bin/patch': '/usr/bin/patch',
     }.items():

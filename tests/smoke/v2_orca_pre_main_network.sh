@@ -14,7 +14,7 @@ CADDY_TEST_PORT="${CADDY_TEST_PORT:-17669}"
 MAC_WG_IP="${MAC_WG_IP:-10.44.0.5}"
 VPS_WG_IP="${VPS_WG_IP:-10.44.0.1}"
 IPHONE_WG_IP="${IPHONE_WG_IP:-10.44.0.6}"
-VPS_PUBLIC_ENDPOINT="${VPS_PUBLIC_ENDPOINT:-192.0.2.1:51820}"
+VPS_PUBLIC_ENDPOINT="${VPS_PUBLIC_ENDPOINT:-192.0.2.2:51820}"
 VPS_HOST="${VPS_HOST:-loom-vps}"
 MOBILE_ASSISTED="${ORCA_ENABLE_TEMP_IPHONE_PEER:-0}"
 PREFLIGHT_ONLY="${ORCA_NETWORK_PREFLIGHT_ONLY:-0}"
@@ -160,7 +160,7 @@ check_default_host_stopped() {
   runtime_state="$(jq -r '.result.runtime.state // "unknown"' <<<"$default_status")"
   graph_state="$(jq -r '.result.graph.state // "unknown"' <<<"$default_status")"
   if [[ "$runtime_state" != "not_running" || "$graph_state" != "not_running" ]]; then
-    fail "the operator must finish/park active Orca work, quit the normal Orca host, and rerun; observed runtime=$runtime_state graph=$graph_state"
+    fail "Operator must finish/park active Orca work, quit the normal Orca host, and rerun; observed runtime=$runtime_state graph=$graph_state"
   fi
   printf 'default_orca_host=stopped\n'
 }

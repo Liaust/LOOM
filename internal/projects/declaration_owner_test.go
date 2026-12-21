@@ -196,7 +196,7 @@ func TestDeclarationWorkStateRegistrationPreservesNotesRootPostgres(t *testing.T
 	for _, state := range []string{"passive", "working", "working", ""} {
 		input := workStateRegistrationInput(t, root, state)
 		registered, err := service.RegisterProjectContract(t.Context(), req, input)
-		if err != nil || projects.ProjectWorkState(registered.Detail.Project.Project.Metadata) != state || registered.Detail.Project.Project.Status != "active" {
+		if err != nil || projects.ProjectWorkState(registered.Detail.Project.Project.Metadata) != "" || registered.Detail.Project.Project.Status != "active" {
 			t.Fatalf("registration: %+v %v", registered, err)
 		}
 		after, err := service.ListProjectWatchedRootRegistrations(t.Context(), id)

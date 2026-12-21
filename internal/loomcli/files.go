@@ -17,7 +17,9 @@ import (
 )
 
 func newFilesCommand(opts *options) *cobra.Command {
-	command := &cobra.Command{Use: "files", Short: "Browse actual files without indexing or Notes enrollment"}
+	command := &cobra.Command{Use: "files", Short: "Find originals and explain path treatment", Example: "  loom files find report.md\n  loom files explain docs/notes.md\n  loom files roots --json"}
+	addFileMutations(command, opts)
+	command.AddCommand(newWorkspaceClientsCommand(opts))
 	var applicationProject string
 	var applicationCursor, applicationLimit int
 	applications := &cobra.Command{Use: "application-data", Short: "List approved read-only application content views", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
@@ -47,7 +49,7 @@ func newFilesCommand(opts *options) *cobra.Command {
 	applications.Flags().IntVar(&applicationLimit, "limit", 100, "maximum approved views per page")
 	command.AddCommand(applications)
 	var operation workspaceactions.Input
-	review := &cobra.Command{Use: "review <path>", Short: "Check project lifecycle and managed-path requirements without changing files", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	review := &cobra.Command{Use: "review <path>", Short: "Review exact workspace paths and registered project bindings", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		operation.Path = args[0]
 		cc, err := resolveCommandContext(opts)
 		if err != nil {
@@ -291,25 +293,11 @@ func newFilesCommand(opts *options) *cobra.Command {
 			use = action
 		}
 		child := &cobra.Command{Use: use, Args: args, RunE: func(cmd *cobra.Command, args []string) error {
-			cc, e := resolveCommandContext(opts)
-			if e != nil {
-				return renderFileCommandError(cmd, opts, opts.correlationID, e)
-			}
 			id := ""
 			if len(args) > 0 {
 				id = args[0]
 			}
-			ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
-			defer cancel()
-			result, e := cc.Client.FileMetadataRefresh(ctx, cc.CorrelationID, action, root, relative, id)
-			if e != nil {
-				return renderFileCommandError(cmd, opts, cc.CorrelationID, e)
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(result.Data)
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%s\nState: %s\nScope: %s/%s\nCounts: %v\n%s\n", result.Data.ID, result.Data.State, result.Data.Root, result.Data.Path, result.Data.Counts, result.Data.Qualification)
-			return nil
+			return runFileMetadataCommand(cmd, opts, action, root, relative, id, true)
 		}}
 		child.Flags().StringVar(&root, "root", "box", "current Box root")
 		if action == "start" {
@@ -317,10 +305,32 @@ func newFilesCommand(opts *options) *cobra.Command {
 		}
 		metadata.AddCommand(child)
 	}
-	command.AddCommand(roots, list, stat, explain, read, metadata)
+	command.AddCommand(roots, list, stat, explain, read, metadata, newFilesFindCommand(opts))
+	hideCLIChildren(command, "roots", "find", "explain", "application-data")
 	return command
 }
 
 func renderFileCommandError(cmd *cobra.Command, opts *options, correlationID string, err error) error {
 	return renderError(cmd, opts, correlation.Normalize(correlationID), err)
+}
+
+func runFileMetadataCommand(cmd *cobra.Command, opts *options, action, root, relative, id string, legacy bool) error {
+	cc, e := resolveCommandContext(opts)
+	if e != nil {
+		return renderFileCommandError(cmd, opts, opts.correlationID, e)
+	}
+	ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
+	defer cancel()
+	result, e := cc.Client.FileMetadataRefresh(ctx, cc.CorrelationID, action, root, relative, id)
+	if e != nil {
+		return renderFileCommandError(cmd, opts, cc.CorrelationID, e)
+	}
+	if opts.jsonOutput {
+		if legacy {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(result.Data)
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "%s\nState: %s\nScope: %s/%s\nCounts: %v\n%s\n", result.Data.ID, result.Data.State, result.Data.Root, result.Data.Path, result.Data.Counts, result.Data.Qualification)
+	return nil
 }

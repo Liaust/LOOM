@@ -21,6 +21,9 @@ func newCompletionCommand(opts *options) *cobra.Command {
 			if _, err := resolveOutputMode(opts); err != nil {
 				return renderError(cmd, opts, "", err)
 			}
+			if opts.jsonOutput {
+				return &cliUsageError{fmt.Errorf("shell completion is a script; omit --json")}
+			}
 			root := cmd.Root()
 			switch args[0] {
 			case "bash":

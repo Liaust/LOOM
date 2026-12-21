@@ -50,7 +50,7 @@ type desktopMutation struct {
 // A request's immutable file root overrides a discovery default, but not an
 // explicit Box selection. Validate before observing either live files or history.
 func (s Server) desktopRootContext(ctx context.Context, ref string) (context.Context, workspacefiles.Root, error) {
-	if !boxregistry.IsBoxRef(ref) {
+	if !boxregistry.IsBoxRef(ref) && ref != "storage" {
 		return ctx, workspacefiles.Root{}, notesworkspace.ErrUnsafePath
 	}
 	if s.services.Files == nil {
@@ -65,6 +65,24 @@ func (s Server) desktopRootContext(ctx context.Context, ref string) (context.Con
 	}
 	if root.SourcePath == "" {
 		return ctx, root, workspacefiles.ErrUnknownRoot
+	}
+	if ref == "storage" {
+		if selected, scoped := boxregistry.FromContext(ctx); !root.IsStorageRoot() || scoped && !selected.Contains(root.BoxID) {
+			return ctx, root, fs.ErrPermission
+		}
+		// Native folder moves persist their owner from the selected context.
+		// Storage has an owning Box even when the caller supplied no selector.
+		if s.services.Boxes != nil {
+			owner, err := s.services.Boxes.Select(boxregistry.Selection{BoxIDs: []string{root.BoxID}}, "")
+			if err != nil {
+				return ctx, root, err
+			}
+			ctx = boxregistry.WithSelection(ctx, owner)
+		}
+		if _, err := s.services.Files.Stat(ctx, ref, "."); err != nil {
+			return ctx, root, err
+		}
+		return ctx, root, nil
 	}
 	if !root.IsWritableBox() {
 		return ctx, root, notesworkspace.ErrUnsafePath
@@ -102,13 +120,28 @@ func (s Server) desktopRequestRootContext(ctx context.Context, r *http.Request, 
 }
 
 func (s Server) desktopFilesystemSource(ctx context.Context, ref, path string) (context.Context, notesworkspace.Source, string, error) {
+	return s.desktopFilesystemIntentSource(ctx, ref, path, false)
+}
+
+func (s Server) desktopFilesystemIntentSource(ctx context.Context, ref, path string, preserveMissingParent bool) (context.Context, notesworkspace.Source, string, error) {
 	ctx, root, err := s.desktopRootContext(ctx, ref)
 	if err != nil {
 		return ctx, notesworkspace.Source{}, "", err
 	}
 	absolute, err := s.services.Files.WritableTarget(ctx, ref, path)
+	if preserveMissingParent && errors.Is(err, fs.ErrNotExist) {
+		// Exact edits may still be journaled after a parent was moved outside
+		// Loom. The source owner checks the saved base and never recreates a
+		// missing parent for a previously present file.
+		absolute, err = s.services.Files.RetainedTarget(ref, path)
+	}
 	if err != nil {
 		return ctx, notesworkspace.Source{}, "", err
+	}
+	if ref == "storage" {
+		if err := s.checkStorageContent(ctx, absolute); err != nil {
+			return ctx, notesworkspace.Source{}, "", err
+		}
 	}
 	physical, err := s.services.Files.MutationSource(ctx, root.SourcePath, "")
 	if err != nil {
@@ -124,16 +157,33 @@ func (s Server) desktopFilesystemSource(ctx context.Context, ref, path string) (
 // Company scopes are new filesystem-bound scopes. Their generation includes the
 // immutable root ref; replay needs the root, never a former file parent.
 func (s Server) desktopReceiptSourceMatches(ctx context.Context, ref, source, collection, generation string) bool {
+	if ref == "storage" {
+		physical, err := s.services.Files.ReceiptSource(ctx, ref, source, collection)
+		return err == nil && physical.Generation == generation
+	}
 	if ref == "box" {
-		return true // Retain historical Personal Notes generations.
+		if !strings.HasPrefix(generation, "filesystem:") {
+			return true // Retain historical Personal Notes generations.
+		}
+		for _, root := range s.services.Files.Roots {
+			if root.Ref == ref && root.SourcePath == source {
+				physical, err := s.services.Files.MutationSource(ctx, source, collection)
+				return err == nil && physical.Generation == generation
+			}
+		}
+		return false
 	}
 	physical, err := s.services.Files.MutationSource(ctx, source, collection)
 	return err == nil && physical.Generation == generation
 }
 
 func (s Server) desktopSource(ctx context.Context, root, path string) (notesworkspace.Service, string, string, error) {
+	return s.desktopIntentSource(ctx, root, path, false)
+}
+
+func (s Server) desktopIntentSource(ctx context.Context, root, path string, preserveMissingParent bool) (notesworkspace.Service, string, string, error) {
 	var empty notesworkspace.Service
-	ctx, physical, relative, err := s.desktopFilesystemSource(ctx, root, path)
+	ctx, physical, relative, err := s.desktopFilesystemIntentSource(ctx, root, path, preserveMissingParent)
 	if err != nil {
 		return empty, "", "", err
 	}
@@ -184,7 +234,7 @@ func noteSnapshot(root, path string, read notesworkspace.ReadResult) desktopNote
 
 func (s Server) handleFileNote(w http.ResponseWriter, r *http.Request) {
 	cid, _ := requestMeta(r)
-	if trusted, _ := r.Context().Value(localFileTransportKey{}).(bool); !trusted {
+	if !originalFileTransport(r) {
 		s.writeError(w, cid, 403, "files.local_transport_required", "files", "notes", "Notes operations require the existing operator Unix socket.", nil)
 		return
 	}
@@ -212,7 +262,8 @@ func (s Server) handleFileNote(w http.ResponseWriter, r *http.Request) {
 			s.writeDesktopNoteError(w, cid, err)
 			return
 		}
-		if read.Base.Exists && r.URL.Query().Get("directory") != "true" {
+		_, mobile := workspacePrincipal(ctx)
+		if read.Base.Exists && r.URL.Query().Get("directory") != "true" && !mobile {
 			s.observeWorkspaceLinks(ctx, root, path)
 		}
 		response.WriteJSON(w, 200, response.Success(cid, noteSnapshot(root, path, read)))
@@ -273,7 +324,17 @@ func (s Server) handleFileNote(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if input.Root == "storage" && input.Kind == "delete" {
+		s.writeFileError(w, cid, fs.ErrPermission)
+		return
+	}
 	owner, collection, relative, err := s.desktopSource(ctx, input.Root, input.Path)
+	if errors.Is(err, fs.ErrNotExist) && s.services.DB != nil && input.Kind == "edit" && !input.Directory && strings.HasPrefix(input.Generation, "filesystem:") {
+		base, baseErr := (notesworkspace.SQLStore{DB: s.services.DB}).Base(ctx, input.BaseID)
+		if baseErr == nil && base.Exists && base.FileID == input.FileID && base.Generation == input.Generation {
+			owner, collection, relative, err = s.desktopIntentSource(ctx, input.Root, input.Path, true)
+		}
+	}
 	if err != nil {
 		s.writeDesktopNoteError(w, cid, err)
 		return
@@ -338,7 +399,8 @@ func desktopReceiptMatches(input desktopMutation, op notesworkspace.Operation, s
 	if input.BoxID != "" && request.BoxID != "" && input.BoxID != request.BoxID {
 		return false
 	}
-	if source == "" || !filepath.IsAbs(source) || filepath.Clean(source) != source || !boxregistry.IsBoxRef(input.Root) ||
+	storageReceipt := input.Root == "storage" && strings.HasPrefix(request.Generation, "filesystem:")
+	if source == "" || !filepath.IsAbs(source) || filepath.Clean(source) != source || (!boxregistry.IsBoxRef(input.Root) && !storageReceipt) ||
 		absolute != filepath.Join(source, op.File.RelativePath) ||
 		input.Directory != (op.File.EntryKind == "directory") || len(request.DirectoryTargets) != 0 {
 		return false
@@ -359,7 +421,8 @@ func (s Server) writeDesktopReceipt(ctx context.Context, w http.ResponseWriter, 
 	if op.Request.BoxID != "" {
 		result["box_id"] = op.Request.BoxID
 	}
-	if op.State == notesworkspace.Accepted && s.services.DB != nil && s.services.Files != nil {
+	_, mobile := workspacePrincipal(ctx)
+	if op.State == notesworkspace.Accepted && s.services.DB != nil && s.services.Files != nil && !mobile {
 		graph := s.workspaceLinks()
 		switch input.Kind {
 		case "delete":
@@ -411,6 +474,10 @@ func (s Server) writeDesktopNoteError(w http.ResponseWriter, cid string, err err
 		return
 	}
 	switch {
+	case errors.Is(err, workspacefiles.ErrInvalidPath):
+		s.writeError(w, cid, 422, "files.note_invalid_operation", "files", "notes", "This path is invalid or reserved. Choose another location. Your local draft is preserved.", nil)
+	case errors.Is(err, notesworkspace.ErrInvalidOperation):
+		s.writeError(w, cid, 422, "files.note_invalid_operation", "files", "notes", "This request cannot be applied: "+err.Error()+". Keep the saved request and local files; review the destination rather than retrying unchanged.", nil)
 	case errors.Is(err, boxregistry.ErrUnknown), errors.Is(err, workspacefiles.ErrUnknownRoot):
 		s.writeError(w, cid, 404, "files.box_not_found", "files", "notes", "The requested Box root is not registered.", nil)
 	case errors.Is(err, boxregistry.ErrUnavailable):

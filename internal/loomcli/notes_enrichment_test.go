@@ -24,7 +24,7 @@ func TestNotesEnrichmentPartialFailureOwnsOneJSONReceipt(t *testing.T) {
 		response.WriteJSON(w, http.StatusOK, response.Success("apply", knowledge.EnrichmentReceipt{Failed: 1, Results: []knowledge.EnrichmentResult{{Binding: binding, Error: "stale preview"}}}))
 	})
 	defer stop()
-	out, _, err := executeRootCommand("--json", "--socket", socket, "notes", "enrich", "--preview-file", file, "--yes")
+	out, _, err := executeOwnerCommand(ownerTestRoot(newNotesCommand), "--json", "--socket", socket, "notes", "enrich", "--preview-file", file, "--yes")
 	var owned interface{ cliOutputOwned() }
 	if err == nil || !errors.As(err, &owned) || !json.Valid([]byte(out)) || !strings.Contains(out, "stale preview") {
 		t.Fatalf("partial receipt lost ownership: %s %v", out, err)
@@ -42,7 +42,7 @@ func TestNotesEnrichmentPreviewDoesNotApply(t *testing.T) {
 		response.WriteJSON(w, http.StatusOK, response.Success("preview", knowledge.EnrichmentPreview{Inventory: "admitted database entries only"}))
 	})
 	defer stop()
-	out, _, err := executeRootCommand("--json", "--socket", socket, "notes", "enrich", "/remote/folder", "--folder", "--recursive", "--embeddings")
+	out, _, err := executeOwnerCommand(ownerTestRoot(newNotesCommand), "--json", "--socket", socket, "notes", "enrich", "/remote/folder", "--folder", "--recursive", "--embeddings")
 	if err != nil || calls != 1 || !strings.Contains(out, "admitted database entries") {
 		t.Fatalf("preview %s %v calls=%d", out, err, calls)
 	}
@@ -60,7 +60,7 @@ func TestNotesEnrichmentPreviewNamesRetainedOutputs(t *testing.T) {
 		response.WriteJSON(w, http.StatusOK, response.Success("preview", preview))
 	})
 	defer stop()
-	out, _, err := executeRootCommand("--socket", socket, "notes", "enrich", "object", "--embeddings")
+	out, _, err := executeOwnerCommand(ownerTestRoot(newNotesCommand), "--socket", socket, "notes", "enrich", "object", "--embeddings")
 	if err != nil || !strings.Contains(out, "retained outputs (not rerun): OCR=true") || !strings.Contains(out, "existing_run from run (completed)") || !strings.Contains(out, enrichmentReplayPlanNotice) || strings.Contains(out, "eligible after") {
 		t.Fatalf("misleading preview: %s %v", out, err)
 	}
@@ -92,7 +92,7 @@ func TestNotesEnrichmentCompactPreviewPreservesSavedApplyAndDetails(t *testing.T
 		response.WriteJSON(w, http.StatusOK, response.Success("apply", knowledge.EnrichmentReceipt{Results: []knowledge.EnrichmentResult{{Binding: binding, Run: &knowledge.PipelineRun{KnowledgePipelineRunID: "same-run", Status: "complete"}}}}))
 	})
 	defer stop()
-	compact, _, err := executeRootCommand("--json", "--socket", socket, "notes", "enrich", "object", "--embeddings")
+	compact, _, err := executeOwnerCommand(ownerTestRoot(newNotesCommand), "--json", "--socket", socket, "notes", "enrich", "object", "--embeddings")
 	if err != nil || strings.Contains(compact, "large-stage-detail") || !strings.Contains(compact, "--details") || !strings.Contains(compact, enrichmentReplayPlanNotice) {
 		t.Fatalf("verbose/default preview: %s %v", compact, err)
 	}
@@ -102,7 +102,7 @@ func TestNotesEnrichmentCompactPreviewPreservesSavedApplyAndDetails(t *testing.T
 	if err := decoder.Decode(&saved); err != nil || saved.Entries[0].Binding != binding || !saved.Entries[0].EffectivePlan.Enrichment.Retained.OCR || saved.Entries[0].Reuse.SourceRunID != "same-run" {
 		t.Fatalf("compact output is not an exact reusable selection: %+v %v", saved, err)
 	}
-	full, _, err := executeRootCommand("--json", "--socket", socket, "notes", "enrich", "object", "--embeddings", "--details")
+	full, _, err := executeOwnerCommand(ownerTestRoot(newNotesCommand), "--json", "--socket", socket, "notes", "enrich", "object", "--embeddings", "--details")
 	if err != nil || !strings.Contains(full, "large-stage-detail") || len(compact)*2 >= len(full) {
 		t.Fatalf("full preview lost or compact projection ineffective: compact=%d full=%d %v", len(compact), len(full), err)
 	}
@@ -110,7 +110,7 @@ func TestNotesEnrichmentCompactPreviewPreservesSavedApplyAndDetails(t *testing.T
 	if err := os.WriteFile(file, []byte(compact), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = executeRootCommand("--json", "--socket", socket, "notes", "enrich", "--preview-file", file, "--yes")
+	_, _, err = executeOwnerCommand(ownerTestRoot(newNotesCommand), "--json", "--socket", socket, "notes", "enrich", "--preview-file", file, "--yes")
 	if err != nil || gets != 2 || posts != 1 || len(preview.Entries[0].EffectivePlan.Stages) != 1 {
 		t.Fatalf("saved apply reselected or mutated original plan: gets=%d posts=%d err=%v", gets, posts, err)
 	}
@@ -142,7 +142,7 @@ func TestNotesEnrichmentAppliesSavedVersionsWithoutReselection(t *testing.T) {
 		response.WriteJSON(w, http.StatusOK, response.Success("apply", knowledge.EnrichmentReceipt{Results: []knowledge.EnrichmentResult{{Binding: binding, Run: &knowledge.PipelineRun{KnowledgePipelineRunID: "run", Status: "waiting_heavy"}}}}))
 	})
 	defer stop()
-	out, _, err := executeRootCommand("--json", "--socket", socket, "notes", "enrich", "--preview-file", file, "--yes", "--idempotency-key", "saved-preview")
+	out, _, err := executeOwnerCommand(ownerTestRoot(newNotesCommand), "--json", "--socket", socket, "notes", "enrich", "--preview-file", file, "--yes", "--idempotency-key", "saved-preview")
 	if err != nil || calls != 1 || !strings.Contains(out, "waiting_heavy") {
 		t.Fatalf("apply %s %v calls=%d", out, err, calls)
 	}

@@ -1,6 +1,7 @@
 package agentpack
 
 import (
+	"encoding/pem"
 	"fmt"
 	"io/fs"
 	"net"
@@ -18,7 +19,7 @@ var minaSourceFiles = []string{
 	".agents/skills/README.md", "AGENTS.md", "OPERATING-POLICY.md", "SOUL.md", "TOOLING.md", "WORKFLOW.md", "WORKSPACE-MAP.md",
 	"handoffs/HANDOFF-TEMPLATE.md", "investigations/README.md", "protocols/BASECAMP.md", "protocols/CREDENTIALS.md", "protocols/DEVICE-AND-TOOL-ROUTING.md",
 	"protocols/EXTERNAL-MESSAGING.md", "protocols/GITHUB.md", "protocols/HERMES-RUNTIME.md", "protocols/LOOM-ROUTING.md", "protocols/MAC-COMPUTER-USE.md", "protocols/PROJECT-DELEGATION.md",
-	"protocols/PROVENANCE-AND-MEMORY.md", "protocols/PROVENANCE-RECONCILIATION.md", "protocols/README.md", "protocols/SESSION-RETRIEVAL.md",
+	"protocols/README.md", "protocols/SESSION-RETRIEVAL.md",
 	"protocols/SKILL-CREATION-AND-PROMOTION.md", "recovery/README.md", "skills/installed/README.md", "tmp/README.md",
 }
 
@@ -134,16 +135,15 @@ func TestMinaScaffoldCompletePortablePrivateAndExactReplay(t *testing.T) {
 	}
 }
 
-func TestMinaSelectionDoesNotChangeDefaultsOrGrantArchivistVisibility(t *testing.T) {
+func TestMinaSelectionDoesNotChangeDefaults(t *testing.T) {
 	pack := loadRepositoryPack(t)
-	if pack.Manifest.Version != "0.6.4" || pack.Catalogue.Version != "0.6.4" {
+	if pack.Manifest.Version == "" || pack.Catalogue.Version != pack.Manifest.Version {
 		t.Fatal("pack/catalogue version mismatch")
 	}
 	wantSets := map[string][]string{
-		"project":     {"shared_core", "shared_development", "shared_provenance"},
-		"mina":        {"shared_core", "shared_development", "morathustra_operations", "shared_provenance"},
-		"morathustra": {"shared_core", "shared_development", "morathustra_operations", "shared_provenance"},
-		"archivist":   {"shared_provenance"},
+		"project":     {"shared_core", "shared_development"},
+		"mina":        {"shared_core", "shared_development", "morathustra_operations"},
+		"morathustra": {"shared_core", "shared_development", "morathustra_operations"},
 	}
 	if len(pack.Manifest.RecommendedSkillSets) != len(wantSets) {
 		t.Fatal("unexpected recommended set")
@@ -156,7 +156,7 @@ func TestMinaSelectionDoesNotChangeDefaultsOrGrantArchivistVisibility(t *testing
 	if !slices.Contains(pack.Catalogue.Roles, "mina") {
 		t.Fatal("catalogue omits MINA role")
 	}
-	want := []string{"search-loom-knowledge", "search-loom-docs", "manage-loom-projects", "operate-loom-storage", "operate-loom-nodes", "investigate-loom-incidents", "orchestrate-loom-work", "use-proton-pass", "use-loom-provenance"}
+	want := []string{"search-loom-knowledge", "search-loom-docs", "manage-loom-projects", "operate-loom-storage", "operate-loom-nodes", "investigate-loom-incidents", "orchestrate-loom-work", "use-loom-1password", "use-proton-pass"}
 	var selected []string
 	for _, skill := range pack.Catalogue.Skills {
 		if slices.Contains(skill.IntendedRoles, "mina") {
@@ -169,7 +169,7 @@ func TestMinaSelectionDoesNotChangeDefaultsOrGrantArchivistVisibility(t *testing
 	if !reflect.DeepEqual(selected, want) {
 		t.Fatalf("MINA selection widened or duplicated: %v", selected)
 	}
-	if len(pack.Manifest.Skills) != 9 || len(pack.Catalogue.Skills) != 9 {
+	if len(pack.Manifest.Skills) != len(want) || len(pack.Catalogue.Skills) != len(want) {
 		t.Fatal("skills duplicated or added")
 	}
 	plan, err := PlanWorkspace(pack, WorkspaceOptions{Path: filepath.Join(t.TempDir(), "default")})
@@ -221,7 +221,8 @@ func TestMinaRejectsPrivateRuntimeAndDuplicatePersonalitySource(t *testing.T) {
 		"/srv/loom/agents/mina", "/home/synthetic/private", "/Users/synthetic/private", "/etc/fixture",
 		"/var/lib/fixture", "/Volumes/fixture", `C:\Users\fixture`, `\\fixture\share`,
 		"postgresql://synthetic@invalid/db", "sqlite://fixture", "pass://synthetic/item", "LOOM_PROVENANCE_DB_URL",
-		"token=synthetic-not-secret", `{"refresh_token":"synthetic-not-secret"}`, "-----BEGIN PRIVATE KEY-----",
+		"token=synthetic-not-secret", `{"refresh_token":"synthetic-not-secret"}`,
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("synthetic marker")})),
 		"binary\x00fixture", "invalid\xffUTF8", ".loom/state", "checkpoint.json",
 	} {
 		t.Run(fmt.Sprintf("content-%d", i), func(t *testing.T) {

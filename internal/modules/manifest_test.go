@@ -34,6 +34,18 @@ func TestLoadPackageValidatesAndNormalizesManifest(t *testing.T) {
 	}
 }
 
+func TestLoadPackagePreservesRetiredAuthorizationAsManifestData(t *testing.T) {
+	manifest := validManifestJSON("loom.module-fixture", "0.1.0", "usage-documents/status-read.md")
+	manifest = strings.Replace(manifest, `"execution_authorization_level": 1`, `"execution_authorization_level": 9`, 1)
+	loaded, err := LoadPackage(writeTestPackage(t, manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if level := loaded.Manifest.Provides.Capabilities[0].ExecutionAuthorizationLevel; level != 9 {
+		t.Fatalf("historical manifest level = %d, want 9", level)
+	}
+}
+
 func TestLoadPackageRejectsInvalidModuleID(t *testing.T) {
 	root := writeTestPackage(t, validManifestJSON("obsidian", "0.1.0", "usage-documents/status-read.md"))
 

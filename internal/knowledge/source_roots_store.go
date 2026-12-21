@@ -21,6 +21,7 @@ type SourceRootFilter struct {
 	ProjectID         string                `json:"project_id,omitempty"`
 	Status            string                `json:"status,omitempty"`
 	IncludeInactive   bool                  `json:"include_inactive,omitempty"`
+	OmitCounts        bool                  `json:"omit_counts,omitempty"`
 }
 
 func (s Store) ListSourceRoots(ctx context.Context, filter SourceRootFilter) ([]SourceRoot, error) {
@@ -76,17 +77,33 @@ func (s Store) listSourceRoots(ctx context.Context, filter SourceRootFilter, rea
 	}
 	query := `SELECT ` + sourceRootColumns() + ` FROM knowledge.notes_source_roots
 	 WHERE ` + strings.Join(clauses, " AND ") + ` ORDER BY root_kind,node_key,project_id NULLS FIRST,backend_root_key`
+	queryRows := s.db.QueryContext
 	if readable {
-		query = notesReadableRootsQuerySQL(strings.Join(clauses, " AND "), filter.SourceLifecycle, filter.IncludeInactive)
+		// As in NotesOverview, compiling the visibility checks can cost more
+		// than the metadata read. Never change JIT on the pooled connection.
+		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, "SET LOCAL jit = off"); err != nil {
+			return nil, err
+		}
+		queryRows = tx.QueryContext
+		if filter.OmitCounts {
+			query = notesRootNavigationSQL(strings.Join(clauses, " AND "), filter.SourceLifecycle, filter.IncludeInactive)
+		} else {
+			query = notesReadableRootsQuerySQL(strings.Join(clauses, " AND "), filter.SourceLifecycle, filter.IncludeInactive)
+		}
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := queryRows(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	roots := []SourceRoot{}
 	scan := scanSourceRoot
-	if readable {
+	if readable && !filter.OmitCounts {
 		scan = scanReadableSourceRoot
 	}
 	for rows.Next() {

@@ -27,13 +27,13 @@ func reportWatchedRootRun(ctx context.Context, store Store, config Config, state
 		return report
 	}
 	watchedStore := watchedroots.NewStore(store.DataDir)
-	findings, err := watchedStore.ListFindings(root.Config.RootKey, 100)
+	findings, coverage, err := watchedStore.FindingsForReport(root, result)
 	if err != nil {
 		report.Status = watchedroots.OutputStatusFailed
 		report.Error = err.Error()
 		return report
 	}
-	reportFindings := reportableWatchedRootFindings(findings)
+	report.FindingCoverage = &coverage
 	localSyncStatus, _ := store.LocalSyncStatus(config, state)
 	localBackupStatus, _ := store.LocalWatchedRootBackupStatus(config, state, root.Config.RootKey)
 	configJSON, err := json.Marshal(root.Config)
@@ -46,6 +46,8 @@ func reportWatchedRootRun(ctx context.Context, store Store, config Config, state
 		"schema_version":      "watched_root.main_report_summary.v0.2",
 		"summary":             result.Summary,
 		"scan_counts":         result.Counts,
+		"finding_coverage":    coverage,
+		"persistence":         result.Persistence,
 		"changed_paths":       result.ChangedPaths,
 		"output_plan":         result.OutputPlan,
 		"output_flush":        result.OutputFlush,
@@ -70,8 +72,8 @@ func reportWatchedRootRun(ctx context.Context, store Store, config Config, state
 		ConfigHash:             root.ConfigHash,
 		ConfigJSON:             configJSON,
 		SummaryJSON:            summaryJSON,
-		Findings:               watchedRootFindingReportInputs(reportFindings),
-		ResolveMissingFindings: watchedRootReportCanResolveMissing(root, result),
+		Findings:               watchedRootFindingReportInputs(findings),
+		ResolveMissingFindings: coverage.Available && coverage.ScanComplete && !coverage.Truncated,
 		Metadata: objectJSON(map[string]any{
 			"source":             "loom-node-agent",
 			"runtime_worker":     instance.WorkerKey,
@@ -98,23 +100,6 @@ func reportWatchedRootRun(ctx context.Context, store Store, config Config, state
 	report.FindingsReported = len(envelope.Data.Findings)
 	report.FindingsResolved = envelope.Data.ResolvedCount
 	return report
-}
-
-func reportableWatchedRootFindings(findings []watchedroots.Finding) []watchedroots.Finding {
-	out := make([]watchedroots.Finding, 0, len(findings))
-	for _, finding := range findings {
-		if watchedroots.FindingIsReportable(finding) {
-			out = append(out, finding)
-		}
-	}
-	return out
-}
-
-func watchedRootReportCanResolveMissing(root watchedroots.ValidatedRoot, result watchedroots.ScanResult) bool {
-	return root.RootReachable &&
-		result.Mode == watchedroots.ScanModeFull &&
-		result.Status != watchedroots.RunStatusBlocked &&
-		result.Counts.BudgetExhausted == 0
 }
 
 func watchedRootFindingReportInputs(findings []watchedroots.Finding) []mainwatchedroots.FindingInput {

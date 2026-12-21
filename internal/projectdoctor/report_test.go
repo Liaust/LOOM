@@ -180,25 +180,25 @@ func TestBuildReportBlocksInvalidRepositoryBacklinkAndTypesRemoteUnavailable(t *
 }
 
 func TestBuildReportIncludesRuntimeAccessChecks(t *testing.T) {
-	result, err := projectcontracts.ScaffoldProject(projectcontracts.ScaffoldOptions{
-		Name:      "Access Smoke",
-		Slug:      "access-smoke",
-		OwnerNode: "main",
-		Facets:    []string{"scripts"},
-		Directory: t.TempDir(),
-	})
-	if err != nil {
-		t.Fatalf("ScaffoldProject returned error: %v", err)
+	// A legacy project can contain a script even though new ones do not.
+	root := t.TempDir()
+	pkg := filepath.Join("scripts", "hello_world")
+	packageRoot := filepath.Join(root, pkg)
+	if err := os.MkdirAll(packageRoot, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	manifestPath := filepath.Join(result.ProjectRoot, "scripts", "hello_world", "loom.script.yaml")
-	replaceProjectDoctorFile(t, manifestPath, "mode: read_only", "mode: read_write")
-	packageRoot := filepath.Join(result.ProjectRoot, "scripts", "hello_world")
+	script := projectcontracts.ScriptFacetItem{Key: "hello_world", Folder: pkg}
+	script.Manifest.Execution.Filesystem = map[string]any{"mode": "read_write"}
+	analysis := projectcontracts.Analysis{Loaded: &projectcontracts.LoadedProject{RootPath: root}}
+	analysis.Plan.Scripts = []projectcontracts.ScriptFacetItem{script}
+	if !hasCheck(BuildReport(ReportInput{Local: &analysis}).Checks, "runtime_access.scripts.hello_world.package", StatusOK) {
+		t.Fatal("expected a writable package before the access change")
+	}
 	if err := os.Chmod(packageRoot, 0o555); err != nil {
 		t.Fatalf("chmod package root: %v", err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(packageRoot, 0o755) })
 
-	analysis := projectcontracts.Analyze(result.ProjectRoot)
 	report := BuildReport(ReportInput{Local: &analysis})
 	if !hasCheck(report.Checks, "runtime_access.scripts.hello_world.package", StatusBlocked) {
 		t.Fatalf("expected blocked runtime access check, checks=%#v", report.Checks)
@@ -295,21 +295,6 @@ func mustProjectPlanJSON(t *testing.T, plan projectcontracts.ProjectPlan) json.R
 		t.Fatalf("marshal plan: %v", err)
 	}
 	return raw
-}
-
-func replaceProjectDoctorFile(t *testing.T, path, old, new string) {
-	t.Helper()
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	next := strings.Replace(string(payload), old, new, 1)
-	if next == string(payload) {
-		t.Fatalf("expected replacement in %s", path)
-	}
-	if err := os.WriteFile(path, []byte(next), 0o600); err != nil {
-		t.Fatalf("write %s: %v", path, err)
-	}
 }
 
 func hasCheck(checks []Check, key string, status Status) bool {

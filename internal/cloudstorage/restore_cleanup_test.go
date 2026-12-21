@@ -242,20 +242,14 @@ func cleanupGapLock(t *testing.T, attempt int) {
 
 func cleanupFixture(t *testing.T, legacy bool) (Config, string, string) {
 	t.Helper()
-	// Shared CI ancestors may carry writable default ACLs. Such runners must
-	// supply a private fixture root; production custody checks remain enabled.
-	scratch := os.Getenv("LOOM_TEST_RESTORE_CLEANUP_ROOT")
-	if scratch == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			t.Fatal(err)
-		}
-		scratch = filepath.Join(home, ".loom-acceptance")
+	// Test scratch stays below the repository's private acceptance directory,
+	// so world-writable /tmp ancestors cannot weaken the product custody gate.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !filepath.IsAbs(scratch) {
-		t.Fatal("LOOM_TEST_RESTORE_CLEANUP_ROOT must be absolute")
-	}
-	if err := os.MkdirAll(scratch, 0700); err != nil {
+	scratch := filepath.Join(cwd, ".loom-acceptance")
+	if err = os.MkdirAll(scratch, 0700); err != nil {
 		t.Fatal(err)
 	}
 	base, err := os.MkdirTemp(scratch, "restore-cleanup-")

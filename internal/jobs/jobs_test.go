@@ -21,24 +21,6 @@ func TestValidStatus(t *testing.T) {
 	}
 }
 
-func TestNormalizeScriptRunMode(t *testing.T) {
-	for _, mode := range []string{
-		ScriptRunEnqueueOnly,
-		ScriptRunWaitUntilStarted,
-		ScriptRunWaitForCompletion,
-	} {
-		if got := NormalizeScriptRunMode(mode); got != mode {
-			t.Fatalf("NormalizeScriptRunMode(%q) = %q", mode, got)
-		}
-	}
-	if got := NormalizeScriptRunMode(""); got != ScriptRunWaitForCompletion {
-		t.Fatalf("empty mode = %q, want wait_for_completion", got)
-	}
-	if got := NormalizeScriptRunMode("inline"); got != "" {
-		t.Fatalf("invalid mode = %q, want empty", got)
-	}
-}
-
 func TestIsTerminalStatus(t *testing.T) {
 	for _, status := range []string{StatusCompleted, StatusFailed, StatusCancelled, StatusTimedOut} {
 		if !IsTerminalStatus(status) {
@@ -83,25 +65,6 @@ func TestJobNeedsFailureAttention(t *testing.T) {
 	}
 	if JobNeedsFailureAttention(Job{Status: StatusCompleted}) {
 		t.Fatal("completed job should not need failure attention")
-	}
-}
-
-func TestFailureAttentionStatusForTransition(t *testing.T) {
-	tests := []struct {
-		status string
-		want   string
-	}{
-		{StatusFailed, FailureAttentionStatusActive},
-		{StatusTimedOut, FailureAttentionStatusActive},
-		{StatusCompleted, FailureAttentionStatusArchived},
-		{StatusCancelled, FailureAttentionStatusArchived},
-		{StatusQueued, ""},
-		{StatusRunning, ""},
-	}
-	for _, test := range tests {
-		if got := FailureAttentionStatusForTransition(test.status); got != test.want {
-			t.Fatalf("FailureAttentionStatusForTransition(%q) = %q, want %q", test.status, got, test.want)
-		}
 	}
 }
 

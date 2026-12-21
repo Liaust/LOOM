@@ -8,12 +8,15 @@ permissions:
   contents: read
 
 jobs:
-  desktop:
+  clients:
+    strategy:
+      matrix:
+        client: [workspace-electron, workspace-mobile]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
-        working-directory: modules/workspace-electron
+        working-directory: modules/${{ matrix.client }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -24,7 +27,7 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: modules/workspace-electron/package-lock.json
+          cache-dependency-path: modules/${{ matrix.client }}/package-lock.json
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm test
       - run: npm run build

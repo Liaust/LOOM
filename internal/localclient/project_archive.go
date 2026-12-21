@@ -10,34 +10,12 @@ import (
 	"net/url"
 
 	"loom.local/loom/internal/correlation"
-	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/response"
 	"loom.local/loom/internal/storagearchive"
 )
 
-func (c Client) ReviewProjectRegistrationRetirement(ctx context.Context, corr, ref string, input storagearchive.ProjectRetirementInput) (response.Envelope[storagearchive.ProjectRetirementPlan], error) {
-	return projectArchiveJSON[storagearchive.ProjectRetirementPlan](c, ctx, corr, ref, "retire-plan", input)
-}
-
-func (c Client) ApplyProjectRegistrationRetirement(ctx context.Context, corr, ref string, input storagearchive.ProjectRetirementApply) (response.Envelope[projects.Project], error) {
-	return projectArchiveJSON[projects.Project](c, ctx, corr, ref, "retire-apply", input)
-}
-
-func (c Client) ReviewProjectPhysicalArchive(ctx context.Context, corr, ref, reason string) (response.Envelope[storagearchive.ProjectPhysicalPlanReview], error) {
-	return projectArchiveJSON[storagearchive.ProjectPhysicalPlanReview](c, ctx, corr, ref, "plan", map[string]string{"reason": reason})
-}
-
 func (c Client) ReactivateProject(ctx context.Context, corr, ref string, input storagearchive.ProjectReactivationRequest) (response.Envelope[storagearchive.ProjectReactivationResult], error) {
 	return projectArchiveJSON[storagearchive.ProjectReactivationResult](c, ctx, corr, ref, "reactivate", input)
-}
-func (c Client) ReviewProjectPhysicalRestore(ctx context.Context, corr, ref, reason string) (response.Envelope[storagearchive.ProjectPhysicalPlanReview], error) {
-	return projectArchiveJSON[storagearchive.ProjectPhysicalPlanReview](c, ctx, corr, ref, "restore/plan", map[string]string{"reason": reason})
-}
-func (c Client) ApplyProjectPhysicalArchive(ctx context.Context, corr, ref string, input storagearchive.ProjectPhysicalApplyRequest) (response.Envelope[storagearchive.ProjectPhysicalMutationSummary], error) {
-	return projectArchiveJSON[storagearchive.ProjectPhysicalMutationSummary](c, ctx, corr, ref, "apply", input)
-}
-func (c Client) ApplyProjectPhysicalRestore(ctx context.Context, corr, ref string, input storagearchive.ProjectPhysicalApplyRequest) (response.Envelope[storagearchive.ProjectPhysicalMutationSummary], error) {
-	return projectArchiveJSON[storagearchive.ProjectPhysicalMutationSummary](c, ctx, corr, ref, "restore/apply", input)
 }
 func (c Client) RecoverProjectPhysicalArchive(ctx context.Context, corr, ref string, input storagearchive.ProjectPhysicalRecoverRequest) (response.Envelope[storagearchive.ProjectPhysicalMutationSummary], error) {
 	return projectArchiveJSON[storagearchive.ProjectPhysicalMutationSummary](c, ctx, corr, ref, "recover", input)

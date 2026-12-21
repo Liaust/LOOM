@@ -1,0 +1,1004 @@
+diff --git a/tools/bot_desktop/lease.py b/tools/bot_desktop/lease.py
+--- a/tools/bot_desktop/lease.py
++++ b/tools/bot_desktop/lease.py
+@@ -21,9 +21,13 @@
+
+ import json
+ import logging
++import math
+ import os
++import stat
+ import threading
+ import time
++from contextlib import contextmanager
++from contextvars import ContextVar
+ from dataclasses import asdict, dataclass, field
+ from pathlib import Path
+ from typing import Callable, Dict, List, Optional
+@@ -79,26 +83,107 @@
+     return home / "bot-desktop" / "lease.json"
+
+
+-def _read(path: Path) -> Lease:
+-    """No file = fresh profile, agent holds. A file that exists but cannot be parsed is a torn write
+-    or tampering: fail CLOSED (human holds) — an unreadable lease must never let the agent act on a
+-    screen a human may be using; the next successful write repairs it."""
++def _read_state(path: Path) -> tuple[Lease, str | None]:
++    """Read the lease and its serialized generation together. Missing is the fresh-agent state."""
++    existed = False
+     try:
++        info = path.lstat()
++        existed = True
++        if not stat.S_ISREG(info.st_mode):
++            raise OSError("lease is not a regular file")
+         raw = path.read_text(encoding="utf-8-sig")
+     except FileNotFoundError:
+-        return Lease()
+-    except OSError:
+-        return Lease(holder=HUMAN, viewer_id="unreadable-lease", reason="lease file unreadable")
++        if not existed:
++            return Lease(), None
++    except (OSError, UnicodeError):
++        pass
++    else:
++        try:
++            data = json.loads(raw)
++            if isinstance(data, dict) and data.get("holder") in (AGENT, HUMAN):
++                epoch = data.get("epoch", 0)  # legacy records may omit fields
++                viewer = data.get("viewer_id")
++                since = data.get("since", 0)
++                if (type(epoch) is int and epoch >= 0
++                        and (viewer is None or isinstance(viewer, str))
++                        and (data["holder"] != AGENT or not viewer)
++                        and type(since) in (int, float) and math.isfinite(since)
++                        and isinstance(data.get("reason", ""), str)):
++                    return Lease(**{k: v for k, v in data.items() if k in Lease.__dataclass_fields__}), raw
++        except (ValueError, OverflowError, RecursionError):
++            pass
++    return Lease(holder=HUMAN, viewer_id="unreadable-lease", reason="lease file unreadable or corrupt"), None
++
++
++def _read(path: Path) -> Lease:
++    return _read_state(path)[0]
++
++
++_CONTROL_REFUSED = (
++    "A human has taken over this desktop or its control could not be verified. Screen actions and "
++    "captures are refused until agent control is confirmed. Tell the user what you need in your reply."
++)
++_CONTROL_CHANGED = (
++    "Desktop control changed or could not be verified during this call. Its result was discarded. "
++    "After hand-back, observe fresh state and verify any already issued effect before repeating it."
++)
++_active_fence: ContextVar[AgentFence | None] = ContextVar("bot_desktop_agent_fence", default=None)
++_candidate_fence: ContextVar[AgentFence | None] = ContextVar("bot_desktop_lease_candidate", default=None)
++
++
++class AgentFence:
++    """A per-call read fence over the existing lease, bound to the admitting profile."""
++
++    def __init__(self) -> None:
++        self.path = _path(None).absolute()
++        admitted, self.generation = _read_state(self.path)
++        self.refusal = _CONTROL_REFUSED if admitted.holder != AGENT else None
++
++    def check(self) -> None:
++        if self.refusal is None:
++            current, generation = _read_state(self.path)
++            if (current.holder != AGENT or generation != self.generation
++                    or _path(None).absolute() != self.path):
++                self.refusal = _CONTROL_CHANGED
++        if self.refusal is not None:
++            raise HumanHasControl(self.refusal)
++
++
++def current_fence() -> AgentFence | None:
++    return _active_fence.get()
++
++
++def check_active() -> bool:
++    fence = current_fence()
++    if fence is not None:
++        fence.check()
++    return fence is not None
++
++
++@contextmanager
++def prepare_call():
++    """Record admission before routing waits, even when only some routes use this desktop."""
++    candidate = current_fence() or _candidate_fence.get() or AgentFence()
++    token = _candidate_fence.set(candidate)
+     try:
+-        data = json.loads(raw)
+-    except ValueError:
+-        data = None
+-    if not isinstance(data, dict) or data.get("holder") not in (AGENT, HUMAN):
+-        return Lease(holder=HUMAN, viewer_id="unreadable-lease", reason="lease file corrupt")
++        yield candidate
++    finally:
++        _candidate_fence.reset(token)
++
++
++@contextmanager
++def agent_call(candidate: AgentFence | None = None):
++    """Share admission through nested transport calls and check exceptional output too."""
++    fence = current_fence() or candidate or _candidate_fence.get() or AgentFence()
++    fence.check()
++    token = _active_fence.set(fence)
+     try:
+-        return Lease(**{k: v for k, v in data.items() if k in Lease.__dataclass_fields__})
+-    except TypeError:
+-        return Lease(holder=HUMAN, viewer_id="unreadable-lease", reason="lease file corrupt")
++        try:
++            yield fence
++        finally:
++            fence.check()
++    finally:
++        _active_fence.reset(token)
+
+
+ def _private_dir(path: Path) -> None:
+@@ -237,9 +322,9 @@
+
+ def assert_agent_may_act(profile_key: Optional[str] = None) -> Lease:
+     """The lease as of now, or ``HumanHasControl``. Callers keep the returned ``epoch`` and compare it
+-    with ``get().epoch`` after an admitted action: a change means a human took over mid-flight."""
++    through :class:`AgentFence` when dispatch or publication can outlast admission."""
+     lease = get(profile_key)
+-    if lease.holder == HUMAN:
++    if lease.holder != AGENT:
+         raise HumanHasControl(
+             "A human has taken over this desktop (they may be entering a credential). Screen actions and "
+             "captures are refused until they hand control back. Tell the user what you need in your reply.")
+diff --git a/tools/browser_supervisor.py b/tools/browser_supervisor.py
+--- a/tools/browser_supervisor.py
++++ b/tools/browser_supervisor.py
+@@ -236,6 +236,10 @@
+         try:
+             response = _run_eval(return_by_value)
+         except Exception as exc:
++            from tools.bot_desktop.lease import check_active
++            if check_active():
++                # Evaluating twice could repeat a page effect after a serialization failure.
++                return _fail("supervisor evaluation outcome is unknown")
+             # Deep-serializing live DOM nodes / NodeLists / Window can blow past
+             # CDP's recursion guard (``Object reference chain is too long``).
+             # Retry once with returnByValue=False so Chrome returns the description.
+@@ -458,9 +462,13 @@
+         payload.update({k: v for k, v in (("params", params), ("sessionId", session_id)) if v})
+         fut: asyncio.Future = asyncio.get_running_loop().create_future()
+         self._pending_calls[call_id] = fut
+-        await self._ws.send(json.dumps(payload))
++        from tools.bot_desktop.lease import check_active
+         try:
+-            return await asyncio.wait_for(fut, timeout=timeout)
++            check_active()  # the scheduled call may have waited on the supervisor's loop
++            await self._ws.send(json.dumps(payload))
++            response = await asyncio.wait_for(fut, timeout=timeout)
++            check_active()
++            return response
+         finally:
+             self._pending_calls.pop(call_id, None)
+
+diff --git a/tools/browser_tool.py b/tools/browser_tool.py
+--- a/tools/browser_tool.py
++++ b/tools/browser_tool.py
+@@ -769,6 +769,11 @@
+                     "cloud for public URLs; set browser.auto_local_for_private_urls: false to disable)",
+                     url, type(_cloud._get_cloud_provider()).__name__ if _cloud._get_cloud_provider() else "none")
+
++    return _fenced_browser_result(nav_session_key, lambda: _navigate_on_route(
++        url, effective_task_id, nav_session_key, auto_local_this_nav))
++
++
++def _navigate_on_route(url: str, effective_task_id: str, nav_session_key: str, auto_local_this_nav: bool) -> str:
+     session_info = _session._get_session_info(nav_session_key)
+     is_first_nav = session_info.get("_first_nav", True)
+     if is_first_nav:
+@@ -778,7 +783,7 @@
+     result = _session._run_browser_command(nav_session_key, "open", [url],
+                                   timeout=_get_open_command_timeout(first_open=is_first_nav))
+     if not result.get("success"):
+-        return _dumps(_err(result.get("error", "Navigation failed")))
++        return _failed_response(result, "Navigation failed")
+
+     data = result.get("data", {})
+     title = data.get("title", "")
+@@ -828,6 +833,10 @@
+     if _is_camofox_mode():
+         return _camofox("camofox_snapshot", full, task_id)
+     effective_task_id = _last_session_key(task_id or "default")
++    return _fenced_browser_result(effective_task_id, lambda: _snapshot_on_route(full, effective_task_id))
++
++
++def _snapshot_on_route(full: bool, effective_task_id: str) -> str:
+     result = _session._run_browser_command(effective_task_id, "snapshot", [] if full else ["-c"])
+     if not result.get("success"):
+         return _failed_response(result, "Failed to get snapshot")
+@@ -999,9 +1008,17 @@
+     if blocked is not None:
+         return blocked
+
++    return _fenced_browser_result(effective_task_id, lambda: _console_on_route(clear, effective_task_id))
++
++
++def _console_on_route(clear: bool, effective_task_id: str) -> str:
+     clear_args = ["--clear"] if clear else []
+     console_result = _session._run_browser_command(effective_task_id, "console", clear_args)
++    if console_result.get("code") in {"human_has_control", "browser_outcome_unknown"}:
++        return _failed_response(console_result, "Failed to read console")
+     errors_result = _session._run_browser_command(effective_task_id, "errors", clear_args)
++    if errors_result.get("code") in {"human_has_control", "browser_outcome_unknown"}:
++        return _failed_response(errors_result, "Failed to read browser errors")
+
+     messages = [
+         {"type": msg.get("type", "log"), "text": _snapshot._redact_browser_output(msg.get("text", "")), "source": "console"}
+@@ -1056,17 +1073,26 @@
+         supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
+         if supervisor is None:
+             return None
++        from tools.bot_desktop.lease import check_active
++        guarded = check_active()
+         sup_result = supervisor.evaluate_runtime(expression)
++        check_active()
+         if sup_result.get("ok"):
+             return _eval_result_or_blocked(
+                 effective_task_id, _parse_eval_value(sup_result.get("result")), {}, method="cdp_supervisor")
+         err = sup_result.get("error") or "evaluate_runtime failed"
+         if "supervisor" not in err.lower():
+             return _dumps(_err(err))
++        if guarded and err not in {"supervisor loop is not running", "supervisor is not active",
++                                   "supervisor has no attached page session"}:
++            return _dumps(_session.browser_outcome_unknown())
+         logger.debug("browser_eval: supervisor path unavailable (%s), falling back to subprocess", err)
+     except ImportError:
+         pass
+     except Exception as exc:  # pragma: no cover — defensive
++        from tools.bot_desktop.lease import check_active
++        if check_active():
++            return _dumps(_session.browser_outcome_unknown())
+         logger.debug("browser_eval: supervisor path errored (%s), falling back", exc)
+     return None
+
+@@ -1085,7 +1111,7 @@
+             "(e.g. .innerText, .href, .src, .value) or use "
+             "JSON.stringify() / a snapshot tool instead."
+         )
+-    return json.dumps(_lp._copy_fallback_warning(_err(err), result))
++    return _failed_response({**result, "error": err}, "eval failed")
+
+
+ def _browser_eval(expression: str, task_id: Optional[str] = None) -> str:
+@@ -1108,20 +1134,17 @@
+     if _is_camofox_mode():
+         return _camofox_eval(expression, task_id)
+
+-    # The supervisor answers over its own WebSocket and never reaches _run_browser_command, so the Bot
+-    # Desktop lease fence has to bracket it here too — otherwise the one command that reads arbitrary
+-    # page state is the one a human's takeover does not stop. Same fence, same session identity.
+-    fenced = _session.run_fenced(_active_sessions.get(effective_task_id) or {},
+-                                 lambda: {"fast": _eval_supervisor_fast_path(effective_task_id, expression)})
+-    if fenced.get("code") == "human_has_control":
+-        return _dumps(fenced)
+-    if fenced["fast"] is not None:
+-        return fenced["fast"]
+-
+-    result = _session._run_browser_command(effective_task_id, "eval", [expression])
+-    if not result.get("success"):
+-        return _eval_failure_response(result)
+-    return _eval_result_or_blocked(effective_task_id, _parse_eval_value(result.get("data", {}).get("result")), result)
++    def evaluate():
++        fast = _eval_supervisor_fast_path(effective_task_id, expression)
++        if fast is not None:
++            return fast
++        result = _session._run_browser_command(effective_task_id, "eval", [expression])
++        if not result.get("success"):
++            return _eval_failure_response(result)
++        return _eval_result_or_blocked(effective_task_id, _parse_eval_value(result.get("data", {}).get("result")), result)
++
++    # Keep one admission through WebSocket dispatch, any safe CLI fallback and publication.
++    return _fenced_browser_result(effective_task_id, evaluate)
+
+
+ def _camofox_eval(expression: str, task_id: Optional[str] = None) -> str:
+@@ -1239,9 +1262,8 @@
+             except Exception as exc:
+                 logger.warning("could not fetch the sandbox screenshot %s: %s", remote_path, exc)
+     if not result.get("success"):
+-        return result, screenshot_path, _json_with_fallback(_err(
+-            f"Failed to take screenshot ({_vision._vision_mode_label()} mode): {result.get('error', 'Unknown error')}"
+-        ), result)
++        error = f"Failed to take screenshot ({_vision._vision_mode_label()} mode): {result.get('error', 'Unknown error')}"
++        return result, screenshot_path, _failed_response({**result, "error": error}, error)
+     if result.get("data", {}).get("path"):
+         screenshot_path = Path(result["data"]["path"])
+     if not screenshot_path.exists():
+@@ -1261,11 +1283,24 @@
+     if _is_camofox_mode():
+         return _camofox("camofox_vision", question, annotate, task_id)
+
++    effective_task_id = _last_session_key(task_id or "default")
++    return _fenced_browser_result(effective_task_id, lambda: _browser_vision_result(
++        question, annotate, effective_task_id))
++
++
++def _fenced_browser_result(task_id, fn):
++    fenced = _session.run_for_browser_route(task_id, lambda _: {"raw": fn()})
++    return fenced["raw"] if "raw" in fenced else _dumps(fenced)
++
++
++def _browser_vision_result(question: str, annotate: bool, effective_task_id: str) -> str | dict[str, Any]:
+     import uuid as uuid_mod
+     from hermes_constants import get_hermes_dir
++    from tools.bot_desktop.lease import HumanHasControl, check_active
++
+     screenshots_dir = get_hermes_dir("cache/screenshots", "browser_screenshots")
+-    screenshot_path = screenshots_dir / f"browser_screenshot_{uuid_mod.uuid4().hex}.png"
+-    effective_task_id = _last_session_key(task_id or "default")
++    requested_path = screenshots_dir / f"browser_screenshot_{uuid_mod.uuid4().hex}.png"
++    screenshot_path = requested_path
+     blocked = _blocked_private_page_content(effective_task_id)
+     if blocked is not None:
+         return blocked
+@@ -1278,7 +1313,10 @@
+         _lifecycle._cleanup_old_screenshots(screenshots_dir, max_age_hours=24)
+         result, screenshot_path, error = _capture_vision_screenshot(
+             effective_task_id, annotate, screenshot_path, _lp_prerouted)
++        check_active()  # before reading the frame or sending it to the vision model
+         if error is not None:
++            if result.get("code") == "human_has_control":
++                requested_path.unlink(missing_ok=True)
+             return error
+         # Native image routing: attach the screenshot directly instead of describing it
+         # through an aux vision LLM (no information loss).
+@@ -1294,6 +1332,11 @@
+             response_data["annotations"] = result["data"]["annotations"]
+         return _dumps(response_data)
+     except Exception as e:
++        try:
++            check_active()
++        except HumanHasControl:
++            requested_path.unlink(missing_ok=True)
++            raise
+         # Keep a captured screenshot — the failure is in the analysis, not the capture,
+         # and deleting it loses evidence. The 24-hour cleanup bounds disk growth.
+         logger.warning("browser_vision failed: %s", e, exc_info=True)
+diff --git a/tools/browser_tool_session.py b/tools/browser_tool_session.py
+--- a/tools/browser_tool_session.py
++++ b/tools/browser_tool_session.py
+@@ -23,6 +23,7 @@
+ from tools import browser_tool_lightpanda_fallback as _lp
+ from tools import browser_tool_real_profile as _real_profile
+ from tools import browser_tool_snapshot as _snapshot
++from tools.bot_desktop import lease as _bd_lease
+
+ _DOCKER_PULL = "docker pull ghcr.io/nousresearch/hermes-agent:latest"
+ _CHROMIUM_INSTALL = "hermes pm install chromium (system libraries: npx playwright install-deps chromium)"
+@@ -273,7 +274,8 @@
+     internal host the model chose.
+     """
+     if allow_real_profile:
+-        cdp_url, err = _real_profile._real_profile_cdp()
++        with _bd_lease.agent_call():
++            cdp_url, err = _real_profile._real_profile_cdp()
+         if err:
+             raise RuntimeError(err)
+         if cdp_url:
+@@ -296,7 +298,8 @@
+     from tools.browser_lightpanda import launch_lightpanda
+
+     info = _session_record("lp", None, {"local": True, "lightpanda": True})
+-    server, err = launch_lightpanda(info["session_name"], block_private_networks=not _cloud._is_local_backend())
++    with _bd_lease.agent_call():
++        server, err = launch_lightpanda(info["session_name"], block_private_networks=not _cloud._is_local_backend())
+     if err:
+         raise RuntimeError(err)
+     info["cdp_url"] = server.cdp_url
+@@ -736,6 +739,7 @@
+ def _spawn_and_collect(
+     task_id: str, session_info: dict[str, Any], cmd_parts: list[str],
+     command: str, engine: str, timeout: int, stdin_payload: Optional[bytes] = None,
++    check_target: Optional[Callable[[], None]] = None,
+ ) -> dict[str, Any]:
+     """Run the prepared agent-browser argv once and interpret its output (handles timeout)."""
+     task_socket_dir = _prepare_session_socket_dir(session_info["session_name"])
+@@ -763,54 +767,99 @@
+     stdout_path = os.path.join(task_socket_dir, f"_stdout_{command}")
+     stderr_path = os.path.join(task_socket_dir, f"_stderr_{command}")
+     cmd_parts, browser_env = _sandbox_wrap(cmd_parts, browser_env, task_socket_dir)
++    if check_target is not None:
++        check_target()
++    _bd_lease.check_active()
+     proc = _popen_agent_browser(cmd_parts, browser_env, task_socket_dir, command, stdin_payload)
++
++    def check_result() -> None:
++        try:
++            _bd_lease.check_active()
++            if check_target is not None:
++                check_target()
++        except _bd_lease.HumanHasControl:
++            _unlink_command_output_files(stdout_path, stderr_path)
++            raise
+
+     try:
+         proc.wait(timeout=timeout)
+     except subprocess.TimeoutExpired:
+         proc.kill()
+         proc.wait()
++        check_result()  # before logging or formatting a timed-out command's output
+         stdout, stderr = _read_command_output_files(stdout_path, stderr_path)
+         _unlink_command_output_files(stdout_path, stderr_path)
+         _handle_browser_command_timeout(task_id, session_info, task_socket_dir)
++        if _shares_bot_desktop_browser(session_info):
++            return browser_outcome_unknown()
+         if stderr and stderr.strip():
+             _bt.logger.warning("browser '%s' stderr after timeout: %s", command, stderr.strip()[:500])
+         _bt.logger.warning("browser '%s' timed out after %ds (task=%s, socket_dir=%s)",
+                        command, timeout, task_id, task_socket_dir)
+         return {"success": False, "error": _format_browser_timeout_error(command, timeout, stdout, stderr)}
+-    with open(stdout_path, "r", encoding="utf-8-sig") as f:
+-        stdout = f.read()
+-    with open(stderr_path, "r", encoding="utf-8-sig") as f:
+-        stderr = f.read()
+-    _unlink_command_output_files(stdout_path, stderr_path)
++    except OSError:
++        check_result()
++        if _shares_bot_desktop_browser(session_info):
++            _unlink_command_output_files(stdout_path, stderr_path)
++            return browser_outcome_unknown()
++        raise
++    check_result()
++    try:
++        with open(stdout_path, "r", encoding="utf-8-sig") as f:
++            stdout = f.read()
++        with open(stderr_path, "r", encoding="utf-8-sig") as f:
++            stderr = f.read()
++    except (OSError, UnicodeError):
++        if _shares_bot_desktop_browser(session_info):
++            _bd_lease.check_active()
++            return browser_outcome_unknown()
++        raise
++    finally:
++        _unlink_command_output_files(stdout_path, stderr_path)
++    _bd_lease.check_active()
+     return _interpret_browser_command_output(command, stdout, stderr, proc.returncode)
+
+
+-def run_fenced(session_info: dict[str, Any], fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+-    """Run ``fn`` under the Bot Desktop lease fence when ``session_info`` is the bot's LOCAL browser.
+-
+-    That browser lives on the Bot Desktop screen, in the same profile a human who took over is typing
+-    into. While the human holds the lease every action AND read against it is refused (the page may show
+-    their credential); the fence brackets the whole run so a takeover mid-command also voids the result.
+-    Cloud / user-supplied CDP sessions are a different browser and run unfenced. This is THE fence: every
+-    path that reaches the page (agent-browser subprocess, CDP supervisor fast path) goes through here.
+-    """
+-    if not _shares_bot_desktop_browser(session_info):
+-        return fn()
+-    from tools.bot_desktop import lease as _bd_lease
+-    try:
+-        admitted = _bd_lease.assert_agent_may_act()
++def run_fenced(session_info: dict[str, Any], fn: Callable[[], dict[str, Any]], *,
++               admission: Optional[_bd_lease.AgentFence] = None) -> dict[str, Any]:
++    """Fence local browser work even when its Bot Desktop has yet to start."""
++    try:
++        if not (session_info.get("features") or {}).get("local"):
++            return fn()
++        with _bd_lease.agent_call(admission):
++            return fn()
+     except _bd_lease.HumanHasControl as e:
+         return {"success": False, "error": str(e), "code": "human_has_control"}
+-    result = fn()
+-    if _bd_lease.get().epoch != admitted.epoch:
+-        return {"success": False, "code": "human_has_control",
+-                "error": "A human took over the bot's screen while this browser command ran; its result was "
+-                         "discarded. Tell the user what you need; retry once they hand back."}
+-    return result
+-
+-
+-def run_fenced_pair(session_info: dict[str, Any], fn: Callable[[], tuple[str, dict[str, Any]]]) -> tuple[str, dict[str, Any]]:
++
++
++def _browser_route_hint(task_id: str) -> dict[str, Any]:
++    """Current route, or the same local/remote choice used by fresh session creation."""
++    existing = _bt._active_sessions.get(task_id)
++    if existing is not None:
++        return existing
++    try:
++        local = _bt._is_local_sidecar_key(task_id) or _cloud._is_local_mode()
++    except ValueError:
++        # Let session creation report invalid provider configuration as usual.
++        local = False
++    return {"features": {"local": local}}
++
++
++def run_for_browser_route(task_id: str, fn: Callable[[_bd_lease.AgentFence], dict[str, Any]]) -> dict[str, Any]:
++    with _bd_lease.prepare_call() as admission:
++        def run():
++            try:
++                return fn(admission)
++            finally:
++                # A session selected as remote can fall back to local while being created.
++                actual = _bt._active_sessions.get(task_id) or {}
++                if (actual.get("features") or {}).get("local"):
++                    admission.check()
++        return run_fenced(_browser_route_hint(task_id), run, admission=admission)
++
++
++def run_fenced_pair(session_info: dict[str, Any], fn: Callable[[], tuple[str, dict[str, Any]]], *,
++                    admission: _bd_lease.AgentFence) -> tuple[str, dict[str, Any]]:
+     """``run_fenced`` for the dispatch shape ``(engine, result)``; a refusal carries no engine (never ran)."""
+     engine_box: list = []
+
+@@ -819,7 +868,7 @@
+         engine_box.append(engine)
+         return result
+
+-    result = run_fenced(session_info, _call)
++    result = run_fenced(session_info, _call, admission=admission)
+     return (engine_box[0] if engine_box else "auto"), result
+
+
+@@ -836,17 +885,19 @@
+
+ def _bot_desktop_attach_port(session_info: dict[str, Any], *, start: bool = False) -> Optional[int]:
+     """Attach to the desktop-owned browser; cleanup must never start one."""
++    _bd_lease.check_active()
+     shared_headed = (start and _cloud._is_headed_mode()
+                      and not (session_info.get("features") or {}).get("lightpanda")
+                      and not _bt._is_camofox_mode())
+     if shared_headed:
+         _ensure_screen_for_headed_chromium()
++        _bd_lease.check_active()
+     if not _shares_bot_desktop_browser(session_info):
+         return None
+     if shared_headed:
+         from tools.bot_desktop.shared_browser import ensure_started
+         return ensure_started(exclude_session=session_info["session_name"],
+-                              env=_bt._build_browser_env())
++                              env=_bt._build_browser_env(), check_lease=_bd_lease.check_active)
+     from tools.bot_desktop import browser as _bd_browser
+     return _bd_browser.running_instance_cdp_port(str(_bd_browser.profile_dir()),
+                                                  exclude_session=session_info["session_name"])
+@@ -857,8 +908,18 @@
+     timeout: int, _engine_override: Optional[str],
+ ) -> tuple[str, dict[str, Any]]:
+     """Build the agent-browser argv for ``session_info`` and run it once → ``(engine, result)``."""
++    from tools.bot_desktop import browser as _bd_browser, runtime as _bd_runtime
++
++    def screen_identity() -> tuple:
++        env = _bd_runtime.published_env()
++        return tuple(env.get(key) for key in ("DISPLAY", "XAUTHORITY"))
++
++    local = bool((session_info.get("features") or {}).get("local"))
++    initial_screen = screen_identity() if local else (None, None)
++    bd_port = None
+     # Cleanup stops the supervisor before closing the backend; keep it stopped.
+     if command != "close" and session_info.get("cdp_url"):
++        _bd_lease.check_active()
+         _cdp._ensure_cdp_supervisor(task_id)
+
+     # Every backend runs in this task's own daemon (``--session <name>``); Cloud/CDP adds
+@@ -882,14 +943,36 @@
+         if engine != "auto" and not _bt._is_camofox_mode():
+             backend_args += ["--engine", engine]
+
++    expected_screen = screen_identity() if local else (None, None)
++    expected_profile = str(_bd_browser.profile_dir()) if bd_port is not None else None
++
++    def check_target() -> None:
++        if ((initial_screen[0] and initial_screen != expected_screen)
++                or (expected_screen[0] and screen_identity() != expected_screen)
++                or (expected_profile is not None and (
++                    str(_bd_browser.profile_dir()) != expected_profile
++                    or _bd_browser.running_instance_cdp_port(
++                        expected_profile, exclude_session=session_info["session_name"]) != bd_port))):
++            reason = ("The shared browser target changed during this call. Observe the current desktop and "
++                      "verify any already issued effect before repeating it.")
++            if fence := _bd_lease.current_fence():
++                fence.refusal = reason
++            raise _bd_lease.HumanHasControl(reason)
++
+     argv = _agent_browser_argv(browser_cmd)
+     spawn_command, spawn_args, stdin_payload = _shim_safe_args(argv[0], command, args)
+     cmd_parts = argv + backend_args + ["--json", spawn_command] + spawn_args
+
+     try:
++        _bd_lease.check_active()
++        target = (check_target,) if initial_screen[0] or expected_screen[0] else ()
+         result = _unwrap_batch_result(
+-            _spawn_and_collect(task_id, session_info, cmd_parts, command, engine, timeout, stdin_payload), command)
++            _spawn_and_collect(task_id, session_info, cmd_parts, command, engine, timeout, stdin_payload, *target),
++            command)
++    except _bd_lease.HumanHasControl:
++        raise
+     except Exception as e:
++        _bd_lease.check_active()
+         _bt.logger.warning("browser '%s' exception: %s", command, e, exc_info=True)
+         result = {"success": False, "error": str(e)}
+     return engine, result
+@@ -905,11 +988,23 @@
+     """Run one agent-browser CLI command against the task's session; returns its parsed JSON.
+     ``timeout=None`` reads ``browser.command_timeout``; ``_engine_override`` forces an engine
+     for this call only (Lightpanda fallback retries with Chrome without touching global state)."""
++    return run_for_browser_route(task_id, lambda admission: _run_admitted_browser_command(
++        task_id, command, args or [], timeout, _engine_override, admission))
++
++
++def browser_outcome_unknown() -> dict[str, Any]:
++    return {"success": False, "code": "browser_outcome_unknown",
++            "error": "The browser command may have taken effect. Observe fresh browser state and verify "
++                     "the prior effect before repeating it."}
++
++
++def _run_admitted_browser_command(task_id: str, command: str, args: list[str], timeout: Optional[int],
++                                  engine_override: Optional[str], admission: _bd_lease.AgentFence) -> dict[str, Any]:
+     if timeout is None:
+         timeout = _bt._safe_command_timeout()
+-    args = args or []
+
+     preflight = _browser_command_preflight()
++    _bd_lease.check_active()
+     if "browser_cmd" not in preflight:
+         return preflight
+     browser_cmd = preflight["browser_cmd"]
+@@ -917,12 +1012,15 @@
+     for attempt in range(2):
+         try:
+             session_info = _get_session_info(task_id)
++        except _bd_lease.HumanHasControl as e:
++            return {"success": False, "error": str(e), "code": "human_has_control"}
+         except Exception as e:
++            _bd_lease.check_active()
+             _bt.logger.warning("Failed to create browser session for task=%s: %s", task_id, e)
+             return {"success": False, "error": f"Failed to create browser session: {e!s}"}
+         engine, result = run_fenced_pair(session_info, lambda: _dispatch_browser_command(
+-            task_id, session_info, browser_cmd, command, args, timeout, _engine_override))
+-        if result.get("code") == "human_has_control":
++            task_id, session_info, browser_cmd, command, args, timeout, engine_override), admission=admission)
++        if result.get("code") in {"human_has_control", "browser_outcome_unknown"}:
+             return result
+         # #115184: a protocol-level failure (exit 101 on a stale session daemon, empty/non-JSON
+         # output) poisons the cached local session record exactly like a timeout — recycle it
+@@ -930,6 +1028,10 @@
+         # ``close`` is exempt: a dead daemon is already closed, and cleanup must never spawn
+         # a fresh session just to close it.
+         if attempt == 0 and command != "close" and _is_recoverable_local_backend_failure(session_info, result):
++            if _shares_bot_desktop_browser(session_info):
++                # A lost response on the human's desktop is not proof the command failed.
++                admission.check()
++                return browser_outcome_unknown()
+             _bt.logger.warning("browser '%s' failed at the backend level (task=%s, rc=%s); recycling the session "
+                                "and retrying once", command, task_id, result.get("returncode"))
+             _recycle_local_session(task_id, session_info, _prepare_session_socket_dir(session_info["session_name"]),
+@@ -941,6 +1043,10 @@
+     # empty, non-JSON, nonzero rc, parsed).
+     fallback_reason = _lp._lightpanda_fallback_reason(engine, command, result)
+     if fallback_reason:
++        if command not in {"snapshot", "screenshot", "get"} and _shares_bot_desktop_browser(session_info):
++            admission.check()
++            return browser_outcome_unknown()
++        _bd_lease.check_active()
+         _bt.logger.info("Lightpanda fallback: retrying '%s' with Chrome (task=%s): %s", command, task_id, fallback_reason)
+         if command == "screenshot":  # separate Chrome session to the same URL
+             fallback_result = _lp._chrome_fallback_screenshot(task_id, args or [], timeout)
+diff --git a/tools/browser_use_cli.py b/tools/browser_use_cli.py
+--- a/tools/browser_use_cli.py
++++ b/tools/browser_use_cli.py
+@@ -442,6 +442,9 @@
+         return None
+     res = _run_browser_command(_backend_cache_key(task_id, session_name, sidecar), "get", ["cdp-url"],
+                                timeout=_get_open_command_timeout(first_open=True))
++    if (res or {}).get("code") == "human_has_control":
++        from tools.bot_desktop.lease import HumanHasControl
++        raise HumanHasControl(res["error"])
+     cdp = str(((res or {}).get("data") or {}).get("cdpUrl") or "") if (res or {}).get("success") else ""
+     if not cdp:
+         return (f"The local browser could not be started: {(res or {}).get('error') or 'agent-browser returned no CDP endpoint'} "
+@@ -561,7 +564,9 @@
+     if not force_local and (_quiet(_get_cloud_provider, object()) is not None
+                             or is_legacy_browser_use_cloud_config(_read_browser_cfg())):
+         return None
+-    cdp, err = _real_profile_cdp()
++    from tools.bot_desktop.lease import agent_call
++    with agent_call():
++        cdp, err = _real_profile_cdp()
+     if cdp and not err:
+         _set_cdp_env(env, cdp)
+         env[_BOT_DESKTOP_BROWSER_SENTINEL] = "1"
+@@ -652,6 +657,9 @@
+     still holding them, and on Windows ``run()``'s unbounded post-kill ``communicate()`` then
+     blocks on pipe EOF forever — so the tool call, plus its activity heartbeat, wedges (#106244).
+     """
++    from tools.bot_desktop.lease import check_active
++
++    check_active()
+     proc = subprocess.Popen(
+         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+         text=True, encoding="utf-8", errors="replace", env=env, **_group_popen_kwargs(),
+@@ -693,7 +701,19 @@
+ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
+                  task_id: Optional[str] = None, local: bool = False):
+     """Run Python code through the browser-use CLI, and return its output"""
+-    from agent.redact import redact_sensitive_text
++    from tools.bot_desktop import lease
++    from tools.registry import tool_result
++
++    try:
++        with lease.prepare_call():
++            return _browser_exec(code, session, timeout_s, task_id, local)
++    except lease.HumanHasControl as e:
++        return tool_result({"success": False, "code": "human_has_control", "error": str(e)})
++
++
++def _browser_exec(code: str, session: str, timeout_s: int, task_id: Optional[str], local: bool):
++    from tools.bot_desktop.lease import agent_call, check_active
++    from tools.browser_tool_session import browser_outcome_unknown
+     from tools.registry import tool_error, tool_result
+     if not code or not code.strip():
+         return tool_error("No code provided. Pass Python that uses the pre-imported helpers, e.g. new_tab(\"https://example.com\") then print(page_info()).")
+@@ -745,31 +765,30 @@
+     timeout = _clamp_timeout(timeout_s)
+     started = time.time()
+
+-    def dispatch() -> dict[str, Any]:
++    with agent_call() if bot_desktop_browser else contextlib.nullcontext():
+         _attach_vault_supervisor(env, task_id)
+         with _driven_daemons_lock:
+             _driven_daemons.add(env.get("BU_NAME", "default"))
++        check_active()
+         try:
+-            return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
++            proc = _run_cli_killing_process_group(cmd, code, env, timeout)
+         except subprocess.TimeoutExpired:
+-            return {"error_result": tool_error(
++            if bot_desktop_browser:
++                return tool_result(browser_outcome_unknown())
++            return tool_error(
+                 f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
+                 f"with a larger timeout_s (max {_MAX_TIMEOUT_S}), or split the work into several calls that "
+                 "append to workspace files — anything already written to the workspace is preserved."
+-            )}
++            )
+         except OSError as e:
+-            return {"error_result": tool_error(f"Failed to launch browser-use CLI: {e}")}
+-
+-    if bot_desktop_browser:
+-        from tools.browser_tool_session import run_fenced
+-        dispatched = run_fenced({"features": {"local": True}}, dispatch)
+-    else:
+-        dispatched = dispatch()
+-    if "proc" not in dispatched:
+-        if "error_result" in dispatched:
+-            return dispatched["error_result"]
+-        return tool_result(dispatched)
+-    proc = dispatched["proc"]
++            return tool_error(f"Failed to launch browser-use CLI: {e}")
++        check_active()  # before stdout processing or reading a screenshot from the harness
++        return _browser_exec_result(proc, workspace, session, started)
++
++
++def _browser_exec_result(proc, workspace, session, started):
++    from agent.redact import redact_sensitive_text
++    from tools.registry import tool_result
+
+     # browser_vault fill registers injected values with this forced model-egress
+     # boundary. Preserve raw stdout only for screenshot-path detection below.
+diff --git a/tools/computer_use/cua_backend_session.py b/tools/computer_use/cua_backend_session.py
+--- a/tools/computer_use/cua_backend_session.py
++++ b/tools/computer_use/cua_backend_session.py
+@@ -98,15 +98,18 @@
+     never start) -> fail fast, no ~3.5s backoff."""
+     import subprocess as _subprocess
+     import time as _time
++    from tools.bot_desktop.lease import check_active
+
+     backoff, last_err = 0.5, ""
+     for attempt in range(_CLI_ATTEMPTS):
++        check_active()  # a CLI transport backoff does not renew desktop admission
+         try:
+             proc = _subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                    timeout=max(15.0, timeout), creationflags=windows_hide_flags(), env=env,
+                                    stdin=_subprocess.DEVNULL, check=False)
+         except Exception as e:  # pragma: no cover - subprocess spawn failure
+             raise RuntimeError(f"cua-driver CLI fallback for {name} failed to spawn: {e}") from e
++        check_active()
+         out, err = (proc.stdout or "").strip(), proc.stderr or ""
+         last_err = out[:200] or err[:200]
+         if "daemon is not running" in out or "daemon is not running" in err:
+@@ -372,7 +375,11 @@
+                 loop.call_soon_threadsafe(event.set)
+
+     async def _call_tool_async(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+-        return _extract_tool_result(await self._session.call_tool(name, args))
++        from tools.bot_desktop.lease import check_active
++        check_active()  # the bridge's event loop may have queued this call
++        result = await self._session.call_tool(name, args)
++        check_active()
++        return _extract_tool_result(result)
+
+     # ── Capability detection ─────────────────────────────────────────
+     # See #47072.
+@@ -463,6 +470,7 @@
+         screenshot to a temp file (``screenshot_out_file``) so the daemon returns a tiny JSON body, not the
+         multi-megabyte base64 blob that congests the socket; ``_cli_result`` reads it back."""
+         import tempfile as _tempfile
++        from tools.bot_desktop.lease import check_active
+         from tools.computer_use import cua_backend as _cb
+         from tools.environments.local import _sanitize_subprocess_env
+
+@@ -481,13 +489,18 @@
+             socket_args = ["--socket", daemon.socket_path]
+         cmd = [driver_command, "call", name, json.dumps(call_args), *socket_args]
+         try:
+-            return _cli_result(_cli_run_json(cmd, _sanitize_subprocess_env(child_env), name, timeout), shot_file)
++            result = _cli_run_json(cmd, _sanitize_subprocess_env(child_env), name, timeout)
++            check_active()  # before reading the screenshot file
++            return _cli_result(result, shot_file)
+         finally:
+             if shot_file and os.path.exists(shot_file):
+                 with contextlib.suppress(OSError):
+                     os.remove(shot_file)
+
+     def call_tool(self, name: str, args: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
++        from tools.bot_desktop.lease import check_active
++
++        check_active()
+         if name not in self._LIFECYCLE_CALLS:
+             # A prior MCP timeout marks the session suspect (possibly wedged): recreate it so one timeout never
+             # poisons the run. Healthy sessions are never restarted here.
+@@ -501,6 +514,7 @@
+                     name, timeout, "cua-driver session not active on %s; (re)starting before call", restart=False)
+         if not self._started:
+             raise RuntimeError("cua-driver session not started")
++        check_active()  # startup/reconnect can wait before the first device dispatch
+         try:
+             result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
+         except concurrent.futures.TimeoutError as e:
+@@ -509,10 +523,12 @@
+             # Fail closed — the action may have taken effect on the remote screen, so never replay it here;
+             # surface the uncertainty instead (#74799).
+             self._timeout_suspect = True
++            check_active()
+             logger.warning("cua-driver MCP timed out on %s; marking session suspect "
+                            "for recreation before the next call", name)
+             return _outcome_unknown(name, e, "timeout_outcome_unknown")
+         except Exception as e:
++            check_active()
+             if self._is_transient_daemon_error(e):
+                 if name not in self._TRANSPORT_REPLAY_SAFE_TOOLS:
+                     self._notify_transport_reset()
+@@ -525,7 +541,9 @@
+             self._recreate_session(name, timeout, "cua-driver MCP session closed during %s; reconnecting once")
+             if name not in self._TRANSPORT_REPLAY_SAFE_TOOLS:
+                 return _outcome_unknown(name, e, "transport_outcome_unknown")
++            check_active()
+             result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
++        check_active()
+         # Remember only a SUCCESSFULLY declared identity: no stale recovery state.
+         declared_id, ok = args.get("session"), result.get("isError") is not True
+         if name == "start_session" and ok and isinstance(declared_id, str) and declared_id:
+@@ -537,7 +555,9 @@
+             if session_id and name not in self._LIFECYCLE_CALLS:
+                 logger.warning("cua-driver session %s ended during %s; reviving and retrying once", session_id, name)
+                 if self._redeclare_session(timeout, "cua-driver session %s could not be revived: %s"):
++                    check_active()
+                     result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
++                    check_active()
+         elif name == "end_session" and ok and declared_id == self._declared_session_id:
+             self._declared_session_id = None
+         return result
+diff --git a/tools/computer_use/tool.py b/tools/computer_use/tool.py
+--- a/tools/computer_use/tool.py
++++ b/tools/computer_use/tool.py
+@@ -199,15 +199,19 @@
+     return sid if get_hermes_home_override() is None else f"{sid}@{hermes_home_key()}"
+
+ def _get_backend(session_id: str = "") -> ComputerUseBackend:
++    from tools.bot_desktop.lease import check_active
++
+     bare_sid, sid = str(session_id or ""), _scoped_sid(session_id)
+     while True:
+         with _backend_lock:
++            check_active()
+             # Mode resolved under the cache lock; YOLO mutation never holds the approval lock while releasing it.
+             permission_mode = _cua_permission_mode(bare_sid)  # approval state is keyed by the Hermes session id
+             if sid == "" and _backend is not None and sid not in _backends:
+                 _install_backend(sid, _backend, permission_mode)  # fold the injection hook into the cache
+             if (cached := _backends.get(sid)) is None:
+                 backend = _new_backend(permission_mode)
++                check_active()
+                 backend.start()  # under the cache lock: one backend per session; a concurrent toggle releases it
+                 return _install_backend(sid, backend, permission_mode)
+             from tools.computer_use.cua_backend import backend_display_stale, desktop_identity
+@@ -323,14 +327,18 @@
+     session_id = str(kwargs.get("session_id") or "")  # approval-state / daemon-mode isolation key
+     # Bot Desktop lease: while a human drives the screen every action, capture included, is refused.
+     from tools.bot_desktop import lease as _bd_lease
+-    from tools.bot_desktop.runtime import ensure_started_for_tool as _bd_ensure_started
+-    def _refused(e: Exception) -> str:
++    try:
++        with _bd_lease.agent_call() as fence:
++            return _handle_admitted_action(action, args, session_id, fence.check)
++    except _bd_lease.HumanHasControl as e:
+         return json.dumps({"ok": False, "action": action, "code": "human_has_control", "error": str(e)})
+-    try:
+-        admitted = _bd_lease.assert_agent_may_act()
+-    except _bd_lease.HumanHasControl as e:
+-        return _refused(e)
+-    _bd_ensure_started()  # headless gateway: bring the profile's screen up before the backend probes DISPLAY
++
++
++def _handle_admitted_action(action: str, args: dict[str, Any], session_id: str, fence: Callable[[], None]) -> Any:
++    from tools.bot_desktop.runtime import ensure_started_for_tool
++
++    ensure_started_for_tool()  # the profile's screen must be up before the backend probes DISPLAY
++    fence()
+     if (err := _reject_unsafe(action, args)) is not None:
+         return err
+     scopes = ([action] if action in _ACTIONS and _ACTIONS[action].destructive else []) + (
+@@ -340,10 +348,12 @@
+             return err
+     # Acquire separately so startup errors retain the install hint; the stack
+     # releases the admitted call lock on every dispatch return or exception.
++    fence()  # approval may have waited for the operator
+     call = contextlib.ExitStack()
+     try:
+         backend = call.enter_context(_backend_for_call(session_id))
+     except Exception as e:
++        fence()  # withhold startup errors after an interrupted admission
+         from plugins.computer_use import DEFAULT_BACKEND, configured_backend_name
+         hint = ({"hint": "If the cua-driver binary is missing, run `hermes computer-use install`. If a Python "
+                          "dependency is missing, the error above shows the exact install command."}
+@@ -351,31 +361,13 @@
+         return json.dumps({"error": f"computer_use backend unavailable: {e}", **hint})
+     try:
+         with call:
+-            # Re-check under the dispatch lock: approval, backend start-up and lock waits above can take
+-            # seconds, and a human may have taken over meanwhile. A result produced after such a flip is
+-            # discarded too — it may picture what they typed.
+-            try:
+-                _bd_lease.assert_agent_may_act()
+-            except _bd_lease.HumanHasControl as e:
+-                return _refused(e)
+-
+-            def _fence() -> None:
+-                # Any lease transition since admission voids the frame — including a full take-over /
+-                # hand-back cycle that already finished: it still belongs to the human's turn. Capture
+-                # paths call this BEFORE the frame is persisted, spilled or sent to auxiliary vision.
+-                if _bd_lease.get().epoch != admitted.epoch:
+-                    raise _bd_lease.HumanHasControl(
+-                        "A human took over this desktop while the action ran; its result was discarded. "
+-                        "Tell the user what you need and re-capture once they hand back.")
+-            _fence()  # input actions never receive fence=; refuse before the device op starts
+-            result = _dispatch(backend, action, args, fence=_fence, session_id=session_id or None)
+-            _fence()
+-            return result
+-    except _bd_lease.HumanHasControl as e:
+-        return _refused(e)
++            fence()  # re-check after backend startup and after acquiring the session call lock
++            return _dispatch(backend, action, args, fence=fence, session_id=session_id or None)
+     except Exception as e:
++        fence()  # error strings can carry screen data too
+         logger.exception("computer_use %s failed", action)
+         return json.dumps({"error": f"{action} failed: {e}"})
++
+
+ def _request_approval(action: str, args: dict[str, Any]) -> Optional[str]:
+     """None if approved, else a JSON error string. The decision (yolo bypass, session/permanent grants, CLI prompt,
+@@ -746,6 +738,7 @@
+     # No follow-up capture after a failed action: a normal-looking screenshot would suggest success.
+     if not do_capture or not res.ok:
+         return _text_response(res)
++    fence()  # the input may have landed just before a takeover; do not start a follow-up screen read
+     try:
+         # Recapture the exact window when known: on Linux several unrelated windows may share an app name, so
+         # app-only recapture can switch targets.
+@@ -753,6 +746,7 @@
+         cap = backend.capture(mode=_capture_after_mode(), **(exact if None not in exact.values()
+                                                             else {"app": getattr(backend, "_last_app", None)}))
+     except Exception as e:
++        fence()
+         logger.warning("follow-up capture failed: %s", e)
+         return _text_response(res)
+     fence()  # a frame taken after a takeover never reaches the dedup cache nor the model

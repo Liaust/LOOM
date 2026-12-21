@@ -24,6 +24,7 @@ func newAgentPackCommand(opts *options) *cobra.Command {
 	cmd.PersistentFlags().StringVar(&packDir, "pack-dir", "", "AI LOOM pack root override")
 	cmd.AddCommand(newAgentPackStatusCommand(opts, &packDir))
 	cmd.AddCommand(newAgentPackValidateCommand(opts, &packDir))
+	cmd.AddCommand(newAgentPackSkillsCommand(opts, &packDir))
 	cmd.AddCommand(newAgentPackScaffoldWorkspaceCommand(opts, &packDir))
 	cmd.AddCommand(newAgentPackExportWorkspaceCommand(opts, &packDir))
 	return cmd

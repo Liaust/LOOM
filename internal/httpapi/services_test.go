@@ -6,24 +6,28 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"loom.local/loom/internal/serviceregistry"
 )
 
-func TestServiceRoutesRejectUnsupportedMethodsAndUnknownRegistrationActions(t *testing.T) {
+func TestOldServiceRoutesRefuseActionsBeforeResolvingAProvider(t *testing.T) {
 	handler := NewServer(Services{}, slog.Default()).Handler()
 	tests := []struct {
 		method, path, body string
 		want               int
 	}{
 		{http.MethodPost, "/v1/services", "{}", http.StatusMethodNotAllowed},
-		{http.MethodGet, "/v1/service-registrations/plan", "", http.StatusMethodNotAllowed},
-		{http.MethodPost, "/v1/service-registrations/deploy", "{}", http.StatusNotFound},
-		{http.MethodPost, "/v1/service-registrations/plan", "{\"registration\":{},\"command\":\"sh\"}", http.StatusBadRequest},
+		{http.MethodGet, "/v1/service-registrations/plan", "", http.StatusGone},
+		{http.MethodPost, "/v1/service-registrations/deploy", "{}", http.StatusGone},
+		{http.MethodPost, "/v1/service-registrations/plan", "{\"registration\":{},\"command\":\"sh\"}", http.StatusGone},
 		{http.MethodPost, "/v1/services/provider_test/status/extra", "{}", http.StatusNotFound},
-		{http.MethodPost, "/v1/service-registrations/plan/extra", "{}", http.StatusNotFound},
-		{http.MethodPost, "/v1/services/provider_test/status", "{} {}", http.StatusBadRequest},
-		{http.MethodPost, "/v1/service-registrations/plan", "{\"registration\":{}} {}", http.StatusBadRequest},
+		{http.MethodPost, "/v1/service-registrations/plan/extra", "{}", http.StatusGone},
+		{http.MethodPost, "/v1/services/provider_test/status", "{} {}", http.StatusGone},
+		{http.MethodPost, "/v1/services/provider_test/start", "{}", http.StatusGone},
+		{http.MethodPost, "/v1/services/provider_test/restart", "{}", http.StatusGone},
+		{http.MethodPost, "/v1/services/provider_test/stop", "{}", http.StatusGone},
+		{http.MethodPost, "/v1/services/provider_test/logs", "{}", http.StatusGone},
+		{http.MethodGet, "/v1/services/provider_test/status", "", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/services/provider_test/unknown", "{}", http.StatusNotFound},
+		{http.MethodPost, "/v1/service-registrations/plan", "{\"registration\":{}} {}", http.StatusGone},
 	}
 	for _, test := range tests {
 		request := httptest.NewRequest(test.method, test.path, strings.NewReader(test.body))
@@ -32,16 +36,5 @@ func TestServiceRoutesRejectUnsupportedMethodsAndUnknownRegistrationActions(t *t
 		if recorder.Code != test.want {
 			t.Fatalf("%s %s status=%d body=%s", test.method, test.path, recorder.Code, recorder.Body.String())
 		}
-	}
-}
-
-func TestServiceOperationAPIRejectsNegativeLogSelectors(t *testing.T) {
-	for _, input := range []ServiceOperationRequest{{Lines: -1}, {MaxBytes: -1}, {MaxAgeSeconds: -1}} {
-		if err := validateServiceOperationRequest(serviceregistry.OperationLogs, input); err == nil {
-			t.Fatalf("accepted negative selector: %#v", input)
-		}
-	}
-	if err := validateServiceOperationRequest(serviceregistry.OperationLogs, ServiceOperationRequest{}); err != nil {
-		t.Fatalf("reviewed defaults rejected: %v", err)
 	}
 }

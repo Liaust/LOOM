@@ -39,7 +39,7 @@ func TestProtectFolderWizardStagesPreflightReviewConfirmationMutation(t *testing
 	action := NewProtectFolderAction([]nodes.Node{{NodeID: "node_workspace", NodeKey: "workspace", DisplayName: "Studio Mac", Status: "active"}})
 	action.SetFieldValue("display_name", "Family Photos")
 	action.SetFieldValue("owner_node", "workspace")
-	action.SetFieldValue("target_path", "/Users/leonardo/Pictures")
+	action.SetFieldValue("target_path", "/Users/operator/Pictures")
 
 	model := Model{client: client, correlationID: "corr_test", keymap: DefaultKeyMap(), actionPanel: ActionPanelState{Lifecycle: ActionLifecyclePreview, Action: action}}
 	next, cmd := model.advanceActionPreview()
@@ -115,7 +115,7 @@ func TestProtectFolderBlockingReviewCannotConfirmAndCanCancel(t *testing.T) {
 func TestProtectFolderOfflineSemantics(t *testing.T) {
 	client := newFakePortalClient()
 	action := NewProtectFolderAction([]nodes.Node{{NodeKey: "workspace", Status: "active"}})
-	action.SetFieldValue("target_path", "/Users/leonardo/Documents")
+	action.SetFieldValue("target_path", "/Users/operator/Documents")
 	result, err := ExecutePortalAction(context.Background(), client, "corr_test", action, true, MainAvailability{State: MainAvailabilityOffline})
 	if err != nil || result.Status != ActionLifecycleFailed || !strings.Contains(result.ErrorMessage, "Main is offline") {
 		t.Fatalf("main-offline result = %#v err=%v", result, err)
@@ -124,7 +124,7 @@ func TestProtectFolderOfflineSemantics(t *testing.T) {
 		t.Fatal("main-offline action reached backend")
 	}
 
-	client.protectedPreflight = backupcontracts.PreflightRecord{PreflightID: "bpf_wait", Status: backupcontracts.PreflightStatusPending, TargetNodeID: "node_workspace", RequestedPath: "/Users/leonardo/Documents"}
+	client.protectedPreflight = backupcontracts.PreflightRecord{PreflightID: "bpf_wait", Status: backupcontracts.PreflightStatusPending, TargetNodeID: "node_workspace", RequestedPath: "/Users/operator/Documents"}
 	result = ActionExecutor{Client: client, CorrelationID: "corr_test"}.executeProtectedFolderProtect(context.Background(), action)
 	if result.Status != ActionLifecycleWaiting || !strings.Contains(result.Summary, "Waiting For Node") {
 		t.Fatalf("owner-offline pending request was not durable waiting state: %#v", result)
@@ -146,10 +146,10 @@ func TestProtectFolderOfflineSemantics(t *testing.T) {
 func TestNodesProtectedFoldersRenderLifecycleGroupsAndActions(t *testing.T) {
 	now := time.Date(2026, 8, 17, 12, 0, 0, 0, time.UTC)
 	records := []backupcontracts.ProtectedFolderRecord{
-		protectedFolderFixture("photos", "Photos", backupcontracts.ProtectedFolderStatusProtected, "/Users/leonardo/Pictures", now),
-		protectedFolderFixture("drafts", "Drafts", backupcontracts.ProtectedFolderStatusWaitingForNode, "/Users/leonardo/Drafts", time.Time{}),
+		protectedFolderFixture("photos", "Photos", backupcontracts.ProtectedFolderStatusProtected, "/Users/operator/Pictures", now),
+		protectedFolderFixture("drafts", "Drafts", backupcontracts.ProtectedFolderStatusWaitingForNode, "/Users/operator/Drafts", time.Time{}),
 		protectedFolderFixture("archive", "Archive", backupcontracts.ProtectedFolderStatusAttention, "/Volumes/Archive", time.Time{}),
-		protectedFolderFixture("old", "Old Folder", backupcontracts.ProtectedFolderStatusDisabled, "/Users/leonardo/Old", time.Time{}),
+		protectedFolderFixture("old", "Old Folder", backupcontracts.ProtectedFolderStatusDisabled, "/Users/operator/Old", time.Time{}),
 	}
 	state := ScreenState{Screen: ScreenNodes, Status: ScreenLoadLoaded, Data: ScreenData{Nodes: NodesData{
 		Nodes:            []nodes.Node{{NodeID: "node_workspace", NodeKey: "workspace", DisplayName: "Studio Mac", Status: "active", PresenceState: "online"}},
@@ -159,7 +159,7 @@ func TestNodesProtectedFoldersRenderLifecycleGroupsAndActions(t *testing.T) {
 		mode := testMode()
 		mode.TTY.Width = width
 		output := RenderScreenWithState(RenderInput{Mode: mode, Registry: actions.DefaultRegistry(), Screen: ScreenNodes, State: state, Width: width})
-		for _, want := range []string{"Protect Folder", "Protected Folders", "Active / Protected", "Waiting", "Attention", "Disabled", "Studio Mac", "/Users/leonardo/Pictures", "last_scan=", "last_backup=", "Active Watched Roots"} {
+		for _, want := range []string{"Protect Folder", "Protected Folders", "Active / Protected", "Waiting", "Attention", "Disabled", "Studio Mac", "/Users/operator/Pictures", "last_scan=", "last_backup=", "Active Watched Roots"} {
 			if !strings.Contains(output, want) {
 				t.Fatalf("width %d missing %q:\n%s", width, want, output)
 			}
@@ -187,7 +187,7 @@ func TestNodesProtectedFoldersRenderLifecycleGroupsAndActions(t *testing.T) {
 
 func TestPortalDeleteRefreshOmitsConvergedContractAndKeepsRetentionPromise(t *testing.T) {
 	client := newFakePortalClient()
-	record := protectedFolderFixture("old", "Old Folder", backupcontracts.ProtectedFolderStatusDisabled, "/Users/leonardo/Old", time.Time{})
+	record := protectedFolderFixture("old", "Old Folder", backupcontracts.ProtectedFolderStatusDisabled, "/Users/operator/Old", time.Time{})
 	client.protectedFolders = backupcontracts.ProtectedFolderListResult{
 		Folders: []backupcontracts.ProtectedFolderRecord{record},
 		Counts:  map[string]int{backupcontracts.ProtectedFolderStatusDisabled: 1},
@@ -219,8 +219,8 @@ func TestPortalDeleteRefreshOmitsConvergedContractAndKeepsRetentionPromise(t *te
 
 func completedProtectedFolderPreflight(blocking bool) backupcontracts.PreflightRecord {
 	record := backupcontracts.PreflightRecord{
-		PreflightID: "bpf_complete", TargetNodeID: "node_workspace", RequestedPath: "/Users/leonardo/Pictures", CanonicalPath: "/Users/leonardo/Pictures", Status: backupcontracts.PreflightStatusCompleted,
-		Result: &backupcontracts.PreflightResult{RequestedPath: "/Users/leonardo/Pictures", CanonicalPath: "/Users/leonardo/Pictures", Exists: true, Directory: true, Readable: true, FileCount: 42, DirectoryCount: 3, ApparentBytes: 1024, Policy: backupcontracts.PreflightPolicyEvidence{Profile: "managed", PolicyFiles: []string{".loomignore", "nested/.loomignore"}, IncludedCount: 40, IncludedBytes: 900, IgnoredCount: 2, IgnoredBytes: 124}},
+		PreflightID: "bpf_complete", TargetNodeID: "node_workspace", RequestedPath: "/Users/operator/Pictures", CanonicalPath: "/Users/operator/Pictures", Status: backupcontracts.PreflightStatusCompleted,
+		Result: &backupcontracts.PreflightResult{RequestedPath: "/Users/operator/Pictures", CanonicalPath: "/Users/operator/Pictures", Exists: true, Directory: true, Readable: true, FileCount: 42, DirectoryCount: 3, ApparentBytes: 1024, Policy: backupcontracts.PreflightPolicyEvidence{Profile: "managed", PolicyFiles: []string{".loomignore", "nested/.loomignore"}, IncludedCount: 40, IncludedBytes: 900, IgnoredCount: 2, IgnoredBytes: 124}},
 	}
 	if blocking {
 		record.Result.Findings = []backupcontracts.PreflightFinding{{Code: "path.unreadable", Severity: "error", Message: "Folder is not readable.", Blocking: true}}

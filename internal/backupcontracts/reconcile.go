@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"loom.local/loom/internal/communication"
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	agentwatchedroots "loom.local/loom/internal/nodeagent/watchedroots"
 	"loom.local/loom/internal/nodes"
@@ -108,9 +107,6 @@ func (s ReconcileService) queueNode(ctx context.Context, req requestctx.Context,
 				}
 			}
 			result := ReconcileQueueResult{NodeID: node.NodeID, DesiredRevision: revision, DesiredHash: desiredHash, Message: previous, Reused: true}
-			if err := s.recordQueueEvent(ctx, req, result, force); err != nil {
-				return ReconcileQueueResult{}, err
-			}
 			return result, nil
 		}
 	}
@@ -128,7 +124,7 @@ func (s ReconcileService) queueNode(ctx context.Context, req requestctx.Context,
 	if force || (found && !activeOrCompletedMessage(previous.Status)) {
 		idempotencyKey += ".attempt." + ids.NewCommunicationMessageID()
 	}
-	message, err := s.Communication.Enqueue(ctx, req, communication.EnqueueInput{NodeRef: node.NodeID, Kind: MessageKindProtectedFolderReconcile, PayloadJSON: payloadJSON, IdempotencyKey: idempotencyKey, ExpiresAt: &expiresAt, Metadata: json.RawMessage(`{"domain":"backup.protected_folder","operation":"reconcile"}`)})
+	message, err := s.Communication.Enqueue(ctx, req, communication.EnqueueInput{NodeRef: node.NodeID, Kind: MessageKindProtectedFolderReconcile, PayloadJSON: payloadJSON, IdempotencyKey: idempotencyKey, ExpiresAt: &expiresAt, Metadata: json.RawMessage(fmt.Sprintf(`{"domain":"backup.protected_folder","operation":"reconcile","retry_requested":%t}`, force))})
 	if err != nil {
 		return ReconcileQueueResult{}, err
 	}
@@ -136,19 +132,7 @@ func (s ReconcileService) queueNode(ctx context.Context, req requestctx.Context,
 		return ReconcileQueueResult{}, err
 	}
 	result := ReconcileQueueResult{NodeID: node.NodeID, DesiredRevision: revision, DesiredHash: desiredHash, Message: message}
-	if err := s.recordQueueEvent(ctx, req, result, force); err != nil {
-		return ReconcileQueueResult{}, err
-	}
 	return result, nil
-}
-
-func (s ReconcileService) recordQueueEvent(ctx context.Context, req requestctx.Context, result ReconcileQueueResult, retry bool) error {
-	eventType := events.TypeBackupDesiredQueued
-	if retry {
-		eventType = events.TypeBackupRetryRequested
-	}
-	_, err := events.NewService(s.DB).Append(ctx, events.AppendInput{EventType: eventType, EventLevel: "audit", Request: req, TargetKind: "node", TargetID: result.NodeID, Status: "queued", Payload: map[string]any{"desired_revision": result.DesiredRevision, "desired_hash": result.DesiredHash, "communication_message_id": result.Message.CommunicationMessageID, "reused": result.Reused}})
-	return err
 }
 
 func (s ReconcileService) desiredRoots(ctx context.Context, nodeID string) ([]ProtectedFolderDesiredRoot, error) {
@@ -280,19 +264,7 @@ func (s ReconcileService) ProjectAcknowledgement(ctx context.Context, ack commun
 			return err
 		}
 	}
-	if len(registrations) > 0 {
-		correlationID := ""
-		if ack.Message.CorrelationID != nil {
-			correlationID = *ack.Message.CorrelationID
-		}
-		req, err := requestctx.ResolveBootstrap(ctx, s.DB, correlationID)
-		if err != nil {
-			return err
-		}
-		if _, err := events.NewService(s.DB).Append(ctx, events.AppendInput{EventType: events.TypeBackupNodeApplied, EventLevel: "audit", Request: req, TargetKind: "node", TargetID: ack.Message.NodeID, Status: ack.Ack.AckStatus, Payload: map[string]any{"desired_revision": desired.Evidence.DesiredRevision, "applied_revision": result.Evidence.AppliedRevision, "communication_message_id": ack.Message.CommunicationMessageID}}); err != nil {
-			return err
-		}
-	}
+
 	return nil
 }
 

@@ -6,6 +6,8 @@ import (
 	"loom.local/loom/internal/boxregistry"
 )
 
+const managedCustodyMessage = "This is a managed recovery or transfer container. Browse it read-only; moving it requires its custody owner."
+
 type Input struct {
 	Action string `json:"action"`
 	Root   string `json:"root"`
@@ -14,28 +16,63 @@ type Input struct {
 	ToPath string `json:"to_path,omitempty"`
 }
 
+func (in Input) IsTransfer() bool {
+	return in.Action == "move" || in.Action == "copy"
+}
+
+func (in Input) CrossBoxTransfer() bool {
+	return in.IsTransfer() && boxregistry.IsBoxRef(in.Root) && boxregistry.IsBoxRef(in.ToRoot) && in.Root != in.ToRoot
+}
+
 type Review struct {
 	Input
-	Decision string    `json:"decision"`
-	Ordinary bool      `json:"ordinary"`
-	Project  *Project  `json:"project,omitempty"`
-	Related  []Project `json:"related,omitempty"`
-	Message  string    `json:"message"`
+	Decision string `json:"decision"`
+	Ordinary bool   `json:"ordinary"`
+	// SourceRevision is a weak stat hint. Execution checks its own source binding.
+	SourceRevision string    `json:"source_revision,omitempty"`
+	SourceKind     string    `json:"source_kind,omitempty"`
+	Project        *Project  `json:"project,omitempty"`
+	Related        []Project `json:"related,omitempty"`
+	Message        string    `json:"message"`
 }
 
 func Managed(root, relative string) bool {
 	if root != "storage" {
 		return false
 	}
-	part := strings.Split(relative, "/")[0]
-	return part == "" || part == ".loom" || part == "imports" || part == "backups" || part == "archive"
+	part, _, _ := strings.Cut(strings.ToLower(relative), "/")
+	return part == "" || part == ".loom" || part == "imports" || part == "backups" || part == "archive" || part == "boxes" || part == "exports" || part == ".loom-acceptance"
 }
 
 func Classify(in Input, from, to string, items []Project) Review {
-	r := Review{Input: in, Decision: "ordinary", Ordinary: true, Related: items, Message: "Ordinary source-bound file operation."}
-	if (in.Action == "move" || in.Action == "copy") && boxregistry.IsBoxRef(in.Root) && boxregistry.IsBoxRef(in.ToRoot) && in.Root != in.ToRoot {
-		r.Decision, r.Ordinary = "cross_box_unsupported", false
-		r.Message = "Cross-Box transfer requires an explicit source and destination review and is not supported by this operation. No files were changed."
+	if in.CrossBoxTransfer() {
+		return Review{Input: in, Decision: "cross_box_unsupported", Message: "Cross-Box transfer requires an explicit source and destination review and is not supported by this operation. No files were changed."}
+	}
+	r := Review{Input: in, Related: items}
+	switch {
+	case in.Root == "storage" && rootPath(in.Path):
+		r.Decision = "managed_custody"
+		r.Message = managedCustodyMessage
+		return r
+	case (in.Action != "inspect" && rootPath(in.Path)) || (in.IsTransfer() && rootPath(in.ToPath)):
+		r.Decision = "root_container"
+		r.Message = "Choose an exact entry within the root for a file change."
+		return r
+	case in.IsTransfer() && Managed(in.ToRoot, in.ToPath):
+		r.Decision = "managed_destination"
+		r.Message = "Choose a named content destination. Imports, backups and custody records are managed, not general writable folders."
+		return r
+	case in.IsTransfer() && !boxregistry.IsBoxRef(in.ToRoot) && in.ToRoot != "storage":
+		r.Decision = "unsupported_destination"
+		r.Message = "This destination requires its owning application or storage workflow."
+		return r
+	case !boxregistry.IsBoxRef(in.Root) && in.Root != "storage" && in.Root != "archive":
+		r.Decision = "unsupported_source"
+		r.Message = "Use the owning workflow to review changes to this source."
+		return r
+	case in.Action == "move" && Within(to, from):
+		r.Decision = "self_move"
+		r.Message = "Choose a destination outside the selected source."
 		return r
 	}
 	var exact *Project
@@ -44,7 +81,6 @@ func Classify(in Input, from, to string, items []Project) Review {
 		if p.Root == from {
 			if exact != nil {
 				r.Decision = "ambiguous_project"
-				r.Ordinary = false
 				r.Message = "Multiple registered identities occupy this path; resolve the registry mismatch first."
 				return r
 			}
@@ -54,70 +90,59 @@ func Classify(in Input, from, to string, items []Project) Review {
 	for _, p := range items {
 		if p.Root != from && Within(p.Root, from) || to != "" && Within(p.Root, to) {
 			r.Decision = "nested_projects"
-			r.Ordinary = false
-			r.Message = "The selected path contains or would replace a registered project. Select the exact project for a lifecycle operation."
+			r.Message = "The selected path contains or would replace a registered project. Select the exact project folder to change its location."
 			return r
 		}
 	}
 	if exact != nil {
 		p := *exact
 		r.Project = &p
-		r.Ordinary = false
 		if in.Action == "copy" {
 			r.Decision = "project_export"
-			r.Message = "Export a snapshot without changing the original project lifecycle or registering a duplicate identity."
+			r.Message = "Export a snapshot while keeping the original project and its registration."
 			return r
 		}
-		if p.Status == "archived" {
-			if in.Action == "move" && boxregistry.IsBoxRef(in.ToRoot) {
-				r.Decision = "restore_project"
-				r.Message = "Restore this project to Box. Its services and schedules remain stopped."
-			} else {
-				r.Decision = "archived_project"
-				r.Message = "This is a retained project. Browse it read-only, restore it, or explicitly export a working copy."
-			}
-			return r
-		}
-		if in.Action == "delete" || in.Action == "move" && in.ToRoot == "storage" {
-			r.Decision = "archive_project"
-			r.Message = "Archive this registered project with its runtime and recovery state, rather than moving its folder directly."
-		} else if in.Action == "inspect" {
+		switch {
+		case p.Status == "archived":
+			r.Decision = "archived_project"
+			r.Message = "Browse the retained original or export a working copy."
+		case in.Action == "delete" || in.Root == "storage" && in.Action != "inspect":
+			r.Decision = "registered_project"
+			r.Message = "This folder holds a registered project identity. Move the project to keep its identity and bindings."
+		case in.Action == "inspect":
 			r.Decision = "project"
-			r.Message = "Registered live project; ordinary child files remain editable."
-		} else {
+			r.Message = "Registered project folder."
+		case in.IsTransfer() && in.Root != in.ToRoot:
+			r.Project = nil
+			r.Decision = "copy_required"
+			r.Message = "Copy across origins to preserve the original project and its identity."
+		default:
 			r.Decision = "relocate_project"
-			r.Message = "Relocating a live project must update its registration and known runtime references."
+			r.Message = "Moving the project updates its current location and supported references."
 		}
 		return r
 	}
-	if in.Action == "move" && Managed(in.ToRoot, in.ToPath) {
-		r.Decision = "managed_destination"
-		r.Ordinary = false
-		r.Message = "Choose a named content destination. Imports, backups and custody records are managed, not general writable folders."
+	if in.Root == "archive" || Managed(in.Root, in.Path) {
+		r.Decision = "managed_custody"
+		r.Message = managedCustodyMessage
 		return r
 	}
-	if in.Root == "storage" {
-		if Managed(in.Root, in.Path) && !(strings.HasPrefix(in.Path, "imports/") && len(strings.Split(in.Path, "/")) >= 5) {
-			r.Decision = "managed_custody"
-			r.Ordinary = false
-			r.Message = "This is a managed recovery or transfer container. Browse it read-only; moving it requires its custody owner."
+	for _, p := range items {
+		if p.Status == "archived" && (Within(from, p.Root) || to != "" && Within(to, p.Root)) {
+			r.Decision = "retained_content"
+			r.Message = "The selected path is within a retained original."
 			return r
 		}
-		r.Decision = "retained_content"
-		r.Ordinary = false
-		r.Message = "Retained content is read-only. Use a reviewed relocation, restore or working-copy operation."
+	}
+	if in.IsTransfer() && in.Root != in.ToRoot {
+		r.Decision = "copy_required"
+		r.Message = "Use an explicit working copy across origins to keep the source."
 		return r
 	}
-	if in.Action == "move" && in.ToRoot == "storage" {
-		r.Decision = "archive_collection"
-		r.Ordinary = false
-		r.Message = "Retain this collection in named Storage without archiving its enclosing project."
-		for i := range items {
-			if Within(from, items[i].Root) && from != items[i].Root && (r.Project == nil || len(items[i].Root) > len(r.Project.Root)) {
-				p := items[i]
-				r.Project = &p
-			}
-		}
-	}
+
+	r.Decision, r.Ordinary = "ordinary", true
+	r.Message = "Ordinary source-bound file operation."
 	return r
 }
+
+func rootPath(relative string) bool { return relative == "" || relative == "." }

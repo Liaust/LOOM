@@ -11,6 +11,7 @@ import (
 
 type ApplicationProcessObservation struct {
 	ListenerOwned bool   `json:"listener_owned"`
+	Masked        bool   `json:"masked,omitempty"`
 	State         string `json:"state"`
 	PID           int    `json:"pid"`
 	UID           uint32 `json:"uid"`

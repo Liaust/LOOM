@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/nodeprofiles"
 	"loom.local/loom/internal/requestctx"
@@ -175,24 +174,6 @@ func (s Service) CreateEnrollmentToken(ctx context.Context, req requestctx.Conte
 	if err != nil {
 		return CreateEnrollmentTokenResult{}, err
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeNodeEnrollmentTokenCreated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    req.ScopeID,
-		TargetKind: "node_enrollment_token",
-		TargetID:   token.NodeEnrollmentTokenID,
-		Status:     token.Status,
-		Result:     "created",
-		Payload: map[string]any{
-			"node_enrollment_token_id": token.NodeEnrollmentTokenID,
-			"token_hint":               token.TokenHint,
-			"expires_at":               token.ExpiresAt,
-		},
-		VisibilityClass: "security",
-	}); err != nil {
-		return CreateEnrollmentTokenResult{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return CreateEnrollmentTokenResult{}, err
 	}
@@ -253,24 +234,6 @@ func (s Service) CreateEnrollmentRequest(ctx context.Context, req requestctx.Con
 		input.RequestedRuntimeClass, objectOrDefault(input.RequestedProfileJSON),
 		req.ActorID, now.Add(30*time.Minute), objectOrDefault(input.Metadata)))
 	if err != nil {
-		return EnrollmentRequest{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeNodeEnrollmentRequested,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    req.ScopeID,
-		TargetKind: "node_enrollment_request",
-		TargetID:   enrollment.NodeEnrollmentRequestID,
-		Status:     enrollment.Status,
-		Result:     "pending",
-		Payload: map[string]any{
-			"node_enrollment_request_id": enrollment.NodeEnrollmentRequestID,
-			"requested_node_key":         enrollment.RequestedNodeKey,
-			"requested_node_kind":        enrollment.RequestedNodeKind,
-		},
-		VisibilityClass: "security",
-	}); err != nil {
 		return EnrollmentRequest{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -375,46 +338,6 @@ func (s Service) ApproveEnrollment(ctx context.Context, req requestctx.Context, 
 		}
 	}
 
-	for _, eventInput := range []events.AppendInput{
-		{
-			EventType:  events.TypeNodeEnrollmentApproved,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    req.ScopeID,
-			TargetKind: "node_enrollment_request",
-			TargetID:   enrollment.NodeEnrollmentRequestID,
-			Status:     enrollment.Status,
-			Result:     "approved",
-			Payload: map[string]any{
-				"node_enrollment_request_id": enrollment.NodeEnrollmentRequestID,
-				"node_id":                    node.NodeID,
-				"node_key":                   node.NodeKey,
-			},
-			VisibilityClass: "security",
-		},
-		{
-			EventType:  events.TypeNodeCredentialIssued,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    req.ScopeID,
-			TargetKind: "node_credential",
-			TargetID:   credential.NodeCredentialID,
-			Status:     credential.Status,
-			Result:     "issued",
-			Payload: map[string]any{
-				"node_credential_id": credential.NodeCredentialID,
-				"node_id":            node.NodeID,
-				"credential_kind":    credential.CredentialKind,
-				"credential_hint":    credential.CredentialHint,
-			},
-			VisibilityClass: "security",
-		},
-	} {
-		if _, err := events.AppendTx(ctx, tx, eventInput); err != nil {
-			return ApproveEnrollmentResult{}, err
-		}
-	}
-
 	if err := tx.Commit(); err != nil {
 		return ApproveEnrollmentResult{}, err
 	}
@@ -501,10 +424,12 @@ func (s Service) IssueNodeCredential(ctx context.Context, req requestctx.Context
 			UPDATE security.node_auth_credentials
 			SET status = 'revoked',
 			    revoked_at = now(),
-			    revoked_reason = $2
+			    revoked_reason = $2,
+			    revoked_by_actor_id = $3, revoked_from_node_id = $4, revoked_in_scope_id = nullif($5, ''),
+			    revocation_correlation_id = nullif($6, '')
 			WHERE node_id = $1
 			  AND status = 'active'
-		`, node.NodeID, reason)
+		`, node.NodeID, reason, req.ActorID, req.OriginNodeID, req.ScopeID, req.CorrelationID)
 		if err != nil {
 			return IssueNodeCredentialResult{}, err
 		}
@@ -528,7 +453,7 @@ func (s Service) IssueNodeCredential(ctx context.Context, req requestctx.Context
 		credentialHash, tokenHint(credentialToken), req.ActorID,
 		mustJSON(map[string]any{
 			"source": "node_credential_issue",
-			"reason": reason,
+			"reason": reason, "revoked_existing": revoked,
 		})))
 	if err != nil {
 		return IssueNodeCredentialResult{}, err
@@ -547,50 +472,6 @@ func (s Service) IssueNodeCredential(ctx context.Context, req requestctx.Context
 		          created_at, updated_at, retired_at
 	`, node.NodeID))
 	if err != nil {
-		return IssueNodeCredentialResult{}, err
-	}
-
-	if revoked > 0 {
-		if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-			EventType:  events.TypeNodeCredentialRevoked,
-			EventLevel: "audit",
-			Request:    req,
-			ScopeID:    req.ScopeID,
-			TargetKind: "node",
-			TargetID:   node.NodeID,
-			Status:     node.CredentialStatus,
-			Result:     "revoked_existing",
-			Payload: map[string]any{
-				"node_id":             node.NodeID,
-				"node_key":            node.NodeKey,
-				"revoked_credentials": revoked,
-				"reason":              reason,
-			},
-			VisibilityClass: "security",
-		}); err != nil {
-			return IssueNodeCredentialResult{}, err
-		}
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeNodeCredentialIssued,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    req.ScopeID,
-		TargetKind: "node_credential",
-		TargetID:   credential.NodeCredentialID,
-		Status:     credential.Status,
-		Result:     "issued",
-		Payload: map[string]any{
-			"node_credential_id": credential.NodeCredentialID,
-			"node_id":            node.NodeID,
-			"node_key":           node.NodeKey,
-			"credential_kind":    credential.CredentialKind,
-			"credential_hint":    credential.CredentialHint,
-			"revoked_existing":   revoked,
-			"reason":             reason,
-		},
-		VisibilityClass: "security",
-	}); err != nil {
 		return IssueNodeCredentialResult{}, err
 	}
 
@@ -635,23 +516,6 @@ func (s Service) DenyEnrollment(ctx context.Context, req requestctx.Context, inp
 	if err != nil {
 		return EnrollmentRequest{}, err
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeNodeEnrollmentDenied,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    req.ScopeID,
-		TargetKind: "node_enrollment_request",
-		TargetID:   enrollment.NodeEnrollmentRequestID,
-		Status:     enrollment.Status,
-		Result:     "denied",
-		Payload: map[string]any{
-			"node_enrollment_request_id": enrollment.NodeEnrollmentRequestID,
-			"requested_node_key":         enrollment.RequestedNodeKey,
-		},
-		VisibilityClass: "security",
-	}); err != nil {
-		return EnrollmentRequest{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return EnrollmentRequest{}, err
 	}
@@ -686,14 +550,17 @@ func (s Service) DecommissionNode(ctx context.Context, req requestctx.Context, i
 	if err != nil {
 		return DecommissionNodeResult{}, err
 	}
+	previousPresence := node.PresenceState
 	credentialResult, err := tx.ExecContext(ctx, `
 		UPDATE security.node_auth_credentials
 		SET status = 'revoked',
 		    revoked_at = now(),
-		    revoked_reason = $2
+		    revoked_reason = $2,
+			    revoked_by_actor_id = $3, revoked_from_node_id = $4, revoked_in_scope_id = nullif($5, ''),
+			    revocation_correlation_id = nullif($6, '')
 		WHERE node_id = $1
 		  AND status = 'active'
-	`, node.NodeID, reason)
+	`, node.NodeID, reason, req.ActorID, req.OriginNodeID, req.ScopeID, req.CorrelationID)
 	if err != nil {
 		return DecommissionNodeResult{}, err
 	}
@@ -719,43 +586,18 @@ func (s Service) DecommissionNode(ctx context.Context, req requestctx.Context, i
 	if err != nil {
 		return DecommissionNodeResult{}, err
 	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeNodeCredentialRevoked,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    req.ScopeID,
-		TargetKind: "node",
-		TargetID:   node.NodeID,
-		Status:     node.CredentialStatus,
-		Result:     "decommissioned",
-		Payload: map[string]any{
-			"node_id":             node.NodeID,
-			"node_key":            node.NodeKey,
-			"revoked_credentials": revoked,
-			"reason":              reason,
-		},
-		VisibilityClass: "security",
-	}); err != nil {
-		return DecommissionNodeResult{}, err
-	}
-	if _, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeNodePresenceChanged,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    req.ScopeID,
-		TargetKind: "node",
-		TargetID:   node.NodeID,
-		Status:     node.PresenceState,
-		Result:     "retired",
-		Payload: map[string]any{
-			"node_id":        node.NodeID,
-			"node_key":       node.NodeKey,
-			"presence_state": node.PresenceState,
-			"reason":         reason,
-		},
-		VisibilityClass: "security",
-	}); err != nil {
-		return DecommissionNodeResult{}, err
+	if previousPresence != node.PresenceState {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO nodes.node_status_history
+			    (node_status_history_id, node_id, previous_presence_state, next_presence_state, reason_code, metadata)
+			VALUES ($1, $2, nullif($3, ''), $4, 'decommissioned',
+			    jsonb_build_object('actor_id',$5::text,'origin_node_id',$6::text,'scope_id',$7::text,
+			        'correlation_id',$8::text,'reason',$9::text,'revoked_credentials',$10::int))
+		`, "node_status_history_"+ids.NewEventID(), node.NodeID, previousPresence, node.PresenceState,
+			req.ActorID, req.OriginNodeID, req.ScopeID, req.CorrelationID, reason, revoked)
+		if err != nil {
+			return DecommissionNodeResult{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return DecommissionNodeResult{}, err

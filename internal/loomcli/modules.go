@@ -59,7 +59,7 @@ func newModuleCommand(opts *options) *cobra.Command {
 	registerInput := modules.RegisterPackageInput{}
 	registerCmd := &cobra.Command{
 		Use:   "register <package-path>",
-		Short: "Register a module package manifest without installing or exposing it",
+		Short: "Register a module package manifest",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			commandCtx, err := resolveCommandContext(opts)
@@ -87,7 +87,7 @@ func newModuleCommand(opts *options) *cobra.Command {
 	installInput := modules.InstallModuleInput{}
 	installCmd := &cobra.Command{
 		Use:   "install <module-ref>",
-		Short: "Install a registered native module on a target node without exposing capabilities",
+		Short: "Install a registered native module on a target node",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			commandCtx, err := resolveCommandContext(opts)
@@ -171,7 +171,7 @@ func newModuleCommand(opts *options) *cobra.Command {
 
 	cmd.AddCommand(&cobra.Command{
 		Use:   "enable <installation-ref>",
-		Short: "Enable a module installation while keeping its capabilities unexposed",
+		Short: "Enable a module installation",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			commandCtx, err := resolveCommandContext(opts)
@@ -196,7 +196,7 @@ func newModuleCommand(opts *options) *cobra.Command {
 
 	cmd.AddCommand(&cobra.Command{
 		Use:   "disable <installation-ref>",
-		Short: "Disable a module installation and its installed provider records",
+		Short: "Disable a module installation and its native namespaces",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			commandCtx, err := resolveCommandContext(opts)
@@ -243,116 +243,6 @@ func newModuleCommand(opts *options) *cobra.Command {
 			return nil
 		},
 	})
-
-	cmd.AddCommand(&cobra.Command{
-		Use:   "providers <installation-ref>",
-		Short: "List provider rows installed by a module installation",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			commandCtx, err := resolveCommandContext(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			envelope, err := commandCtx.Client.ListModuleInstallationProviders(ctx, commandCtx.CorrelationID, args[0])
-			if err != nil {
-				return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("transport.unavailable", "runtime", commandCtx.Config.SocketPath, "Could not list module installation providers.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderInstalledProviders(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	})
-
-	cmd.AddCommand(&cobra.Command{
-		Use:   "capabilities <installation-ref>",
-		Short: "List disabled capability endpoint rows installed by a module installation",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			commandCtx, err := resolveCommandContext(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			envelope, err := commandCtx.Client.ListModuleInstallationCapabilities(ctx, commandCtx.CorrelationID, args[0])
-			if err != nil {
-				return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("transport.unavailable", "runtime", commandCtx.Config.SocketPath, "Could not list module installation capabilities.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderInstalledCapabilities(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	})
-
-	capabilityCmd := &cobra.Command{
-		Use:   "capability",
-		Short: "Expose or disable capabilities installed by a module",
-	}
-	capabilityCmd.AddCommand(&cobra.Command{
-		Use:   "expose <installation-ref> <capability-ref>",
-		Short: "Explicitly expose one installed module capability to normal LOOM routing",
-		Args:  cobra.ExactArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			commandCtx, err := resolveCommandContext(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			envelope, err := commandCtx.Client.ExposeModuleCapability(ctx, commandCtx.CorrelationID, modules.ExposeModuleCapabilityInput{
-				InstallationRef: args[0],
-				CapabilityRef:   args[1],
-			})
-			if err != nil {
-				return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("transport.unavailable", "runtime", commandCtx.Config.SocketPath, "Could not expose module capability.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderModuleCapabilityExposure(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	})
-	capabilityCmd.AddCommand(&cobra.Command{
-		Use:   "disable <installation-ref> <capability-ref>",
-		Short: "Disable one exposed module capability",
-		Args:  cobra.ExactArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			commandCtx, err := resolveCommandContext(opts)
-			if err != nil {
-				return renderError(cmd, opts, correlation.Normalize(opts.correlationID), err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			envelope, err := commandCtx.Client.DisableModuleCapability(ctx, commandCtx.CorrelationID, modules.DisableModuleCapabilityInput{
-				InstallationRef: args[0],
-				CapabilityRef:   args[1],
-			})
-			if err != nil {
-				return renderError(cmd, opts, commandCtx.CorrelationID, loomerrors.Wrap("transport.unavailable", "runtime", commandCtx.Config.SocketPath, "Could not disable module capability.", err))
-			}
-			if opts.jsonOutput {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(envelope)
-			}
-			renderModuleCapabilityExposure(cmd, envelope.Data)
-			renderResponseMeta(cmd, opts, envelope.Meta)
-			return nil
-		},
-	})
-	cmd.AddCommand(capabilityCmd)
 
 	backupExportInput := modules.ExportModuleBackupInput{}
 	backupExportCmd := &cobra.Command{
@@ -498,9 +388,6 @@ func renderModuleRegistration(cmd *cobra.Command, registration modules.ModuleReg
 	fmt.Fprintf(cmd.OutOrStdout(), "Version: %s (%s)\n", registration.Version.Version, registration.Version.ModuleVersionID)
 	fmt.Fprintf(cmd.OutOrStdout(), "Package: %s\n", registration.Package.ModulePackageID)
 	fmt.Fprintf(cmd.OutOrStdout(), "Manifest hash: %s\n", registration.Version.ManifestHash)
-	fmt.Fprintf(cmd.OutOrStdout(), "Providers declared: %d\n", len(registration.Providers))
-	fmt.Fprintf(cmd.OutOrStdout(), "Capabilities declared: %d\n", len(registration.Capabilities))
-	fmt.Fprintf(cmd.OutOrStdout(), "Usage docs declared: %d\n", len(registration.UsageDocuments))
 	fmt.Fprintf(cmd.OutOrStdout(), "Backup hooks declared: %d\n", len(registration.BackupHooks))
 	if registration.Idempotent {
 		fmt.Fprintln(cmd.OutOrStdout(), "Result: already registered")
@@ -517,9 +404,6 @@ func renderModuleInspection(cmd *cobra.Command, detail modules.ModuleInspection)
 	fmt.Fprintf(cmd.OutOrStdout(), "Kind: %s\n", module.ModuleKind)
 	fmt.Fprintf(cmd.OutOrStdout(), "Status: %s\n", module.Status)
 	fmt.Fprintf(cmd.OutOrStdout(), "Versions: %d\n", len(detail.Versions))
-	fmt.Fprintf(cmd.OutOrStdout(), "Providers declared: %d\n", len(detail.Providers))
-	fmt.Fprintf(cmd.OutOrStdout(), "Capabilities declared: %d\n", len(detail.Capabilities))
-	fmt.Fprintf(cmd.OutOrStdout(), "Usage docs declared: %d\n", len(detail.UsageDocuments))
 	fmt.Fprintf(cmd.OutOrStdout(), "Backup hooks declared: %d\n", len(detail.BackupHooks))
 }
 
@@ -534,9 +418,6 @@ func renderModuleVersionInspection(cmd *cobra.Command, detail modules.ModuleVers
 	fmt.Fprintf(cmd.OutOrStdout(), "Manifest hash: %s\n", version.ManifestHash)
 	fmt.Fprintf(cmd.OutOrStdout(), "Requirements: %d\n", len(detail.Requirements))
 	fmt.Fprintf(cmd.OutOrStdout(), "Object types declared: %d\n", len(detail.ObjectTypes))
-	fmt.Fprintf(cmd.OutOrStdout(), "Providers declared: %d\n", len(detail.Providers))
-	fmt.Fprintf(cmd.OutOrStdout(), "Capabilities declared: %d\n", len(detail.Capabilities))
-	fmt.Fprintf(cmd.OutOrStdout(), "Usage docs declared: %d\n", len(detail.UsageDocuments))
 	fmt.Fprintf(cmd.OutOrStdout(), "Backup hooks declared: %d\n", len(detail.BackupHooks))
 }
 
@@ -548,8 +429,6 @@ func renderModuleInstallation(cmd *cobra.Command, detail modules.ModuleInstallat
 	fmt.Fprintf(cmd.OutOrStdout(), "Status: %s\n", installation.Status)
 	fmt.Fprintf(cmd.OutOrStdout(), "Target node: %s\n", installation.TargetNodeID)
 	fmt.Fprintf(cmd.OutOrStdout(), "Install scope: %s\n", installation.InstallScopeID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Providers installed: %d\n", len(detail.Providers))
-	fmt.Fprintf(cmd.OutOrStdout(), "Capabilities installed: %d\n", len(detail.Capabilities))
 	if detail.Health != nil {
 		fmt.Fprintf(cmd.OutOrStdout(), "Health: %s\n", detail.Health.HealthStatus)
 	}
@@ -563,51 +442,7 @@ func renderModuleHealth(cmd *cobra.Command, detail modules.ModuleHealthDetail) {
 	fmt.Fprintf(cmd.OutOrStdout(), "Status: %s\n", detail.Installation.Status)
 	fmt.Fprintf(cmd.OutOrStdout(), "Health: %s\n", detail.Health.HealthStatus)
 	fmt.Fprintf(cmd.OutOrStdout(), "Target node status: %s\n", detail.Health.TargetNodeStatus)
-	fmt.Fprintf(cmd.OutOrStdout(), "Providers: %d\n", detail.Health.ProviderCount)
-	fmt.Fprintf(cmd.OutOrStdout(), "Capabilities: %d\n", detail.Health.CapabilityCount)
 	fmt.Fprintf(cmd.OutOrStdout(), "Namespaces: %d\n", detail.Health.NamespaceCount)
-}
-
-func renderInstalledProviders(cmd *cobra.Command, providers []modules.InstalledProvider) {
-	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "PROVIDER\tSTATUS\tEXPOSURE\tHEALTH")
-	for _, provider := range providers {
-		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n", provider.CompactAddress, provider.Status, provider.ExposureStatus, provider.HealthStatus)
-	}
-	_ = writer.Flush()
-}
-
-func renderInstalledCapabilities(cmd *cobra.Command, capabilityList []modules.InstalledCapability) {
-	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "CAPABILITY\tSTATUS\tVERSION_STATUS\tEXPOSURE\tAUTH")
-	for _, capability := range capabilityList {
-		fmt.Fprintf(
-			writer,
-			"%s\t%s\t%s\t%s\t%d\n",
-			capability.CompactAddress,
-			capability.Status,
-			capability.VersionStatus,
-			capability.ExposureStatus,
-			capability.ExecutionAuthorizationLevel,
-		)
-	}
-	_ = writer.Flush()
-}
-
-func renderModuleCapabilityExposure(cmd *cobra.Command, result modules.ModuleCapabilityExposureResult) {
-	fmt.Fprintf(cmd.OutOrStdout(), "Module installation: %s\n", result.Installation.ModuleInstallationID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Module: %s\n", result.Version.ModuleID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Capability: %s\n", result.Capability.CompactAddress)
-	fmt.Fprintf(cmd.OutOrStdout(), "Provider: %s\n", result.Provider.CompactAddress)
-	fmt.Fprintf(cmd.OutOrStdout(), "Endpoint status: %s\n", result.Capability.Status)
-	fmt.Fprintf(cmd.OutOrStdout(), "Version status: %s\n", result.Capability.VersionStatus)
-	fmt.Fprintf(cmd.OutOrStdout(), "Exposure: %s\n", result.Capability.ExposureStatus)
-	if result.Health != nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "Health: %s\n", result.Health.HealthStatus)
-	}
-	if result.Message != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "Result: %s\n", result.Message)
-	}
 }
 
 func renderModuleBackupExports(cmd *cobra.Command, exports []modules.ModuleBackupExport) {

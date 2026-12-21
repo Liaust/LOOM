@@ -20,7 +20,6 @@ import (
 )
 
 func addProjectDeclarationCommands(parent *cobra.Command, opts *options, plan, status *cobra.Command) {
-	addProjectDeployCommand(parent, opts)
 	addProjectContextCommand(parent, opts)
 	legacyPlan, legacyStatus := plan.RunE, status.RunE
 	analyze := &cobra.Command{Use: "analyze <project-folder-or-ref>", Short: "Print the legacy read-only contract registration analysis", Args: cobra.ExactArgs(1), RunE: legacyPlan}
@@ -203,7 +202,7 @@ func addProjectDeclarationCommands(parent *cobra.Command, opts *options, plan, s
 	}
 	var input pc.DeclarationApplyRequest
 	var applyRefresh, applyWatchesOnly bool
-	apply := &cobra.Command{Use: "apply <project-folder-or-ref>", Short: "Apply a reviewed declaration or resume its original operation", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	apply := &cobra.Command{Use: "apply <project-folder-or-ref>", Short: "Replay the original request for a saved declaration operation", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if applyWatchesOnly && applyRefresh {
 			return fmt.Errorf("--watches-only cannot be combined with --refresh-projections")
 		}

@@ -1,5 +1,13 @@
 const intersects = (selection, from, to) => selection.ranges.some(range => range.from <= to && range.to >= from);
 
+// CodeMirror parses long notes in the background. Until a line is parsed we
+// can't distinguish a real embed or formula from an example in a code block.
+export function parsedMarkdownText(doc, tree) {
+  if (tree.length === doc.length) return doc.toString();
+  const last = doc.lineAt(tree.length);
+  return doc.sliceString(0, last.to === tree.length ? last.to : last.from);
+}
+
 // Presentation only: Lezer owns Markdown parsing; these spans never rewrite the
 // document. Limit work to the visible range, including its enclosing constructs.
 export function markdownPresentation(state, tree, from, to, focused) {
@@ -61,6 +69,7 @@ export function markdownPresentation(state, tree, from, to, focused) {
   } });
   for (let i = state.doc.lineAt(from).number; i <= state.doc.lineAt(to).number; i++) {
     const current = state.doc.line(i);
+    if (current.to > tree.length) break;
     if (frontmatter && current.from < frontmatter) continue;
     const syntax = tree.resolveInner(current.from + Math.min(1, current.length), 1);
     let code = false; for (let n = syntax; n; n = n.parent) if (['FencedCode', 'CodeBlock', 'InlineCode'].includes(n.name)) code = true;

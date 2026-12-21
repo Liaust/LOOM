@@ -82,7 +82,7 @@ func TestSetupCleanupPlanReadsSavedMainInventoryWithoutMutation(t *testing.T) {
 	manifest := filepath.Join(root, "config", "install.yaml")
 	planPath := filepath.Join(root, "main-plan.json")
 
-	planCommand := NewRootCommand()
+	planCommand := ownerTestRoot(newSetupCommand)
 	planStdout := &bytes.Buffer{}
 	planStderr := &bytes.Buffer{}
 	planCommand.SetOut(planStdout)
@@ -103,7 +103,7 @@ func TestSetupCleanupPlanReadsSavedMainInventoryWithoutMutation(t *testing.T) {
 		t.Fatalf("write saved setup plan fixture: %v", err)
 	}
 
-	cleanupCommand := NewRootCommand()
+	cleanupCommand := ownerTestRoot(newSetupCommand)
 	cleanupStdout := &bytes.Buffer{}
 	cleanupStderr := &bytes.Buffer{}
 	cleanupCommand.SetOut(cleanupStdout)
@@ -125,7 +125,7 @@ func TestSetupCleanupPlanReadsSavedMainInventoryWithoutMutation(t *testing.T) {
 }
 
 func TestSetupManifestPathCommand(t *testing.T) {
-	cmd := NewRootCommand()
+	cmd := ownerTestRoot(newSetupCommand)
 	stdout := &bytes.Buffer{}
 	stderr := &bytes.Buffer{}
 	home := filepath.Join(t.TempDir(), "home")
@@ -143,7 +143,7 @@ func TestSetupManifestPathCommand(t *testing.T) {
 }
 
 func TestSetupManifestPathCommandLaunchdServiceUsesHomeManifest(t *testing.T) {
-	cmd := NewRootCommand()
+	cmd := ownerTestRoot(newSetupCommand)
 	stdout := &bytes.Buffer{}
 	stderr := &bytes.Buffer{}
 	home := filepath.Join(t.TempDir(), "home")
@@ -166,7 +166,7 @@ func TestSetupManifestPathCommandLaunchdServiceUsesHomeManifest(t *testing.T) {
 }
 
 func TestSetupManifestInspectMissing(t *testing.T) {
-	cmd := NewRootCommand()
+	cmd := ownerTestRoot(newSetupCommand)
 	stdout := &bytes.Buffer{}
 	stderr := &bytes.Buffer{}
 	missing := filepath.Join(t.TempDir(), "missing.yaml")
@@ -471,11 +471,11 @@ func TestSetupApplyWorkspaceEnrollDryRunJSONCommand(t *testing.T) {
 }
 
 func TestSetupWorkspaceInstallDryRunJSONCommand(t *testing.T) {
-	cmd := NewRootCommand()
+	cmd := ownerTestRoot(newSetupCommand)
 	stdout := &bytes.Buffer{}
 	stderr := &bytes.Buffer{}
 	root := t.TempDir()
-	home := filepath.Join(root, "home", "leonardo")
+	home := filepath.Join(root, "home", "operator")
 	cmd.SetOut(stdout)
 	cmd.SetErr(stderr)
 	cmd.SetArgs([]string{

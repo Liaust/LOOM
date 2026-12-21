@@ -1,0 +1,21 @@
+{
+  "version": "2026.12.12",
+  "sourceCommit": "7ee53dbe2ecd10dd503a769da5d1395b4fa25e36",
+  "sourceLockSha256": "33e121e14eef72fdcfeb895658c4d33c29f011be0ddda8ce7d3301748d28ee97",
+  "runtimeArchiveSha256": "c2363b039994c1403366b236af4493517518df2c32783218fc8411c68658fb83",
+  "nodeSha256": "379a2d829d041ab291db86ee124787c9ed5b4865c5db890b5409da10c84dd751",
+  "nodeVersion": "24.24.0",
+  "sqliteVersion": "3.54.1",
+  "pnpmVersion": "12.15.0",
+  "pnpmArchiveSha512": "03d274260d11771faa414e2a5edc32493e6db68f483aed738b87c3937e676dce8359a86081b70ab45bd93ca1702f6aa0517197397fff857bfacffb29e9e98ef0",
+  "runtimeFiles": {
+    "openclaw.json": "609022ef76636506f7da4e37a3abc99e695f9b832f3ee5e3877c16b68d862a8d",
+    "package.json": "cf84c51bec726ab67f6c4acc98a36256bc13e954d7f8baaf11e2da623fa9832f",
+    "package-lock.json": "e3608e4c14d6f0ded6493ff9fe86d00f7ea8e3e1c38cb2dfc91c6723ee7466e5"
+  },
+  "bridgeFiles": {
+    "openclaw-2026.12.12.patch": "a43b29b7ea4bae60cc2cd0cd199c2b65cb5049983a46aa86333c660763d9dd52",
+    "loom-admission.ts": "d14830591bda5cb902f51653d89e96836452891ed25f0e590eafe47ff7348a67",
+    "loom-admission-scope.ts": "c1ff961eea519de7d384ed27995e9948024c88fa964d919e0e261538d373a674"
+  }
+}

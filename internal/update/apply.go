@@ -17,8 +17,8 @@ import (
 
 // NewOperationalPackageBackupVerifier adapts one exact verified operational
 // package to the existing injected update-backup verifier. The closure binds
-// the registered backup ref, manifest identity, and pre-update schema head;
-// Apply independently checks that schema head against its freshly built plan.
+// the registered backup ref, manifest identity and the package's own schema.
+// Apply separately checks compatibility with the live migration plan.
 func NewOperationalPackageBackupVerifier(expectedBackupRef, expectedManifestSHA256 string, expectedSchemaHead int64, forbiddenValues []string) BackupVerifier {
 	expectedBackupRef = strings.TrimSpace(expectedBackupRef)
 	forbiddenValues = append([]string(nil), forbiddenValues...)
@@ -42,10 +42,24 @@ func NewOperationalPackageBackupVerifier(expectedBackupRef, expectedManifestSHA2
 }
 
 func Apply(ctx context.Context, input ApplyInput) (ApplyResult, error) {
-	if input.Yes && !input.DryRun && (input.AllowNonProduction || isProductionMain(input.Runtime)) {
+	production := isProductionMain(input.Runtime)
+	confirmedProduction := input.Yes && production && !input.AllowNonProduction
+	planner := PlannerInput{Spec: input.Spec, Now: input.Now}
+	if confirmedProduction {
+		planner.ReadMigrationLedger = input.ReadMigrationLedger
+	}
+	if input.Yes && !input.DryRun && (input.AllowNonProduction || production) {
 		spec, _, err := normalizeSpec(input.Spec)
 		if err != nil {
 			return ApplyResult{}, err
+		}
+		if confirmedProduction {
+			if planner.ReadMigrationLedger == nil {
+				return refuseApply(ApplyResult{}, "production update requires a live migration ledger reader")
+			}
+			// A hint can express the caller's expectation, but only the
+			// installed ledger can establish the version used by Apply.
+			planner.Spec.CurrentMigrationVersion = nil
 		}
 		lease, err := acquireActivationLease(spec.StateDir)
 		if err != nil {
@@ -54,7 +68,7 @@ func Apply(ctx context.Context, input ApplyInput) (ApplyResult, error) {
 		defer lease.Close()
 	}
 	now := currentTime(input.Now)
-	plan, err := Plan(ctx, PlannerInput{Spec: input.Spec, Now: input.Now})
+	plan, activeRelease, err := planUpdate(ctx, planner)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -71,11 +85,18 @@ func Apply(ctx context.Context, input ApplyInput) (ApplyResult, error) {
 	if !input.Yes {
 		return refuseApply(result, "update apply requires --yes")
 	}
-	if !input.AllowNonProduction && !isProductionMain(input.Runtime) {
+	if production && input.AllowNonProduction {
+		return refuseApply(result, productionDrillRefusal)
+	}
+	if !input.AllowNonProduction && !production {
 		return refuseApply(result, "update apply requires the production main runtime; pass --allow-non-production only for dev drills")
 	}
 	if plan.Status == PlanStatusBlocked {
 		return refuseApply(result, "update plan is blocked")
+	}
+	if production && !input.DryRun && input.Spec.CurrentMigrationVersion != nil &&
+		*input.Spec.CurrentMigrationVersion != plan.Migrations.CurrentVersion {
+		return refuseApply(result, "recorded migration version does not match --current-migration")
 	}
 	if input.SkipBackup && !input.AllowNonProduction {
 		return refuseApply(result, "production update cannot skip backup")
@@ -98,7 +119,6 @@ func Apply(ctx context.Context, input ApplyInput) (ApplyResult, error) {
 			}
 			defer lease.Close()
 		}
-		production := !input.AllowNonProduction && isProductionMain(input.Runtime)
 		backupRef := strings.TrimSpace(input.BackupRef)
 		if production && backupRef == "" {
 			return refuseApply(result, "production update apply requires --backup-ref for the registered backup operation")
@@ -117,6 +137,7 @@ func Apply(ctx context.Context, input ApplyInput) (ApplyResult, error) {
 
 		var verification maintenance.BackupVerification
 		var err error
+		verifyStarted := time.Now()
 		if input.BackupVerifier != nil {
 			verification, err = input.BackupVerifier(ctx, BackupVerificationInput{
 				BackupPath: input.BackupPath,
@@ -129,18 +150,26 @@ func Apply(ctx context.Context, input ApplyInput) (ApplyResult, error) {
 			// the coordinating operator process.
 			verification, err = maintenance.VerifyBackupDirectory(ctx, input.BackupPath)
 		}
+		manifest.Metadata["backup_verification_elapsed"] = time.Since(verifyStarted).String()
 		if err != nil {
 			return result, err
 		}
 		if verification.Status != maintenance.VerificationSucceeded {
 			return refuseApply(result, "backup verification failed; run loom backup verify for details")
 		}
-		if verification.ManifestSchema == maintenance.OperationalBackupManifestSchema {
-			if !operationalPackageCompatibleWithPlan(plan) {
-				return refuseApply(result, "operational package requires a valid operational-only release backup-scope declaration; use a complete backup")
-			}
-			if verification.CurrentMigration == nil || *verification.CurrentMigration != plan.Migrations.CurrentVersion {
-				return refuseApply(result, "operational package schema head does not match the current update plan")
+		operational := verification.ManifestSchema == maintenance.OperationalBackupManifestSchema
+		if operational && !operationalPackageCompatibleWithPlan(plan) {
+			return refuseApply(result, "operational package requires a valid operational-only release backup-scope declaration; use a complete backup")
+		}
+		// Code-only rollback keeps the live database. Only a proven zero
+		// migration plan can reuse a package from an earlier schema.
+		m := plan.Migrations
+		codeOnly := m.Evidence != nil && m.Evidence.PendingCountKnown && m.Pending == 0 &&
+			!m.WillApply && m.TargetLatestVersion == m.CurrentVersion
+		if operational || !codeOnly {
+			head := verification.CurrentMigration
+			if head == nil || *head < 0 || *head > m.CurrentVersion || (!codeOnly && *head != m.CurrentVersion) {
+				return refuseApply(result, "backup schema head does not match the current update plan")
 			}
 		}
 		if production {
@@ -154,7 +183,7 @@ func Apply(ctx context.Context, input ApplyInput) (ApplyResult, error) {
 		}
 		result.Changed = append(result.Changed, UpdateChange{Step: "backup", Status: "verified", Path: input.BackupPath})
 	}
-	if !input.AllowNonProduction && isProductionMain(input.Runtime) && input.Maintenance == nil && maintenancePolicyRequestsPause(input.MaintenancePolicy) {
+	if production && input.Maintenance == nil && maintenancePolicyRequestsPause(input.MaintenancePolicy) {
 		return refuseApply(result, "production update requires a maintenance coordinator for pause/resume")
 	}
 
@@ -164,6 +193,15 @@ func Apply(ctx context.Context, input ApplyInput) (ApplyResult, error) {
 		result.Manifest = manifest
 		result.Changed = append(result.Changed, UpdateChange{Step: "apply", Status: "dry_run", Message: "No production state was changed."})
 		return result, nil
+	}
+
+	if production {
+		if err := verifyActivationLedger(ctx, plan, planner.ReadMigrationLedger); err != nil {
+			return refuseApply(result, err.Error())
+		}
+	}
+	if err := verifyActiveRelease(plan.Spec, activeRelease); err != nil {
+		return refuseApply(result, err.Error())
 	}
 
 	paths := manifestPaths(plan.Spec.StateDir, updateID)
@@ -209,13 +247,25 @@ func Apply(ctx context.Context, input ApplyInput) (ApplyResult, error) {
 		return failApply(result, paths, manifest, "maintenance_window", err)
 	}
 
+	if production {
+		if err := verifyActivationLedger(ctx, plan, planner.ReadMigrationLedger); err != nil {
+			return failApply(result, paths, manifest, "migration_ledger", err)
+		}
+		result.Changed = append(result.Changed, UpdateChange{Step: "migration_ledger", Status: "verified"})
+	}
+	if err := verifyActiveRelease(plan.Spec, activeRelease); err != nil {
+		return failApply(result, paths, manifest, "active_release_binding", err)
+	}
 	if err := switchActiveRelease(plan.Spec.ActivePath, plan.Target.Path); err != nil {
 		return failApply(result, paths, manifest, "switch_release", err)
 	}
 	result.Changed = append(result.Changed, UpdateChange{Step: "switch_release", Status: "changed", Path: plan.Spec.ActivePath})
 
 	if !input.SkipRebuild {
-		if _, err := runner(ctx, "sudo", "nixos-rebuild", "switch", "--flake", flakeArgument(plan.Target.Path, plan.Nix.TargetFlakeOutput), "--show-trace"); err != nil {
+		switchStarted := time.Now()
+		_, err := runner(ctx, "sudo", "nixos-rebuild", "switch", "--flake", flakeArgument(plan.Target.Path, plan.Nix.TargetFlakeOutput), "--show-trace")
+		manifest.Metadata["nixos_rebuild_elapsed"] = time.Since(switchStarted).String()
+		if err != nil {
 			return failApply(result, paths, manifest, "nixos_rebuild", err)
 		}
 		result.Changed = append(result.Changed, UpdateChange{Step: "nixos_rebuild", Status: "changed", Message: "nixos-rebuild switch completed."})
@@ -320,11 +370,6 @@ func maintenanceWindowChangeMessage(window MaintenanceWindow) string {
 
 func manifestFromPlan(updateID string, plan UpdatePlan, input ApplyInput, status string, now time.Time) UpdateManifest {
 	active := plan.Active
-	if resolvedActive := resolvedSymlinkTarget(plan.Spec.ActivePath); resolvedActive != "" {
-		active.Path = resolvedActive
-		active.ReleaseID = releaseID(resolvedActive, active.Version, active.Commit)
-		active.Source = "active_path_resolved"
-	}
 	metadata := map[string]any{
 		"schema_version":        "loom.update.apply.metadata.v0.5.1",
 		"active_path":           plan.Spec.ActivePath,
@@ -527,6 +572,8 @@ func defaultCommandRunner(ctx context.Context, name string, args ...string) ([]b
 	}
 	return output, nil
 }
+
+const productionDrillRefusal = "--allow-non-production is unavailable on the production main runtime"
 
 func isProductionMain(runtime RuntimeIdentity) bool {
 	environment := strings.ToLower(strings.TrimSpace(runtime.Environment))

@@ -19,6 +19,7 @@ REVISION = "d923a5eb487a17c0a68801bba9ef0f56c81040a8"
 CONTEXT_DIRECTORIES = ("protocols", "context", ".agents/skills", "skills/installed")
 BOX_CONTEXT_PATHS = {".loom/box.yaml", "AGENTS.md", "SOUL.md", "USER.md", "MEMORY.md", *CONTEXT_DIRECTORIES}
 PROFILE_INVENTORY_SCHEMA = "loom.hermes.profile-critical-inventory.v1"
+PROFILE_INVENTORY_DIGEST_SCHEMA = "loom.hermes.profile-critical-inventory.v2"
 PROFILE_CRITICAL_TREES = {"memories", "sessions", "skills", "home", "cron", "context", "protocols", ".agents"}
 
 
@@ -114,8 +115,15 @@ def selected_profile_inventory(home, output, profiles):
                 selected[parts[1]].append(name)
     if any(not paths for paths in selected.values()):
         raise ValueError("native profile has no selected critical inventory")
-    return {"schema": PROFILE_INVENTORY_SCHEMA,
-            "profiles": {profile: sorted(paths) for profile, paths in selected.items()}}
+    return compact_profile_inventory(selected)
+
+
+def compact_profile_inventory(profiles):
+    digests = {}
+    for profile, paths in profiles.items():
+        canonical = json.dumps(sorted(paths), separators=(",", ":")).encode("ascii")
+        digests[profile] = {"count": len(paths), "sha256": hashlib.sha256(canonical).hexdigest()}
+    return {"schema": PROFILE_INVENTORY_DIGEST_SCHEMA, "profiles": digests}
 
 
 def verify_profile_inventory(manifest, archive):
@@ -124,20 +132,25 @@ def verify_profile_inventory(manifest, archive):
     inventory = manifest["profile_inventory"]
     profiles = manifest["profiles"]
     if (not isinstance(inventory, dict) or set(inventory) != {"schema", "profiles"}
-            or inventory["schema"] != PROFILE_INVENTORY_SCHEMA
+            or inventory["schema"] not in (PROFILE_INVENTORY_SCHEMA, PROFILE_INVENTORY_DIGEST_SCHEMA)
             or not isinstance(inventory["profiles"], dict)
             or not isinstance(profiles, list)
             or any(not isinstance(p, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", p) for p in profiles)
             or len(set(profiles)) != len(profiles) or set(inventory["profiles"]) != set(profiles)):
         raise ValueError("invalid native profile inventory")
-    expected = set()
-    for profile, paths in inventory["profiles"].items():
-        if (not isinstance(paths, list) or not paths
-                or any(not critical_profile_path(name) for name in paths)
-                or paths != sorted(set(paths))):
-            raise ValueError("invalid native profile critical paths")
-        expected.update("profiles/" + profile + "/" + name for name in paths)
+    legacy_inventory = inventory["schema"] == PROFILE_INVENTORY_SCHEMA
+    for record in inventory["profiles"].values():
+        if legacy_inventory:
+            if (not isinstance(record, list) or not record
+                    or any(not critical_profile_path(name) for name in record)
+                    or record != sorted(set(record))):
+                raise ValueError("invalid native profile critical paths")
+        elif (not isinstance(record, dict) or set(record) != {"count", "sha256"}
+              or type(record["count"]) is not int or record["count"] <= 0
+              or not isinstance(record["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", record["sha256"])):
+            raise ValueError("invalid native profile inventory digest")
     actual, required = set(), {"config.yaml", "state.db"}
+    by_profile = {profile: [] for profile in profiles}
     for entry in archive.infolist():
         parts = entry.filename.split("/")
         critical = (len(parts) >= 3 and parts[0] == "profiles" and parts[1] in inventory["profiles"]
@@ -148,7 +161,11 @@ def verify_profile_inventory(manifest, archive):
                 or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)):
             raise ValueError("invalid native profile ZIP member")
         actual.add(entry.filename)
-    if actual != expected | required:
+        if critical:
+            by_profile[parts[1]].append("/".join(parts[2:]))
+    observed = ({profile: sorted(paths) for profile, paths in by_profile.items()}
+                if legacy_inventory else compact_profile_inventory(by_profile)["profiles"])
+    if not required.issubset(actual) or observed != inventory["profiles"]:
         raise ValueError("native profile critical inventory differs")
     return "verified_native_selected_critical_inventory"
 
@@ -383,7 +400,7 @@ def capture(workspace, state, destination, binary, signing_key, external_context
         canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
         envelope = (json.dumps({"manifest": manifest, "signature": key.sign(canonical).hex()}, sort_keys=True) + "\n").encode()
         if len(envelope) > 1 << 20:
-            raise ValueError("native manifest exceeds bound")
+            raise CaptureValidationError("size_limit", "manifest.json", "manifest_publish")
         (package / "manifest.json").write_bytes(envelope)
         for path in package.iterdir():
             with path.open("rb") as stream:

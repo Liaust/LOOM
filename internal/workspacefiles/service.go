@@ -29,6 +29,7 @@ var (
 	ErrInvalidPath   = errors.New("files: invalid relative path")
 	ErrUnknownRoot   = errors.New("files: unknown root")
 	ErrInvalidCursor = errors.New("files: cursor expired or directory changed; restart listing")
+	ErrSearchBusy    = errors.New("files: active filename searches have reached capacity; try again shortly")
 	ErrNotDirectory  = errors.New("files: not a directory")
 	ErrNotRegular    = errors.New("files: not a regular file")
 	ErrRootChanged   = errors.New("files: configured root identity changed")
@@ -71,6 +72,7 @@ type Entry struct {
 	Size         int64     `json:"size"`
 	ModifiedAt   time.Time `json:"modified_at"`
 	Revision     string    `json:"revision"`
+	ReadOnly     bool      `json:"read_only,omitempty"`
 }
 
 type ListInput struct {
@@ -93,6 +95,9 @@ type Page struct {
 // Service holds only bounded, short-lived directory handles for pagination.
 // Root configuration remains with the existing daemon owner, not a new registry.
 type Service struct {
+	// StorageWrite can restrict ordinary writes beneath the configured Storage
+	// root, for example to preserve service-owned directories.
+	StorageWrite func(context.Context, Root, string) error
 	Applications ApplicationFiles
 	Roots        []Root
 	LeaseTTL     time.Duration
@@ -118,20 +123,21 @@ type rootBinding struct {
 }
 
 type directoryLease struct {
-	root        Root
-	rootHandle  *os.Root
-	directory   *os.File
-	info        fs.FileInfo
-	relative    string
-	limit       int
-	showIgnored bool
-	pending     []os.DirEntry
-	eof         bool
-	sequence    int
-	lastInput   int
-	lastPage    Page
-	used        time.Time
-	owner       *Service
+	root         Root
+	rootHandle   *os.Root
+	directory    *os.File
+	info         fs.FileInfo
+	relative     string
+	limit        int
+	showIgnored  bool
+	statRevision bool
+	pending      []os.DirEntry
+	eof          bool
+	sequence     int
+	lastInput    int
+	lastPage     Page
+	used         time.Time
+	owner        *Service
 
 	applicationSelection *boxregistry.ResolvedSelection
 }
@@ -152,6 +158,10 @@ func (s *Service) ListRoots(ctx context.Context) ([]Root, error) {
 		}
 		handle, err := s.openRoot(root)
 		root.Available = err == nil
+		if root.Ref == "storage" {
+			root.Writable = root.Available && s.checkWrite(ctx, root, ".") == nil
+			root.ReadOnly = !root.Writable
+		}
 		if handle != nil {
 			_ = handle.Close()
 		}
@@ -196,7 +206,7 @@ func (s *Service) Stat(ctx context.Context, ref, relative string) (Entry, error)
 	if err != nil {
 		return Entry{}, err
 	}
-	return entry(relative, info), nil
+	return revisionEntry(relative, info, wantsStatRevision(ctx))
 }
 
 // Open returns a confined regular-file descriptor. It never retrieves an older
@@ -240,7 +250,12 @@ func (s *Service) Open(ctx context.Context, ref, relative string) (*os.File, Ent
 		_ = file.Close()
 		return nil, Entry{}, err
 	}
-	return file, entry(relative, info), nil
+	metadata, err := revisionEntry(relative, info, wantsStatRevision(ctx))
+	if err != nil {
+		_ = file.Close()
+		return nil, Entry{}, err
+	}
+	return file, metadata, nil
 }
 
 func (s *Service) List(ctx context.Context, input ListInput) (Page, error) {
@@ -267,6 +282,7 @@ func (s *Service) List(ctx context.Context, input ListInput) (Page, error) {
 	if input.Limit < 1 || input.Limit > MaxLimit {
 		return Page{}, fmt.Errorf("%w: limit must be between 1 and %d", ErrInvalidPath, MaxLimit)
 	}
+	statRevision := wantsStatRevision(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -282,7 +298,7 @@ func (s *Service) List(ctx context.Context, input ListInput) (Page, error) {
 			return Page{}, ErrInvalidCursor
 		}
 		lease = s.leases[selected.Lease]
-		if lease == nil || lease.root != root || lease.relative != input.Path || lease.limit != input.Limit || lease.showIgnored != input.ShowIgnored {
+		if lease == nil || lease.root != root || lease.relative != input.Path || lease.limit != input.Limit || lease.showIgnored != input.ShowIgnored || lease.statRevision != statRevision {
 			return Page{}, ErrInvalidCursor
 		}
 		if !lease.current() {
@@ -301,6 +317,7 @@ func (s *Service) List(ctx context.Context, input ListInput) (Page, error) {
 		if err != nil {
 			return Page{}, err
 		}
+		lease.statRevision = statRevision
 		selected.Lease = rand.Text()
 		defer func() {
 			if s.leases[selected.Lease] != lease {
@@ -343,7 +360,12 @@ func (s *Service) List(ctx context.Context, input ListInput) (Page, error) {
 			s.remove(selected.Lease)
 			return Page{}, infoErr
 		}
-		page.Entries = append(page.Entries, entry(relative, info))
+		metadata, err := revisionEntry(relative, info, statRevision)
+		if err != nil {
+			s.remove(selected.Lease)
+			return Page{}, err
+		}
+		page.Entries = append(page.Entries, metadata)
 	}
 	if len(lease.pending) == 0 && !lease.eof {
 		lease.pending, err = lease.directory.ReadDir(1)
@@ -586,9 +608,21 @@ func (l *directoryLease) close() {
 }
 func (s *Service) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for id := range s.leases {
 		s.remove(id)
+	}
+	s.mu.Unlock()
+	s.searchMu.Lock()
+	searches := s.searches
+	s.searches = nil
+	s.searchMu.Unlock()
+	for _, lease := range searches {
+		lease.mu.Lock()
+		if lease.directory != nil {
+			lease.directory.close()
+			lease.directory = nil
+		}
+		lease.mu.Unlock()
 	}
 	return nil
 }

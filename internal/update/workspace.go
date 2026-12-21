@@ -660,11 +660,43 @@ func runWorkspaceHealthChecks(ctx context.Context, runner CommandRunner, spec Wo
 		return fmt.Errorf("node-agent heartbeat failed: %w", err)
 	}
 	if strings.TrimSpace(spec.MainHost) != "" {
-		if err := runJSONOK(ctx, runner, "ssh", spec.MainHost, "loom", "--json", "node", "health", spec.NodeKey); err != nil {
+		nodeCommand, err := workspaceNodeHealthCommand(ctx, runner, spec.MainHost)
+		if err != nil {
+			return err
+		}
+		arguments := append([]string{spec.MainHost, "loom", "--json"}, nodeCommand...)
+		if err := runJSONOK(ctx, runner, "ssh", append(arguments, spec.NodeKey)...); err != nil {
 			return fmt.Errorf("main node health failed: %w", err)
 		}
 	}
 	return nil
+}
+
+// The local updater can be newer than Main. Detect the installed interface
+// with an offline version read before checking node health using that binary.
+func workspaceNodeHealthCommand(ctx context.Context, runner CommandRunner, host string) ([]string, error) {
+	out, err := runner(ctx, "ssh", host, "loom", "--version", "--json")
+	if err != nil {
+		return nil, fmt.Errorf("read Main CLI version: %w", err)
+	}
+	var info struct {
+		Version string `json:"version"`
+		OK      *bool  `json:"ok"`
+		Data    struct {
+			Version   string `json:"version"`
+			Interface string `json:"interface_version"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil {
+		return nil, fmt.Errorf("parse Main CLI version: %w", err)
+	}
+	if info.OK == nil && info.Version != "" {
+		return []string{"node", "health"}, nil
+	}
+	if info.OK != nil && *info.OK && info.Data.Version != "" && info.Data.Interface != "" {
+		return []string{"admin", "node", "health"}, nil
+	}
+	return nil, fmt.Errorf("Main CLI version response is unsupported")
 }
 
 func runJSONOK(ctx context.Context, runner CommandRunner, name string, args ...string) error {

@@ -27,7 +27,7 @@ async function fixture(t, guards = {}) {
       assert.equal(endpoint, '/v1/files/workspace-path'); assert.equal(method, 'POST');
       calls.push(structuredClone(body));
       if (body.action === 'plan') {
-        const review = {id: `workspace_path_${reviews.size + 1}`, kind: body.kind, project: body.project, state: 'planned', plan_hash: `hash-${reviews.size + 1}`, from_root: 'box', source: body.from, to_root: body.kind === 'relocate_project' ? 'box' : 'storage', destination: body.to, entries: 3, bytes: 15, qualification: 'Original identity and history; no activation or downloads.'};
+        const review = {id: `workspace_path_${reviews.size + 1}`, kind: body.kind, project: body.project ?? 'one', state: 'planned', plan_hash: `hash-${reviews.size + 1}`, from_root: 'box', source: body.from, to_root: body.kind === 'relocate_project' ? 'box' : 'storage', destination: body.to, entries: 3, bytes: 15, qualification: 'Original identity and history; no activation or downloads.'};
         reviews.set(review.id, review);
         return {data: control.alterPlan ? control.alterPlan(structuredClone(review)) : review};
       }
@@ -87,7 +87,7 @@ test('workspace review, status, list and history use the exact durable SQLite re
   const {notes, paths, calls} = await fixture(t);
   const op = await paths.review('relocate_project', 'one', from, to);
   assert.equal(op.state, 'preview'); assert.equal(op.history[0].action, 'plan');
-  assert.deepEqual(calls, [{action: 'plan', kind: 'relocate_project', project: 'one', from, to}]);
+  assert.deepEqual(calls, [{action: 'plan', kind: 'relocate_project', from, to}]);
   assert.deepEqual(JSON.parse(notes.db.prepare('SELECT record FROM workspace_paths WHERE id=?').get(op.id).record), op);
   const inspected = await paths.inspect(op.id);
   assert.equal(inspected.state, 'preview'); assert.equal(inspected.history.at(-1).mainState, 'planned');

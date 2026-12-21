@@ -36,9 +36,6 @@ func TestDirectEventFacetDiscoversValidEvent(t *testing.T) {
 	if event.ActivationStatus != DirectEventActivationStatusPending {
 		t.Fatalf("activation = %q", event.ActivationStatus)
 	}
-	assertPlanAction(t, analysis.Plan.Actions, "would_register_integration", "direct_event_smoke__gmail")
-	assertPlanAction(t, analysis.Plan.Actions, "would_register_direct_event_endpoint", "direct_event_smoke__gmail_message")
-	assertPlanAction(t, analysis.Plan.Actions, "would_pause_project_direct_event", "direct_event_smoke__gmail_message")
 }
 
 func TestDirectEventFacetDisabledDoesNotScan(t *testing.T) {

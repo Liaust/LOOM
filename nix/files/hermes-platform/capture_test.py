@@ -68,7 +68,7 @@ class CaptureTest(unittest.TestCase):
             with patch.dict(sys.modules, {"hermes_cli.backup": native}), patch.object(Path, "read_bytes", side_effect=AssertionError("payload read")):
                 inventory = capture.selected_profile_inventory(home, output, ["tyler"])
             native._iter_backup_files.assert_called_once_with(home, output)
-            self.assertEqual(inventory, self.profile_inventory(paths)["profile_inventory"])
+            self.assertEqual(inventory, capture.compact_profile_inventory({"tyler": paths}))
             self.assertNotIn("other", inventory["profiles"])
             # Changing learned file bytes is not a membership change.
             members = ["profiles/tyler/" + name for name in paths]
@@ -114,6 +114,31 @@ class CaptureTest(unittest.TestCase):
             package, public = self.signed_package(root, {"profiles": ["tyler"], "profile_inventory": None}, members)
             with self.assertRaisesRegex(ValueError, "invalid native profile inventory"):
                 capture.verify(package, public)
+
+    def test_large_selected_inventory_stays_bounded_and_exact(self):
+        paths = [f"home/project/working-files/item-{n:05d}.md" for n in range(44000)]
+        legacy = self.profile_inventory(paths)
+        self.assertGreater(len(json.dumps(legacy)), 1 << 20)
+        inventory = capture.compact_profile_inventory({"tyler": paths})
+        self.assertEqual(inventory, capture.compact_profile_inventory({"tyler": list(reversed(paths))}))
+        self.assertLess(len(json.dumps(inventory)), 512)
+        members = ["profiles/tyler/" + name for name in paths]
+        with tempfile.TemporaryDirectory() as d:
+            manifest = {"profiles": ["tyler"], "profile_inventory": inventory}
+            root = Path(d)
+            package, public = self.signed_package(root, manifest, ["config.yaml", "state.db", *members])
+            self.assertEqual(capture.verify(package, public)["status"], "verified")
+            changed = [*members[:-1], "profiles/tyler/home/replacement.md"]
+            with self.profile_zip(changed) as archive, self.assertRaisesRegex(ValueError, "critical inventory differs"):
+                capture.verify_profile_inventory(manifest, archive)
+
+    def test_compact_inventory_requires_a_valid_digest_record(self):
+        manifest = {"profiles": ["tyler"], "profile_inventory": {
+            "schema": capture.PROFILE_INVENTORY_DIGEST_SCHEMA, "profiles": {}}}
+        for record in ({"count": True, "sha256": "a" * 64}, {"count": 1, "sha256": None}):
+            manifest["profile_inventory"]["profiles"]["tyler"] = record
+            with self.profile_zip([]) as archive, self.assertRaisesRegex(ValueError, "invalid native profile inventory digest"):
+                capture.verify_profile_inventory(manifest, archive)
 
     def test_critical_inventory_rejects_duplicates_aliases_and_nonregular_members(self):
         manifest = self.profile_inventory(["config.yaml"])

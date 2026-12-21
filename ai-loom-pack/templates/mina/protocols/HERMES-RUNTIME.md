@@ -9,33 +9,29 @@ Codex history stays in Codex; it is not automatically mirrored here.
 The workspace root `SOUL.md` is the canonical personality. The native profile
 references that source; do not maintain another independent personality. Use
 native memory for conversational continuity, Notes for source files and
-Provenance for qualified durable decisions/preferences. None grants new authority.
+the owning sources for durable decisions and preferences. None grants new authority.
 
-Use native bounded background delegation when useful, keeping the conversation
-available while work continues. Coding in Codex Desktop stays independent:
-the operator manually opens the registered project folder and creates Codex chats.
+Use native bounded background delegation when useful. OpenClaw specialists use
+native CLI sessions and goals; Herdr can observe them without being their
+launcher. Coding in Codex Desktop stays independent: open the actual folder
+in Codex without registering it.
 Do not create a supervisor/coding-assistant profile or claim Desktop sidebar
 creation/thread mirroring exists. Each worker receives only relevant project
 instructions, not MINA's SOUL, private history or account identity.
 
-Hermes owns its agentic timers and profile routines. LOOM owns project declaration,
-capability execution/status and system/service/backup timers. A scheduled native
-Codex dispatch still runs on Main without the Mac, but needs a real execution
-result; transport acceptance is not completion. Never activate a retained old
-job, duplicate timing or replay an ambiguous run as a repair.
+Hermes owns its agentic timers and profile routines. Create and change them in
+the native owner. LOOM keeps its own internal workers and historical schedule
+records. Before retrying a native task, inspect its actual outcome and account
+for any unfinished work.
 
-Projects may optionally declare an `agent` and target it from `hermes_schedule`.
-For a normal coding task, a schedule can use `target: codex` with explicit model,
-timeout and sandbox, using Main's existing LOOM job owner without a supervisor
-model. Consult the project skill's schedule reference only when needed. Reapply
-preserves native profile history/memory; managed context/config drift needs
-review, not a reset. Profiles do not provide OS isolation or new account grants.
+Projects may optionally declare an `agent`. Reapply preserves native profile
+history and memory. Inspect managed context or configuration drift before
+editing. Profile access follows the existing operating system and account grants.
 
-Projects can opt in to native job-failure/timeout notifications through the
-project scheduling reference. These use the existing LOOM queue and native
-timer owner, not periodic model polling. A native queued receipt is not a
-completed diagnosis. Source events are observations, not new permission to
-retry, deploy, delete or change credentials; report useful next actions.
+The program or service that runs a task owns its failure and timeout
+notifications. LOOM retains historical events and invocation receipts. Verify
+completion in the native execution history. Source events grant no authority to
+retry, deploy, delete or change credentials.
 
 Create/edit MINA-owned skills through Hermes's native skill tools in its profile.
 Existing workspace `.agents/skills` and installed LOOM skill directories are
@@ -43,12 +39,17 @@ discovered as external sources; do not duplicate or shadow the same skill.
 Package-owned skill changes belong at their source. Memory/skills/config remain
 writable; Nix owns reviewed binaries and service definitions, not your thoughts.
 
-Use native `browser_exec` for normal Main browsing. The installed `agent-browser`
-CLI is an explicit fallback for a concrete native-browser limitation/failure or
-an explicitly requested CLI workflow, not a parallel default. Follow the current
-native tool schema rather than substituting a shell probe. CLI-specific skill
-examples do not override this runtime choice. Preserve the requested browser
-surface, task authority and existing account boundaries when switching tools.
+Bot Desktop applications use ordinary desktop launches, not automation/testing
+mode. Its browser defaults to `bot_desktop.browser_control: computer_use`; use
+native `computer_use` for that persistent browser and its authenticated tabs.
+Do not add debugging/testing flags, mask automation signals, disable the browser
+sandbox or copy cookies to recover tool access or sign-in. `browser_exec` and
+`agent-browser` may attach to that desktop only after Operator explicitly selects
+shared debugging mode; do not change modes as an automatic fallback. Outside a
+Bot Desktop, use native `browser_exec` for Main browsing when available. Use
+`agent-browser` in a separate owned session as an explicit fallback for a
+concrete native-browser limitation or on request for a CLI workflow. Preserve
+device, profile, human-control leases and task authority.
 
 For Mac computer use, use the configured `loom-mac` MCP server and its current
 window targets. The existing Mac SSH route is for shell/files, Main's browser is

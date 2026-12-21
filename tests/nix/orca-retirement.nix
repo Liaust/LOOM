@@ -1,9 +1,5 @@
 let
-  source = (import ./source-flake.nix {}).nixosConfigurations.hardware-main;
-  # Account/ACL retirement does not require realizing the Linux Hermes package.
-  s = source.extendModules {
-    modules = [ ({ lib, ... }: { loom.hermesPlatform.enable = lib.mkForce false; }) ];
-  };
+  s = (import ./render-main.nix) (import ./source-flake.nix {});
   c = s.config;
   old = (s.extendModules { modules = [ ({ lib, ... }: { loom.orca.enable = lib.mkForce true; }) ]; }).config;
   account = cfg: builtins.removeAttrs cfg.users.users.agents [ "packages" ];
@@ -20,10 +16,7 @@ in {
   aclPreserved = c.system.activationScripts.loomAgentsAccess.text == old.system.activationScripts.loomAgentsAccess.text;
   shellPreserved = c.system.activationScripts.loomAgentsShell.text == old.system.activationScripts.loomAgentsShell.text;
   nativeCodex = c.loom.codexRuntime.enable && c.loom.codexJobs.enable;
-  nativeHermes = source.config.loom.hermesPlatform.enable
-    && source.config.loom.mina.selected && !source.config.loom.mina.enable
-    && source.config.systemd.services ? loom-hermes-platform
-    && source.config.systemd.services ? loom-hermes-scheduler;
+  nativeHermes = c.systemd.services ? loom-hermes-platform && c.systemd.services ? loom-hermes-scheduler;
   retainedOptIn = old.systemd.services ? orca-serve && old.loom.agents.enable;
   noPasswordOverride = !(c.users.users.agents.hashedPassword != null || c.users.users.agents.password != null);
 }

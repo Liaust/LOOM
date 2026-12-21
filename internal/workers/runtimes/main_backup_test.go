@@ -11,22 +11,28 @@ import (
 	"fmt"
 	"io"
 	"loom.local/loom/internal/hermesprofile"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"loom.local/loom/internal/backupcoverage"
+	"loom.local/loom/internal/backupstrategy"
+	"loom.local/loom/internal/cloudstorage"
 	"loom.local/loom/internal/config"
 	"loom.local/loom/internal/health"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/maintenance"
 	"loom.local/loom/internal/provenance"
 	"loom.local/loom/internal/restoreauthority"
+	"loom.local/loom/internal/testpg"
 	"loom.local/loom/internal/version"
 	"loom.local/loom/internal/workers"
 )
@@ -265,6 +271,219 @@ func TestMainBackupRuntimeCreatesBoundedOperationalPackageAndReplaysExactly(t *t
 	}
 	if !idempotent || replayed.ManifestSHA256 != created.ManifestSHA256 || replayed.PackageDir != created.PackageDir {
 		t.Fatalf("replay = %#v idempotent=%t, initial=%#v", replayed, idempotent, created)
+	}
+}
+
+func TestMainBackupCoreOnlyCaptureAndCloudSelection(t *testing.T) {
+	ctx := t.Context()
+	borg, err := exec.LookPath("borg")
+	if err != nil {
+		t.Skip("Borg is required for the local worker fixture")
+	}
+	db, dbURL, req := testpg.NewWithURL(t)
+	root := t.TempDir()
+	health := testHealthService(root)
+	health.Config.DBURL = dbURL
+	health.Config.MigrationsDir = filepath.Join("..", "..", "..", "migrations")
+	maintenanceService := maintenance.NewService(db)
+	runtime := NewMainBackupRuntime(db, maintenanceService, health, dbURL, root, health.Config.ObjectStore, "test")
+	ledgerAttempts := 0
+	ledgerReady := false
+	ledgerUnavailable := errors.New("fixture ledger is unavailable")
+	runtime.CreateProvenancePackage = func(_ context.Context, input provenance.RecoveryPackageInput) (provenance.RecoveryPackageResult, error) {
+		ledgerAttempts++
+		if ledgerReady {
+			return writeMainBackupProvenanceFixture(t, input), nil
+		}
+		return provenance.RecoveryPackageResult{}, ledgerUnavailable
+	}
+	cfg := runtime.defaultMainBackupConfig()
+	cfg.ServiceConfigPath = filepath.Join(root, "fixture.env")
+	cfg.InstallConfigPath = filepath.Join(root, "install.yaml")
+	cfg.ReleaseConfigPath = filepath.Join(root, "release.yaml")
+	cfg.PgDumpPath = "pg_dump"
+	for path, content := range map[string]string{
+		cfg.ServiceConfigPath: "LOOM_ENV=test\n",
+		cfg.InstallConfigPath: "profile: main\n",
+		cfg.ReleaseConfigPath: "release_id: fixture\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("LOOM_CONFIG_FILE", cfg.ServiceConfigPath)
+	cloudCfg := cloudstorage.DefaultConfig()
+	cloudCfg.Enabled = true
+	cloudCfg.StateDir = filepath.Join(root, "cloud-state")
+	cloudCfg.RemoteLockPath = filepath.Join(cloudCfg.StateDir, "locks", "fixture.lock")
+	cloudCfg.Snapshots.Borg.CacheDir = filepath.Join(cloudCfg.StateDir, "cache")
+	cloudCfg.Snapshots.Borg.SecurityDir = filepath.Join(cloudCfg.StateDir, "security")
+	cloudCfg.Snapshots.Backend = cloudstorage.SnapshotBackendBorg
+	cloudCfg.Snapshots.Borg.Binary = borg
+	cloudCfg.Snapshots.Borg.Repository = filepath.Join(root, "repository")
+	cloudCfg.Snapshots.Borg.PassphraseFile = filepath.Join(root, "fixture-passphrase")
+	if err := os.WriteFile(cloudCfg.Snapshots.Borg.PassphraseFile, []byte("disposable fixture passphrase\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	borgRunner := cloudstorage.NewBorgCommandRunner(cloudCfg)
+	if _, err := borgRunner.Run(ctx, cloudstorage.BorgCommand{Args: []string{"init", "--encryption", "none"}}); err != nil {
+		t.Fatal(err)
+	}
+	cloud := NewCloudSnapshotUploadRuntime(maintenanceService, root, "main", runtimeDirectArchiveCoverage(t, root))
+	cloud.agentsRoot = runtimeDirectArchiveAgentsRoot(root)
+	cloud.CoverageOptions.StorageExportRoot = filepath.Join(cloud.CoverageOptions.StorageRoot, "generated")
+	looseBox := filepath.Join(cloud.CoverageOptions.MainBoxPath, "loose-file")
+	newStorage := filepath.Join(cloud.CoverageOptions.StorageRoot, "NewCategory", "file")
+	generated := filepath.Join(cloud.CoverageOptions.StorageExportRoot, "export")
+	for _, file := range []string{looseBox, newStorage, generated} {
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("fixture payload"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cloud.CloudConfigPath = filepath.Join(root, "cloud.json")
+	if err := os.WriteFile(cloud.CloudConfigPath, mustWorkerJSON(cloudCfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	registry := workers.NewRegistry()
+	if err := registry.Register(runtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Register(cloud); err != nil {
+		t.Fatal(err)
+	}
+	service := workers.NewService(db, registry, nil)
+	if _, err := service.SeedBuiltins(ctx, req, "main"); err != nil {
+		t.Fatal(err)
+	}
+	runBackup := func(profile string) (workers.RunOnceResult, error) {
+		t.Helper()
+		cfg.RecoveryProfile = profile
+		if _, err := db.ExecContext(ctx, `UPDATE workers.worker_instances SET config_json = $1 WHERE worker_key = 'main.main_backup'`, string(mustWorkerJSON(cfg))); err != nil {
+			t.Fatal(err)
+		}
+		return service.RunOnce(ctx, req, "main.main_backup", workers.RunOnceInput{Reason: "recovery profile fixture"})
+	}
+	core, err := runBackup(backupstrategy.RecoveryProfileCoreOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if core.Run.RunStatus != workers.RunStatusSucceeded || ledgerAttempts != 0 {
+		t.Fatalf("Core-only capture status = %s, ledger attempts = %d, error = %s", core.Run.RunStatus, ledgerAttempts, core.Run.ErrorJSON)
+	}
+	var receipt struct {
+		BackupOperationID string `json:"backup_operation_id"`
+	}
+	if err := json.Unmarshal(core.Run.ResultSummaryJSON, &receipt); err != nil || receipt.BackupOperationID == "" {
+		t.Fatalf("Core-only capture did not publish an operation identity: %v", err)
+	}
+	pkg, err := cloud.resolveOperationalPackage(ctx, receipt.BackupOperationID)
+	if err != nil || pkg.RecoveryProfile != backupstrategy.RecoveryProfileCoreOnly ||
+		!validCloudRecoverySHA256(pkg.ManifestSHA256) || pkg.ProvenanceManifestSHA256 != "" ||
+		!strings.HasPrefix(recoveryArchiveRef(pkg, cloudstorage.BorgCategoryRoots), backupstrategy.DirectArchiveCategoryCoreRefPrefix) {
+		t.Fatalf("cloud selection lost the exact Core-only contract: %v", err)
+	}
+	if _, err := os.Stat(cfg.ProvenancePackagesRoot); !os.IsNotExist(err) {
+		t.Fatal("Core-only capture touched the ledger package root")
+	}
+	setRootSelection := func(selection cloudstorage.BorgRootSelection) {
+		t.Helper()
+		cloudCfg.Snapshots.Borg.RootSelection = selection
+		if err := os.WriteFile(cloud.CloudConfigPath, mustWorkerJSON(cloudCfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type publishedArchive struct {
+		Ref            string `json:"archive_ref"`
+		Name           string `json:"archive"`
+		ManifestSHA256 string `json:"manifest_sha256"`
+		Idempotent     bool   `json:"idempotent"`
+	}
+	publish := func(operationID string) (publishedArchive, []backupcoverage.CloudRootEvidence) {
+		t.Helper()
+		run, err := service.RunOnce(ctx, req, "main.cloud_snapshot_upload", workers.RunOnceInput{
+			Reason:   "publish exact fixture to local Borg",
+			Metadata: mustWorkerJSON(map[string]string{"backup_operation_id": operationID}),
+		})
+		if err != nil || run.Run.RunStatus != workers.RunStatusSucceeded {
+			t.Fatalf("local Borg upload status = %s, error = %v", run.Run.RunStatus, err)
+		}
+		var archive publishedArchive
+		if err := json.Unmarshal(run.Run.ResultSummaryJSON, &archive); err != nil || !validCloudRecoverySHA256(archive.ManifestSHA256) {
+			t.Fatalf("invalid archive receipt: %v", err)
+		}
+		evidence := backupcoverage.LatestCloudRootEvidence(ctx, maintenanceService.ListBackups, run.Worker.Instance.OwnerNodeID, "main", time.Now().UTC())
+		if len(evidence) < 2 || evidence[0].ArchiveRef != archive.Ref {
+			t.Fatal("cloud receipt did not bind the archive")
+		}
+		return archive, evidence
+	}
+
+	setRootSelection("")
+	narrow, evidence := publish(receipt.BackupOperationID)
+	if narrow.Ref != recoveryArchiveRef(pkg, cloudstorage.BorgCategoryRoots) || evidence[0].WholeRoot {
+		t.Fatal("the Core-only receipt misrepresented the category selection")
+	}
+	setRootSelection(cloudstorage.BorgWholeRoots)
+	if _, err := service.SeedBuiltins(ctx, req, "main"); err != nil {
+		t.Fatal(err)
+	}
+	whole, evidence := publish(receipt.BackupOperationID)
+	if whole.Ref != recoveryArchiveRef(pkg, cloudstorage.BorgWholeRoots) || whole.ManifestSHA256 == narrow.ManifestSHA256 || !evidence[0].WholeRoot {
+		t.Fatal("explicit whole-root selection lost independent archive identity or evidence")
+	}
+	for _, archive := range []publishedArchive{narrow, whole} {
+		listed, err := borgRunner.Run(ctx, cloudstorage.BorgCommand{Args: []string{"list", "--format", "{path}{NL}", "::" + archive.Name}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		items := strings.Split(string(listed), "\n")
+		for _, file := range []string{looseBox, newStorage, generated} {
+			want := archive == whole && file != generated
+			if slices.Contains(items, strings.TrimPrefix(file, string(filepath.Separator))) != want {
+				t.Fatalf("archive scope mismatch for fixture file %q", filepath.Base(file))
+			}
+		}
+	}
+
+	paired, err := runBackup("")
+	if !errors.Is(err, ledgerUnavailable) || paired.Run.RunStatus != workers.RunStatusFailed || ledgerAttempts != 1 {
+		t.Fatalf("paired capture status = %s, ledger attempts = %d, error = %s", paired.Run.RunStatus, ledgerAttempts, paired.Run.ErrorJSON)
+	}
+	ledgerReady = true
+	paired, err = runBackup("")
+	if err != nil || paired.Run.RunStatus != workers.RunStatusSucceeded || ledgerAttempts != 2 {
+		t.Fatalf("paired fixture capture status = %s, error = %v", paired.Run.RunStatus, err)
+	}
+	var pairedReceipt struct {
+		BackupOperationID string `json:"backup_operation_id"`
+	}
+	if err := json.Unmarshal(paired.Run.ResultSummaryJSON, &pairedReceipt); err != nil || pairedReceipt.BackupOperationID == "" {
+		t.Fatalf("paired capture did not publish an operation identity: %v", err)
+	}
+	setRootSelection("")
+	legacy, evidence := publish(pairedReceipt.BackupOperationID)
+	legacyPackage, err := cloud.resolveOperationalPackage(ctx, pairedReceipt.BackupOperationID)
+	if err != nil || legacy.Ref != recoveryArchiveRef(legacyPackage, cloudstorage.BorgCategoryRoots) || evidence[0].WholeRoot || legacy.Ref == narrow.Ref {
+		t.Fatalf("paired category archive identity changed: %v", err)
+	}
+	replayed, _ := publish(pairedReceipt.BackupOperationID)
+	if !replayed.Idempotent || replayed.Ref != legacy.Ref || replayed.ManifestSHA256 != legacy.ManifestSHA256 {
+		t.Fatal("retry under the old worker config changed paired archive identity")
+	}
+
+	// Relabeling the receipt without changing the configured job fails closed.
+	backup, err := maintenanceService.GetBackupOperation(ctx, receipt.BackupOperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup.Operation.ConfigJSON = json.RawMessage(`{}`)
+	cloud.ResolveBackupOperation = func(context.Context, string) (maintenance.BackupOperation, error) { return backup, nil }
+	if _, err := cloud.resolveOperationalPackage(ctx, receipt.BackupOperationID); err == nil {
+		t.Fatal("cloud selection accepted an unconfigured Core-only receipt")
 	}
 }
 
@@ -574,6 +793,67 @@ func TestMainBackupPGSearchMetadataUsesDumpSnapshot(t *testing.T) {
 	}
 }
 
+func TestMainBackupKnowledgePeerDump(t *testing.T) {
+	const local = "postgresql://loom_knowledge@/loom_knowledge?host=/run/fixture&port=5440&sslmode=disable"
+	credentialed, err := url.Parse(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentialed.User = url.UserPassword("loom_knowledge", "fixture-password")
+	want := []string{"--format=custom", "--no-password", "--host=/run/fixture", "--username=loom_knowledge", "--port=5440", "--dbname=loom_knowledge"}
+	if got, err := knowledgePgDumpArgs(local, "loom_main"); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("peer pg_dump flags = %v, %v", got, err)
+	}
+	for _, value := range []string{
+		credentialed.String(),
+		"postgresql://loom_knowledge@database.example/loom_knowledge?host=/run/fixture",
+		"postgresql://loom_knowledge@/loom_knowledge?host=/run/fixture,localhost",
+		"postgresql://loom_knowledge@/loom_knowledge?host=/run/fixture&host=/run/other",
+		"postgresql://loom_knowledge@/loom_knowledge?host=/run/fixture&hostaddr=127.0.0.1",
+		"postgresql://loom_knowledge@/loom_knowledge?host=/run/fixture&passfile=fixture",
+		"postgresql://loom_knowledge@/loom_knowledge?host=/run/fixture&port=65536",
+		"postgresql://loom_knowledge@/loom_main?host=/run/fixture",
+	} {
+		if got, err := knowledgePgDumpArgs(value, "loom_main"); err == nil || got != nil || strings.Contains(err.Error(), value) {
+			t.Fatalf("unsafe Knowledge connection emitted flags or raw connection details")
+		}
+	}
+	if _, err := knowledgePgDumpArgs(local, "loom_knowledge"); err == nil {
+		t.Fatal("Knowledge source was allowed to reuse the configured Core database")
+	}
+
+	t.Setenv("LOOM_KNOWLEDGE_DB_URL", local)
+	t.Setenv("PGPASSWORD", "fixture-password")
+	t.Setenv("PGHOSTADDR", "127.0.0.1")
+	root := t.TempDir()
+	runtime := MainBackupRuntime{DataDir: root, Health: testHealthService(root)}
+	config := runtime.defaultMainBackupConfig()
+	config.RecoveryProfile = backupstrategy.RecoveryProfileCoreOnly
+	runtime.ExecCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if name != config.PgDumpPath || !slices.Equal(args[:len(args)-1], want) || !strings.HasPrefix(args[len(args)-1], "--file=") {
+			t.Fatal("Knowledge dump did not receive the exact native flags")
+		}
+		return exec.CommandContext(ctx, "/bin/sh", "-c", `test -z "${LOOM_KNOWLEDGE_DB_URL+x}${PGPASSWORD+x}${PGHOSTADDR+x}" && test "$PGPASSFILE" = /dev/null`)
+	}
+	runtime.CreatePackage = func(ctx context.Context, input backupstrategy.OperationalPackageCreateInput) (backupstrategy.OperationalPackageCreateResult, error) {
+		if err := input.KnowledgeDump(ctx, filepath.Join(root, "knowledge.dump")); err != nil {
+			t.Fatal(err)
+		}
+		// A producer claiming success without the configured artifact must fail.
+		return backupstrategy.OperationalPackageCreateResult{Verification: backupstrategy.OperationalPackageVerification{
+			Status: maintenance.VerificationSucceeded, PackageID: input.PackageID, SchemaHead: input.SchemaHead,
+			Manifest: &backupstrategy.OperationalPackageManifest{},
+		}}, nil
+	}
+	for _, profile := range []string{"", backupstrategy.RecoveryProfileCoreOnly} {
+		config.RecoveryProfile = profile
+		_, _, err = runtime.createOperationalPackage(t.Context(), config, "operational-fixture", time.Now().UTC())
+		if err == nil || !strings.Contains(err.Error(), "Knowledge capture contract") {
+			t.Fatalf("profile %q did not detect the missing Knowledge dump: %v", profile, err)
+		}
+	}
+}
+
 // A single-row driver keeps the producer regression independent of a live DB.
 type mainBackupSnapshotConn struct {
 	active bool
@@ -880,8 +1160,8 @@ func TestCopyImportsSharedStoreRepeatRequiresSnapshotReserveBeforeMutation(t *te
 
 func TestCopyImportsSharedStoreChecksAggregateCapacityBeforeAnyWrite(t *testing.T) {
 	source := t.TempDir()
-	for name, content := range map[string]string{"one.bin": "12345678", "two.bin": "87654321"} {
-		if err := os.WriteFile(filepath.Join(source, name), []byte(content), 0o640); err != nil {
+	for _, name := range []string{"one.bin", "two.bin"} {
+		if err := os.WriteFile(filepath.Join(source, name), []byte("12345678"), 0o640); err != nil {
 			t.Fatal(err)
 		}
 	}

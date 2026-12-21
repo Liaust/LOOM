@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"loom.local/loom/internal/capabilities"
+	"loom.local/loom/internal/correlation"
 	"loom.local/loom/internal/localclient"
 	"loom.local/loom/internal/projects"
 	"loom.local/loom/internal/requestctx"
@@ -41,39 +43,15 @@ func (f *projectPhysicalHTTPFake) ApplyProjectRegistrationRetirement(_ context.C
 	return projects.Project{ProjectID: ref, Status: "archived"}, f.err
 }
 
-func TestProjectRegistrationRetirementHTTPAuthorizationAndBinding(t *testing.T) {
-	f, p := &projectPhysicalHTTPFake{}, &projectHTTPPolicy{}
-	s := httptest.NewServer(projectHTTPServer(f, p).Handler())
-	defer s.Close()
-	c, _ := localclient.NewHTTP(s.URL)
-	input := storagearchive.ProjectRetirementInput{RetainedRoot: "/retained/test", Reason: "finish retirement"}
-	p.denied = capabilities.WorkspaceArchivePlanCapability
-	if _, err := c.ReviewProjectRegistrationRetirement(context.Background(), "corr", "test", input); err == nil || f.calls != 0 {
-		t.Fatal("unauthorized review ran")
-	}
-	p.denied = ""
-	out, err := c.ReviewProjectRegistrationRetirement(context.Background(), "corr", "test", input)
-	if err != nil || f.calls != 1 {
-		t.Fatal(err)
-	}
-	in := storagearchive.ProjectRetirementApply{Plan: out.Data, PlanDigest: out.Data.PlanDigest}
-	if _, err := c.ApplyProjectRegistrationRetirement(context.Background(), "corr2", "test", in); err == nil || f.calls != 1 {
-		t.Fatal("unconfirmed retirement ran")
-	}
-	in.Confirm = true
-	p.denied = capabilities.WorkspaceArchiveApplyCapability
-	if _, err := c.ApplyProjectRegistrationRetirement(context.Background(), "corr2", "test", in); err == nil || f.calls != 1 {
-		t.Fatal("unauthorized retirement ran")
-	}
-	p.denied = ""
-	in.Plan.Request.ActorID = "other"
-	if _, err := c.ApplyProjectRegistrationRetirement(context.Background(), "corr2", "test", in); err == nil || f.calls != 1 {
-		t.Fatal("caller substitution ran")
-	}
-	in.Plan = out.Data
-	result, err := c.ApplyProjectRegistrationRetirement(context.Background(), "corr2", "test", in)
-	if err != nil || result.Data.Status != "archived" || f.calls != 2 || f.req.ScopeID != "scope_project" {
-		t.Fatal("retirement route failed", err)
+func TestProjectFilingAdmissionsRetiredBeforeOwnerLookup(t *testing.T) {
+	f, policy := &projectPhysicalHTTPFake{}, &projectHTTPPolicy{}
+	handler := projectHTTPServer(f, policy).Handler()
+	for _, suffix := range []string{"", "/plan", "/restore", "/restore/plan", "/retire-plan", "/retire-apply"} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive"+suffix, strings.NewReader(`{}`)))
+		if w.Code != http.StatusGone || f.calls != 0 || len(policy.calls) != 0 || !strings.Contains(w.Body.String(), "project_archive.filing_retired") {
+			t.Fatalf("new filing reached legacy owner: %s %d", suffix, w.Code)
+		}
 	}
 }
 
@@ -110,14 +88,11 @@ func TestProjectReactivationHTTPClientConfirmationAndAuthorization(t *testing.T)
 }
 
 func TestProjectPhysicalMutationDeadlineAllowsNodeRoundTrip(t *testing.T) {
-	for _, action := range []string{"plan", "apply", "recover"} {
+	for _, action := range []string{"apply", "recover"} {
 		f := &projectPhysicalHTTPFake{}
 		r := httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive/"+action, strings.NewReader(`{}`))
 		projectHTTPServer(f, &projectHTTPPolicy{}).handleProjectPhysicalArchive(httptest.NewRecorder(), r, "test", storagearchive.WorkspaceOperationArchive, action)
 		want := 3 * time.Minute
-		if action == "plan" {
-			want = 30 * time.Second
-		}
 		if remaining := time.Until(f.deadline); remaining < want-time.Second || remaining > want {
 			t.Fatalf("%s deadline: %s, want %s", action, remaining, want)
 		}
@@ -197,32 +172,33 @@ func TestProjectPhysicalHTTPClientRoutesAndPartialFailure(t *testing.T) {
 	defer server.Close()
 	client, _ := localclient.NewHTTP(server.URL)
 	for _, restore := range []bool{false, true} {
-		var review storagearchive.ProjectPhysicalPlanReview
+		kind := storagearchive.WorkspaceOperationArchive
 		if restore {
-			out, err := client.ReviewProjectPhysicalRestore(context.Background(), "corr_plan", "test", "reviewed")
-			if err != nil {
-				t.Fatal(err)
-			}
-			review = out.Data
-		} else {
-			out, err := client.ReviewProjectPhysicalArchive(context.Background(), "corr_plan", "test", "reviewed")
-			if err != nil {
-				t.Fatal(err)
-			}
-			review = out.Data
+			kind = storagearchive.WorkspaceOperationRestore
 		}
-		if review.Request.ScopeID != "scope_project" || review.Request.ScopeKey != "project:test" || review.Request.ActorID != workspaceHTTPActorID {
-			t.Fatal("caller not independently scoped")
-		}
+		review := projectHTTPReview(requestctx.Context{ActorID: workspaceHTTPActorID, OriginNodeID: "node_main", ScopeID: "scope_project", ScopeKey: "project:test", CorrelationID: "corr_plan", Source: "authenticated"}, kind)
 		f.result = storagearchive.ProjectPhysicalMutationSummary{SchemaVersion: "storage.project_physical_mutation.v1", ProjectID: review.ProjectID, OperationID: review.Workspace.OperationID, PlanDigest: review.PlanDigest, Phase: "project_state_pending", MutationBlocked: true, Recoverable: true, ActivationState: storagearchive.WorkspaceActivationInactive}
 		f.err = fmt.Errorf("private /root/key: %w", storagearchive.ProjectPhysicalSurfaceError{Code: "operation_failed"})
 		input := storagearchive.ProjectPhysicalApplyRequest{Plan: review, PlanDigest: review.PlanDigest, Confirm: true}
+		path := "/v1/projects/test/archive/"
 		if restore {
-			out, err := client.ApplyProjectPhysicalRestore(context.Background(), "corr_apply", "test", input)
-			assertProjectHTTPPartial(t, out.Data, err)
-		} else {
-			out, err := client.ApplyProjectPhysicalArchive(context.Background(), "corr_apply", "test", input)
-			assertProjectHTTPPartial(t, out.Data, err)
+			path += "restore/"
+		}
+		raw, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, path+"apply", bytes.NewReader(raw))
+		req.Header.Set(correlation.Header, "corr_apply")
+		w := httptest.NewRecorder()
+		projectHTTPServer(f, policy).Handler().ServeHTTP(w, req)
+		var reply struct {
+			Error struct{ Code string }
+			Data  storagearchive.ProjectPhysicalMutationSummary
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil || w.Code != http.StatusInternalServerError || reply.Error.Code != "project_archive.operation_failed" ||
+			reply.Data.Phase != "project_state_pending" || !reply.Data.MutationBlocked || !reply.Data.Recoverable || strings.Contains(w.Body.String(), "private") {
+			t.Fatalf("partial truth lost: %d %s %v", w.Code, w.Body.String(), err)
 		}
 		if f.req.CorrelationID != "corr_apply" || f.kind != review.Workspace.OperationKind {
 			t.Fatal("route/caller confused")
@@ -243,14 +219,6 @@ func TestProjectPhysicalHTTPClientRoutesAndPartialFailure(t *testing.T) {
 		}
 	}
 }
-func assertProjectHTTPPartial(t *testing.T, data storagearchive.ProjectPhysicalMutationSummary, err error) {
-	t.Helper()
-	var reqErr *localclient.RequestError
-	if !errors.As(err, &reqErr) || reqErr.Envelope.Error.Code != "project_archive.operation_failed" || data.Phase != "project_state_pending" || !data.MutationBlocked || !data.Recoverable || strings.Contains(err.Error(), "private") {
-		t.Fatalf("partial truth lost: %+v %v", data, err)
-	}
-}
-
 func TestProjectPhysicalHTTPRejectsBeforeBackend(t *testing.T) {
 	req := requestctx.Context{ActorID: workspaceHTTPActorID, OriginNodeID: "node_main", ScopeID: "scope_project", ScopeKey: "project:test", CorrelationID: "corr_original", Source: "authenticated"}
 	for _, name := range []string{"actor", "origin", "scope", "scope_key", "source", "project", "digest", "confirm", "kind", "unknown", "trailing", "oversized", "denied", "wrong_method", "raw_path"} {
@@ -313,13 +281,13 @@ func TestProjectPhysicalHTTPRejectsBeforeBackend(t *testing.T) {
 func TestProjectPhysicalHTTPNotReadyAndClosedErrors(t *testing.T) {
 	var missing *projectPhysicalHTTPFake
 	w := httptest.NewRecorder()
-	projectHTTPServer(missing, &projectHTTPPolicy{}).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive/plan", strings.NewReader(`{}`)))
+	projectHTTPServer(missing, &projectHTTPPolicy{}).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive/recover", strings.NewReader(`{"confirm":true,"operation_id":"op","plan_digest":"digest"}`)))
 	if w.Code != 503 {
 		t.Fatal("typed-nil dependency did not refuse")
 	}
 	f := &projectPhysicalHTTPFake{err: storagearchive.ProjectPhysicalSurfaceError{Code: "private /root/key"}}
 	w = httptest.NewRecorder()
-	projectHTTPServer(f, &projectHTTPPolicy{}).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive/plan", strings.NewReader(`{}`)))
+	projectHTTPServer(f, &projectHTTPPolicy{}).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive/recover", strings.NewReader(`{"confirm":true,"operation_id":"op","plan_digest":"digest"}`)))
 	if w.Code != 500 || strings.Contains(w.Body.String(), "private") {
 		t.Fatal("unknown error escaped closed mapping")
 	}
@@ -327,16 +295,14 @@ func TestProjectPhysicalHTTPNotReadyAndClosedErrors(t *testing.T) {
 
 func TestProjectPhysicalHTTPAllRoutesRequireExactCapability(t *testing.T) {
 	for suffix, capability := range map[string]string{
-		"plan":            capabilities.WorkspaceArchivePlanCapability,
 		"apply":           capabilities.WorkspaceArchiveApplyCapability,
 		"recover":         capabilities.WorkspaceArchiveApplyCapability,
-		"restore/plan":    capabilities.WorkspaceArchiveRestorePlanCapability,
 		"restore/apply":   capabilities.WorkspaceArchiveRestoreApplyCapability,
 		"restore/recover": capabilities.WorkspaceArchiveRestoreApplyCapability,
 	} {
 		f, policy := &projectPhysicalHTTPFake{}, &projectHTTPPolicy{denied: capability}
 		w := httptest.NewRecorder()
-		projectHTTPServer(f, policy).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive/"+suffix, strings.NewReader(`{}`)))
+		projectHTTPServer(f, policy).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/projects/test/archive/"+suffix, strings.NewReader(`{"confirm":true,"operation_id":"op","plan_digest":"digest"}`)))
 		if w.Code != 403 || f.calls != 0 || len(policy.calls) != 1 || policy.calls[0] != capability {
 			t.Fatalf("route %s authorization: %d %+v calls=%d", suffix, w.Code, policy.calls, f.calls)
 		}

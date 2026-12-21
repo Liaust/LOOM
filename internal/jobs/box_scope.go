@@ -139,17 +139,3 @@ func BindBoxMetadata(ctx context.Context, db boxQueryer, projectID, scopeID stri
 func jobBoxPredicate(ctx context.Context, args *[]any) string {
 	return BoxPredicate(ctx, BoxOwnerSQL("", "j.scope_id", "j.metadata"), args)
 }
-
-func bindJobBoxMetadata(ctx context.Context, db boxQueryer, scopeID, callID string, metadata json.RawMessage) (json.RawMessage, error) {
-	if _, retained := ctx.Value(retainedBoxOwnerKey{}).(string); !retained && callID != "" {
-		var owner string
-		err := db.QueryRowContext(ctx, `SELECT COALESCE(metadata->>'home_box_id','') FROM routing.capability_calls WHERE capability_call_id=$1`, callID).Scan(&owner)
-		if err != nil && err != sql.ErrNoRows {
-			return nil, err
-		}
-		if owner != "" {
-			ctx = WithBoxOwner(ctx, owner)
-		}
-	}
-	return BindBoxMetadata(ctx, db, "", scopeID, metadata)
-}

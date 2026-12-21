@@ -5,14 +5,6 @@ import (
 	"time"
 )
 
-const (
-	WorkflowStatusRegistered = "registered"
-	WorkflowStatusActive     = "active"
-
-	VersionStatusActive        = "active"
-	VersionStatusPendingReview = "pending_review"
-)
-
 type Workflow struct {
 	WorkflowID       string          `json:"workflow_id"`
 	Slug             string          `json:"slug"`
@@ -53,29 +45,4 @@ type WorkflowDetail struct {
 	Workflow      Workflow          `json:"workflow"`
 	ActiveVersion *WorkflowVersion  `json:"active_version,omitempty"`
 	Versions      []WorkflowVersion `json:"versions,omitempty"`
-}
-
-type RegisterInput struct {
-	ManifestPath string          `json:"manifest_path"`
-	ProjectRef   string          `json:"project_ref,omitempty"`
-	ScopeRef     string          `json:"scope_ref,omitempty"`
-	SlugOverride string          `json:"slug_override,omitempty"`
-	Activate     bool            `json:"activate,omitempty"`
-	Metadata     json.RawMessage `json:"metadata,omitempty"`
-}
-
-type RegisterResult struct {
-	Workflow        Workflow        `json:"workflow"`
-	Version         WorkflowVersion `json:"version"`
-	WorkflowCreated bool            `json:"workflow_created"`
-	VersionCreated  bool            `json:"version_created"`
-	Activated       bool            `json:"activated"`
-	EventIDs        []string        `json:"event_ids,omitempty"`
-}
-
-type ListFilter struct {
-	Limit      int
-	Status     string
-	ProjectRef string
-	ScopeRef   string
 }

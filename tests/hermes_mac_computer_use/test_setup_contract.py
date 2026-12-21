@@ -59,7 +59,7 @@ class SetupTests(unittest.TestCase):
             tar.add(self.driver, arcname='release/CuaDriver.app/Contents/MacOS/cua-driver')
         # Only fixture-owned copies of the lock are altered. Product lock and
         # artifact/source fixtures retain their accepted exact hashes.
-        lock = json.loads((REPO / 'nix/locks/mac-computer-use.json').read_text())
+        lock = json.loads((REPO / '.project/features/main-mac-agent-computer-use/dependency_lock.json').read_text())
         lock['cua']['artifact'].update(size_bytes=self.archive.stat().st_size,
             observed_sha256=setup.sha(self.archive.read_bytes()), published_sha256=setup.sha(self.archive.read_bytes()))
         (self.package / 'dependency_lock.json').write_bytes(setup.canonical(lock))

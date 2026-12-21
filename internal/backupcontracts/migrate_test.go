@@ -11,7 +11,7 @@ import (
 func TestMigrateIgnorePolicyGoldenLegacyAndIdempotence(t *testing.T) {
 	root := t.TempDir()
 	contract := legacyMigrationContract(t, root, "documents", append(DefaultExcludePatterns(), "private-cache/**"))
-	contract.Metadata = Metadata{CreatedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-02-03T04:05:06Z", CreatedBy: "the operator"}
+	contract.Metadata = Metadata{CreatedAt: "2026-01-02T03:04:05Z", UpdatedAt: "2026-02-03T04:05:06Z", CreatedBy: "Operator"}
 	pathValue := writeMigrationContract(t, root, contract)
 
 	dryRun, err := MigrateIgnorePolicy(MigrateIgnorePolicyInput{BoxRoot: root, DryRun: true})

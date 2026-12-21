@@ -13,6 +13,20 @@ test('root relocation preserves inode, logical paths, drafts and replay identity
  assert.equal(await readFile(path.join(f.target,'box/Notes/note.md'),'utf8'),'unsent exact bytes');assert.equal(await readFile(path.join(f.data,'drafts.json'),'utf8'),'pending draft');
  assert.equal(await relocateWorkingRoot(f.data,f.target,f),f.target);assert.equal(await recoveryWorkingRoot(f.data),f.target);assert.equal((await lstat(f.old)).isFile(),true);
 });
+test('a remount keeps the original inode; backup reads it without moving or rewriting it',async t=>{
+ const f=await fixture(t);await relocateWorkingRoot(f.data,f.target,f);
+ const file=path.join(f.data,locationFile),receipt=JSON.parse(await readFile(file));
+ const exact=receipt.identity,info=await lstat(f.target);
+ receipt.identity=`${info.dev+1}:${info.ino}`;
+ await writeFile(file,JSON.stringify(receipt));
+ assert.equal(await recoveryWorkingRoot(f.data),f.target);
+ assert.equal(JSON.parse(await readFile(file)).identity,receipt.identity);
+ assert.equal(await relocateWorkingRoot(f.data,f.target,f),f.target);
+ assert.equal(JSON.parse(await readFile(file)).identity,exact);
+ await rename(f.target,f.target+'-old');await mkdir(f.target);
+ await assert.rejects(()=>recoveryWorkingRoot(f.data),/identity differs/);
+ await assert.rejects(()=>relocateWorkingRoot(f.data,f.target,f),/replaced/);
+});
 test('occupied or symlink destination never merges or rewrites either root',async t=>{
  const f=await fixture(t);await mkdir(f.target);await assert.rejects(()=>relocateWorkingRoot(f.data,f.target,f),/already exists/);await rm(f.target,{recursive:true});await symlink(f.old,f.target);await assert.rejects(()=>relocateWorkingRoot(f.data,f.target,f),/already exists/);assert.equal(await readFile(path.join(f.old,'box/Notes/note.md'),'utf8'),'unsent exact bytes');
 });

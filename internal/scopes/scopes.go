@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/ids"
 	"loom.local/loom/internal/requestctx"
 )
@@ -149,31 +148,11 @@ func (s Service) CreateProjectScope(ctx context.Context, req requestctx.Context,
 		return CreateResult{}, err
 	}
 
-	event, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:  events.TypeScopeCreated,
-		EventLevel: "audit",
-		Request:    req,
-		ScopeID:    scope.ScopeID,
-		TargetKind: "scope",
-		TargetID:   scope.ScopeID,
-		Status:     "created",
-		Result:     "ok",
-		Payload: map[string]any{
-			"scope_type": scope.ScopeType,
-			"scope_key":  scope.ScopeKey,
-			"slug":       scope.Slug,
-		},
-		VisibilityClass: "internal",
-	})
-	if err != nil {
-		return CreateResult{}, err
-	}
-
 	if err := tx.Commit(); err != nil {
 		return CreateResult{}, err
 	}
 
-	return CreateResult{Scope: scope, Created: true, EventID: event.EventID}, nil
+	return CreateResult{Scope: scope, Created: true}, nil
 }
 
 func insertScopeTx(

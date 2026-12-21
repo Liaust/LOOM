@@ -257,39 +257,17 @@ func (r ApplicationRuntime) BrowseControl(ctx context.Context, peer uint32, q Ap
 	return out, r.Store.write(journal, out)
 }
 
-// Descriptor walking is confined to the accepted allocation and rejects links,
-// including links in host ancestors. No modes, owners or service state change.
-func applicationBrowseOpen(root, relative string) (*os.File, error) {
-	if !applicationAbsolutePath(root) || relative != "" && relative != "." && (!fs.ValidPath(relative) || strings.ContainsAny(relative, "\\\x00")) {
+// Open the pool or allocation without following links in its host ancestors.
+func applicationBrowseOpenDirectory(root string) (*os.File, error) {
+	if !applicationAbsolutePath(root) {
 		return nil, applicationError("browse.path_invalid")
 	}
-	parts := strings.Split(strings.TrimPrefix(root, "/"), "/")
-	if relative != "" && relative != "." {
-		parts = append(parts, strings.Split(relative, "/")...)
+	parent, err := os.Open("/")
+	if err != nil {
+		return nil, err
 	}
-	fd, e := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if e != nil {
-		return nil, e
-	}
-	for i, part := range parts {
-		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
-		if i < len(parts)-1 {
-			flags |= unix.O_DIRECTORY
-		}
-		next, err := unix.Openat(fd, part, flags, 0)
-		unix.Close(fd)
-		if err != nil {
-			return nil, err
-		}
-		fd = next
-	}
-	f := os.NewFile(uintptr(fd), path.Join(root, relative))
-	info, e := f.Stat()
-	if e != nil || (!info.Mode().IsRegular() && !info.IsDir()) {
-		f.Close()
-		return nil, applicationError("browse.file_kind_denied")
-	}
-	return f, nil
+	defer parent.Close()
+	return applicationBrowseWalkAt(parent, strings.TrimPrefix(root, "/"), nil, unix.O_DIRECTORY)
 }
 
 func (r ApplicationRuntime) browseRoot(ref string) (ApplicationBrowseRoot, *os.File, error) {
@@ -305,13 +283,7 @@ func (r ApplicationRuntime) browseRoot(ref string) (ApplicationBrowseRoot, *os.F
 	if !ok || record.Owner != x.Owner || !v.View.Valid() {
 		return ApplicationBrowseRoot{}, nil, applicationError("browse.private")
 	}
-	root := ApplicationBrowseRoot{Ref: ref, Label: v.View.Label, Node: x.Owner.NodeID, ProjectID: x.Owner.ProjectID, ProjectName: record.ProjectName, Application: x.Owner.Resource, DataKey: x.Key, Revision: record.Revision, Format: v.View.Format, ReadOnly: true}
-	if root.Label == "" {
-		root.Label = x.Key
-	}
-	if root.Format == "" {
-		root.Format = "files"
-	}
+	root := applicationBrowseRootMetadata(ref, x.Owner, x.Key, record.ProjectName, record.Revision, v.View)
 	p, e := r.policy()
 	if e != nil {
 		return root, nil, e
@@ -346,10 +318,33 @@ func (r ApplicationRuntime) browseRoot(ref string) (ApplicationBrowseRoot, *os.F
 	root.Available = true
 	return root, f, nil
 }
+
+func applicationBrowseRootMetadata(ref string, owner ApplicationOwner, key, projectName, revision string, view pc.ApplicationDataBrowse) ApplicationBrowseRoot {
+	root := ApplicationBrowseRoot{
+		Ref:         ref,
+		Label:       view.Label,
+		Node:        owner.NodeID,
+		ProjectID:   owner.ProjectID,
+		ProjectName: projectName,
+		Application: owner.Resource,
+		DataKey:     key,
+		Revision:    revision,
+		Format:      view.Format,
+		ReadOnly:    true,
+	}
+	if root.Label == "" {
+		root.Label = key
+	}
+	if root.Format == "" {
+		root.Format = "files"
+	}
+	return root
+}
+
 func fModeDirectory(mode uint32) bool { return mode&unix.S_IFMT == unix.S_IFDIR }
 
 func applicationBrowseAllocationOpen(root string, identity ApplicationDataIdentity, relative string) (*os.File, error) {
-	anchor, e := applicationBrowseOpen(root, "")
+	anchor, e := applicationBrowseOpenDirectory(root)
 	if e != nil {
 		return nil, e
 	}
@@ -358,7 +353,7 @@ func applicationBrowseAllocationOpen(root string, identity ApplicationDataIdenti
 	if unix.Fstat(int(anchor.Fd()), &st) != nil || st.Ino != identity.Inode || uint64(st.Dev) != identity.Device {
 		return nil, applicationError("browse.custody_changed")
 	}
-	file, e := applicationBrowseOpenAt(anchor, relative)
+	file, e := applicationBrowseWalkAt(anchor, relative, nil, 0)
 	if e != nil {
 		return nil, e
 	}
@@ -385,11 +380,8 @@ func (r ApplicationRuntime) BrowseRead(ctx context.Context, peer uint32, q Appli
 		return out, nil, e
 	}
 	if q.Operation == "catalog" {
-		if q.Limit == 0 {
-			q.Limit = 100
-		}
-		if q.Limit < 1 || q.Limit > 500 || q.Cursor < 0 {
-			return out, nil, applicationError("browse.page_invalid")
+		if e = q.setPageLimit(); e != nil {
+			return out, nil, e
 		}
 		if q.RestrictProjects && len(q.ProjectIDs) == 0 {
 			out.Roots = []ApplicationBrowseRoot{}
@@ -471,19 +463,40 @@ func (r ApplicationRuntime) BrowseRead(ctx context.Context, peer uint32, q Appli
 		}
 		return out, nil, nil
 	}
-	projectID, e := ApplicationBrowseProjectID(q.Ref)
-	if e != nil {
+	if e = q.validateSelectedRef(); e != nil {
 		return out, nil, e
-	}
-	if !q.permitsProject(projectID) {
-		return out, nil, applicationError("browse.project_outside_selection")
 	}
 	root, anchor, e := r.browseRoot(q.Ref)
 	if e != nil {
 		return out, nil, e
 	}
 	defer anchor.Close()
-	out.Root = &root
+	return applicationBrowseReadAt(ctx, q, root, anchor, nil)
+}
+
+func (q *ApplicationBrowseRead) setPageLimit() error {
+	if q.Limit == 0 {
+		q.Limit = 100
+	}
+	if q.Limit < 1 || q.Limit > 500 || q.Cursor < 0 {
+		return applicationError("browse.page_invalid")
+	}
+	return nil
+}
+
+func (q ApplicationBrowseRead) validateSelectedRef() error {
+	projectID, err := ApplicationBrowseProjectID(q.Ref)
+	if err != nil {
+		return err
+	}
+	if !q.permitsProject(projectID) {
+		return applicationError("browse.project_outside_selection")
+	}
+	return nil
+}
+
+func applicationBrowseReadAt(ctx context.Context, q ApplicationBrowseRead, root ApplicationBrowseRoot, anchor *os.File, mountID *uint64) (ApplicationBrowseResult, *os.File, error) {
+	out := ApplicationBrowseResult{Root: &root}
 	if q.Revision != "" && q.Revision != root.Revision {
 		return out, nil, applicationError("browse.view_changed")
 	}
@@ -495,7 +508,7 @@ func (r ApplicationRuntime) BrowseRead(ctx context.Context, peer uint32, q Appli
 	}
 	// Open relative to the held approved subdirectory, never re-resolve a path
 	// after authority was checked. Every component rejects symlinks.
-	file, e := applicationBrowseOpenAt(anchor, q.Path)
+	file, e := applicationBrowseWalkAt(anchor, q.Path, mountID, 0)
 	if e != nil {
 		return out, nil, e
 	}
@@ -514,8 +527,9 @@ func (r ApplicationRuntime) BrowseRead(ctx context.Context, peer uint32, q Appli
 		if name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "/\\\x00") {
 			return out, nil, applicationError("browse.path_invalid")
 		}
-		child, err := applicationBrowseOpenAt(file, name)
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) || err != nil && err.Error() == "application.browse.file_kind_denied" {
+		child, err := applicationBrowseWalkAt(file, name, mountID, 0)
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) ||
+			errors.Is(err, errApplicationBrowseMount) || errors.Is(err, errApplicationBrowseFileKind) {
 			continue
 		}
 		if err != nil {
@@ -535,7 +549,12 @@ func (r ApplicationRuntime) BrowseRead(ctx context.Context, peer uint32, q Appli
 	return out, nil, nil
 }
 
-func applicationBrowseOpenAt(anchor *os.File, relative string) (*os.File, error) {
+var (
+	errApplicationBrowseMount    = applicationError("browse.mount_changed")
+	errApplicationBrowseFileKind = applicationError("browse.file_kind_denied")
+)
+
+func applicationBrowseWalkAt(anchor *os.File, relative string, mountID *uint64, finalFlags int) (*os.File, error) {
 	if relative == "" {
 		relative = "."
 	}
@@ -547,15 +566,25 @@ func applicationBrowseOpenAt(anchor *os.File, relative string) (*os.File, error)
 		return nil, e
 	}
 	if relative != "." {
-		for i, part := range strings.Split(relative, "/") {
+		parts := strings.Split(relative, "/")
+		for i, part := range parts {
 			flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_NOFOLLOW
-			if i < len(strings.Split(relative, "/"))-1 {
+			if i < len(parts)-1 {
 				flags |= unix.O_DIRECTORY
+			} else {
+				flags |= finalFlags
 			}
 			next, err := unix.Openat(fd, part, flags, 0)
 			unix.Close(fd)
 			if err != nil {
 				return nil, err
+			}
+			if mountID != nil {
+				actual, err := applicationBrowseMountID(next)
+				if err != nil || actual != *mountID {
+					unix.Close(next)
+					return nil, errApplicationBrowseMount
+				}
 			}
 			fd = next
 		}
@@ -564,7 +593,7 @@ func applicationBrowseOpenAt(anchor *os.File, relative string) (*os.File, error)
 	info, e := f.Stat()
 	if e != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
 		f.Close()
-		return nil, applicationError("browse.file_kind_denied")
+		return nil, errApplicationBrowseFileKind
 	}
 	return f, nil
 }

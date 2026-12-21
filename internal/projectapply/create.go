@@ -13,6 +13,16 @@ import (
 // ConnectCreatedProject reuses the declaration journal and its registration
 // owner. Construction authorizes identity/source registration, never resources.
 func (s *Service) ConnectCreatedProject(ctx context.Context, p Principal, projectID, root, owner string) (pc.DeclarationResult, error) {
+	return s.createdProject(ctx, p, projectID, root, owner, false, false)
+}
+
+// ResumeCreatedProject is the old scaffold endpoint's recovery path. Preview
+// reads the original journal; submission can only resume that exact operation.
+func (s *Service) ResumeCreatedProject(ctx context.Context, p Principal, projectID, root, owner string, preview bool) (pc.DeclarationResult, error) {
+	return s.createdProject(ctx, p, projectID, root, owner, true, preview)
+}
+
+func (s *Service) createdProject(ctx context.Context, p Principal, projectID, root, owner string, resumeOnly, preview bool) (pc.DeclarationResult, error) {
 	if err := s.config(true); err != nil {
 		return pc.DeclarationResult{}, err
 	}
@@ -47,9 +57,15 @@ func (s *Service) ConnectCreatedProject(ctx context.Context, p Principal, projec
 		if err := guard.resolution(op.Resolution); err != nil {
 			return pc.DeclarationResult{}, err
 		}
+		if preview {
+			return result(op), nil
+		}
 		request := op.Request
 		request.OperationID = opID
-		return restricted.Apply(ctx, p, request)
+		return restricted.Resume(ctx, p, request)
+	}
+	if resumeOnly {
+		return pc.DeclarationResult{}, fail(pc.DeclarationUnsupported, "project_registration_retired")
 	}
 	request := pc.DeclarationPlanRequest{SchemaVersion: pc.DeclarationRequestSchemaV05, ProjectRef: root, NodeRef: owner, Effects: []pc.DeclarationEffect{pc.DeclarationReconcile}}
 	plan, err := restricted.Plan(ctx, p, request)

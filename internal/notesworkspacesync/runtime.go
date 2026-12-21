@@ -310,10 +310,7 @@ func (r *Runtime) Run(ctx context.Context, cursor RuntimeCursor) (RuntimeResult,
 		WithSelection: func(_ context.Context, id string, fn func(string) error) error {
 			for _, scope := range selections {
 				if scope.SourceCollection == id {
-					if scope.PathPrefix != "" {
-						return fn(key(scope.Generation, scope.PathPrefix))
-					}
-					return fn(scope.Generation)
+					return fn(inventorySelectionGeneration(scope))
 				}
 			}
 			return notesworkspace.ErrMembership
@@ -1010,10 +1007,30 @@ func startNative(ctx context.Context, cfg RuntimeConfig) (func(), *JSONLClient, 
 }
 
 type runtimeInventory struct {
-	Scope   InventoryScope
-	Watch   SourceWatch
-	RetryAt time.Time
-	Healthy bool
+	Scope     InventoryScope
+	Watch     SourceWatch
+	RetryAt   time.Time
+	Healthy   bool
+	FeedStamp string
+}
+
+func (i *runtimeInventory) refreshSharedFeed(ctx context.Context, inventory SourceInventory) error {
+	watch, ok := i.Watch.(*sharedSourceWatch)
+	if !ok {
+		return nil
+	}
+	stamp := watch.refresh(false)
+	if stamp == i.FeedStamp {
+		return nil
+	}
+	if err := inventory.Store.WithInventory(ctx, i.Scope, func(records InventoryRecords) error {
+		records.State().SourceFeedStamp = stamp
+		return nil
+	}); err != nil {
+		return err
+	}
+	i.FeedStamp = stamp
+	return nil
 }
 
 func (r *Runtime) prepareInventories(ctx context.Context, inventory SourceInventory, scopes map[string]InventoryScope) error {
@@ -1036,6 +1053,9 @@ func (r *Runtime) prepareInventories(ctx context.Context, inventory SourceInvent
 					continue
 				}
 			} else if existing.Watch.Healthy() || sourceWatchObserving(existing.Watch) {
+				if err := existing.refreshSharedFeed(ctx, inventory); err != nil {
+					return err
+				}
 				healthy := existing.Watch.Healthy()
 				if existing.Healthy != healthy {
 					posture, detail := "", ""
@@ -1083,7 +1103,17 @@ func (r *Runtime) prepareInventories(ctx context.Context, inventory SourceInvent
 			}
 			return err
 		}
-		r.inventories[id] = &runtimeInventory{Scope: scope, Watch: watch, Healthy: posture == "", RetryAt: time.Now().Add(inventoryRepairInterval(scope, posture))}
+		current := &runtimeInventory{Scope: scope, Watch: watch, Healthy: posture == "", RetryAt: time.Now().Add(inventoryRepairInterval(scope, posture))}
+		if shared, ok := watch.(*sharedSourceWatch); ok {
+			shared.onFeedChange(r.wakeSource)
+		}
+		if err := current.refreshSharedFeed(ctx, inventory); err != nil {
+			if watch != nil {
+				watch.Close()
+			}
+			return err
+		}
+		r.inventories[id] = current
 	}
 	return nil
 }

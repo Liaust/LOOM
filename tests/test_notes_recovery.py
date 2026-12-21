@@ -20,7 +20,7 @@ spec.loader.exec_module(recovery)
 
 
 class NotesRecoveryTest(unittest.TestCase):
-    writer = "loom-application@la-dcfe51bc335192b493985a10.service"
+    writer = "loom-goodnotes-webdav.service"
 
     def test_failed_capture_review_is_exact_and_replayable_without_payload_loss(self):
         with tempfile.TemporaryDirectory() as name:
@@ -242,9 +242,10 @@ class NotesRecoveryTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     with recovery.quiesce_source_writers(cfg, state, [root]):
                         self.fail("transitioning service admitted")
-            cfg["source_writers"][str(root)] = ["postgresql.service"]
-            with self.assertRaises(ValueError):
-                recovery.source_writer_bindings(cfg)
+            for other in ("postgresql.service", "loom-goodnotes-webdav-other.service", "loom-zotero-webdav.service"):
+                cfg["source_writers"][str(root)] = [other]
+                with self.assertRaises(ValueError):
+                    recovery.source_writer_bindings(cfg)
 
     def test_source_writer_restart_intent_survives_failure(self):
         with tempfile.TemporaryDirectory() as name:
@@ -289,10 +290,31 @@ class NotesRecoveryTest(unittest.TestCase):
             state = Path(name).resolve()
             config = state / "config.json"
             config.write_text(json.dumps({"state_dir": str(state)}))
-            with patch.object(recovery, "resume_source_writers", side_effect=RuntimeError("writer unavailable")), patch.object(recovery, "run") as run:
+            with patch.object(recovery, "resume_source_writers", side_effect=RuntimeError("writer unavailable")), patch.object(recovery, "resume_notes_transport") as resume:
                 with self.assertRaisesRegex(RuntimeError, "writer unavailable"):
                     recovery.cleanup(config)
-                run.assert_any_call("systemctl", "start", "couchdb.service")
+                resume.assert_called_once_with(state)
+
+    def test_retired_cleanup_only_resumes_its_independent_writer(self):
+        with tempfile.TemporaryDirectory() as name:
+            state = Path(name).resolve()
+            config = state / "config.json"
+            config.write_text(json.dumps({"state_dir": str(state), "retired_inventory": {},
+                                          "source_writers": {str(state): [self.writer]}}))
+            path = state / "recovery.writers.json"
+            receipt = {"schema": "loom.notes_recovery.writers.v1", "units": [self.writer]}
+            path.write_text(json.dumps(receipt))
+            path.chmod(0o600)
+            with patch.object(recovery, "run") as run:
+                with self.assertRaisesRegex(ValueError, "resume identity"):
+                    recovery.cleanup(config)
+                self.assertTrue(path.exists())
+                run.assert_not_called()
+                path.write_text(json.dumps(dict(receipt, delivery_transport="retired")))
+                recovery.cleanup(config)
+                self.assertFalse(path.exists())
+                self.assertEqual([call.args for call in run.call_args_list], [
+                    ("systemctl", "start", self.writer), ("systemctl", "is-active", "--quiet", self.writer)])
 
     def test_live_source_replacement_requires_writer_quiescence(self):
         import shutil
@@ -388,13 +410,15 @@ class NotesRecoveryTest(unittest.TestCase):
             (state / "recovery.lock").touch()
             request = state / "recovery.request"
             request.touch(mode=0o600)
+            transport = state / "recovery.transport"
+            transport.touch(mode=0o600)
             config = state / "config.json"
             config.write_text(json.dumps({"state_dir": str(state)}))
             # Local tests are unprivileged; model the service-owned marker only.
             original = Path.lstat
             def root_marker(path):
                 info = original(path)
-                if path == request:
+                if path in (request, transport):
                     values = list(info)
                     values[4] = 0
                     return recovery.os.stat_result(values)
@@ -404,11 +428,13 @@ class NotesRecoveryTest(unittest.TestCase):
                 with patch.object(recovery, "acquire_lock", side_effect=TimeoutError), self.assertRaises(TimeoutError):
                     recovery.cleanup(config)
                 self.assertTrue(request.exists())
+                self.assertFalse(transport.exists())
                 run.assert_any_call("systemctl", "start", "couchdb.service")
-            with patch.object(recovery, "run"), patch.object(Path, "lstat", root_marker):
+            with patch.object(recovery, "run") as run, patch.object(Path, "lstat", root_marker):
                 recovery.cleanup(config)
                 self.assertFalse(request.exists())
                 recovery.cleanup(config)  # Normal exit already removed it.
+                run.assert_not_called()
                 request.symlink_to(config)
                 with self.assertRaises(ValueError):
                     recovery.cleanup(config)
@@ -456,9 +482,10 @@ class NotesRecoveryTest(unittest.TestCase):
                         with recovery.recovery_lock(state, timeout=0):
                             self.fail("busy fence admitted")
                 self.assertFalse((state / "recovery.request").exists())
-                with patch.object(recovery, "run"), patch.object(recovery, "acquire_lock") as acquire:
+                with patch.object(recovery, "run") as run, patch.object(recovery, "acquire_lock") as acquire:
                     recovery.cleanup(config)
                     acquire.assert_not_called()
+                    run.assert_not_called()
                     with recovery.publisher_lock(state), self.assertRaises(BlockingIOError):
                         recovery.cleanup(config)
 
@@ -486,6 +513,434 @@ class NotesRecoveryTest(unittest.TestCase):
         value["data"]["worker"]["latest_checkpoint"]["updated_by_run_id"] = "old"
         with self.assertRaises(ValueError):
             recovery.verify_backup_result(value)
+
+    def test_backup_uses_native_receipt_without_falling_back_to_worker(self):
+        result = {"backup_operation_id": "now", "worker_run_id": "now", "status": "succeeded",
+                  "committed": True, "verification_status": "succeeded", "manifest_sha256": "a" * 64,
+                  "package_id": "operational-now", "package_dir": "/backups/operational-now"}
+        run = {"worker_run_id": "now", "worker_kind": "main_backup", "worker_instance_id": "",
+               "run_status": "succeeded", "result_summary_json": result}
+        data = {"run": run, "worker": {}}
+        self.assertIs(recovery.verify_backup_result({"ok": True, "data": data}), result)
+        data["worker"] = {"last_run": {"run_status": "succeeded", "worker_run_id": "old"},
+                          "latest_checkpoint": {"updated_by_run_id": "old", "checkpoint_json": {"committed": True}}}
+        changes = [{"operation_id": "old"}, {"run": dict(run, run_status="failed")},
+                   {"run": dict(run, worker_kind="cloud_snapshot_upload")}]
+        for fields in ({"committed": False}, {"verification_status": "failed"}, {"status": "failed"},
+                       {"backup_operation_id": "old"}, {"worker_run_id": "old"}, {"package_id": "other"}):
+            changes.append({"run": dict(run, result_summary_json=dict(result, **fields))})
+        for change in changes:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                recovery.verify_backup_result({"ok": True, "data": {**data, **change}})
+
+    def test_client_cutoff_uses_unit_start_and_reserves_publication_time(self):
+        cfg = {"service_timeout_seconds": 2700}
+        with patch.object(recovery.time, "monotonic", return_value=2400), patch.object(recovery.subprocess, "run") as run:
+            run.return_value.stdout = "50000000\n"
+            self.assertEqual(recovery.client_capture_cutoff(cfg), 2630)
+            self.assertIn("--property=InactiveExitTimestampMonotonic", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["timeout"], 2)
+            for value in ("0", "unknown", "2500000000"):
+                with self.subTest(value=value):
+                    run.return_value.stdout = value
+                    self.assertIsNone(recovery.client_capture_cutoff(cfg))
+
+    def test_client_finishing_after_forty_minutes_still_has_protection(self):
+        with tempfile.TemporaryDirectory() as name:
+            work = Path(name)
+            script = work / "snapshot.py"
+            script.write_bytes(b"fixture")
+            cfg = {"service_timeout_seconds": 2700, "client_script": str(script),
+                   "client": {"host": "synthetic-client", "workspace": "/workspace"}}
+            now = 100
+            with patch.object(recovery.time, "monotonic", side_effect=lambda: now), patch.object(
+                    recovery.subprocess, "run") as run:
+                run.return_value.stdout = "100000000\n"
+                cutoff = recovery.client_capture_cutoff(cfg)
+
+                def transfer(args, *, stdout, timeout, **kwargs):
+                    nonlocal now
+                    self.assertGreater(timeout, 264)
+                    stdout.write(b"synthetic archive")
+                    now += 264
+                    return subprocess.CompletedProcess(args, 0)
+
+                now += 2181
+                run.side_effect = transfer
+                result = recovery.capture_client(cfg, work, cutoff)
+                self.assertEqual(result["workspace_recovery"], "consistent_native_checkpoint")
+                self.assertEqual(result["client_sha256"], recovery.digest(work / "mac-client.tar.gz"))
+
+    def test_client_fallbacks_share_service_cutoff_and_discard_late_archive(self):
+        with tempfile.TemporaryDirectory() as name:
+            work = Path(name)
+            script = work / "snapshot.py"
+            script.write_bytes(b"fixture")
+            cfg = {"client_script": str(script), "client": {
+                "host": "synthetic-client", "vault": "/vault", "workspace": "/workspace", "timeoutSeconds": 90}}
+            now = 90
+            timeouts = []
+
+            def transfer(args, *, stdout, timeout, **kwargs):
+                nonlocal now
+                timeouts.append(timeout)
+                stdout.write(b"synthetic archive")
+                now += 4 if len(timeouts) == 1 else 6
+                return subprocess.CompletedProcess(args, 1 if len(timeouts) == 1 else 0)
+
+            with patch.object(recovery.time, "monotonic", side_effect=lambda: now), patch.object(
+                    recovery.subprocess, "run", side_effect=transfer) as run:
+                status = recovery.capture_client(cfg, work, service_cutoff=100)
+                self.assertEqual(timeouts, [10, 6])
+                self.assertEqual(status["client_capture_reason"], "service_budget_exhausted")
+                self.assertEqual(status["workspace_recovery"], "device_unavailable_or_capture_unstable")
+                self.assertNotIn("client_sha256", status)
+                self.assertFalse((work / "mac-client.tar.gz").exists())
+                run.reset_mock()
+                status = recovery.capture_client(cfg, work, service_cutoff=None)
+                self.assertEqual(status["client_capture_reason"], "service_budget_unavailable")
+                run.assert_not_called()
+
+    def capture_fixture(self, root):
+        state = root / "state"
+        operational = root / "operational"
+        package = operational / "operational-fixture"
+        destination = root / "cohorts"
+        for path in (state / "replica", package, root / "couch", root / "secrets", root / "staging", destination / "previous"):
+            path.mkdir(parents=True)
+        (root / "operational.retention.lock").touch()
+        runtime = root / "runtime.json"
+        runtime.write_text(json.dumps({"replica_dir": str(state / "replica"), "scopes": []}))
+        cloud = root / "cloud.json"
+        cloud.write_text(json.dumps({"snapshots": {"backend": "borg", "borg": {"encryption": "repokey"}}}))
+        cfg = {
+            "runtime_config": str(runtime), "cloud_config": str(cloud), "state_dir": str(state),
+            "destination": str(destination), "staging": str(root / "staging"), "collections": {},
+            "couch_dir": str(root / "couch"), "secrets_dir": str(root / "secrets"), "database": "fixture",
+            "loom": "fixture-loom", "operational_root": str(operational), "capture_format": "reference-v2",
+            "client": {"workspace": "/workspace"},
+        }
+        manifest = package / "manifest.json"
+        manifest.write_text(json.dumps({"schema": "loom.operational_backup.v1", "package_id": package.name}))
+        checkpoint = {"committed": True, "package_dir": str(package), "manifest_sha256": recovery.digest(manifest)}
+        backup = {"ok": True, "data": {"worker": {
+            "last_run": {"run_status": "succeeded", "worker_run_id": "fixture"},
+            "latest_checkpoint": {"updated_by_run_id": "fixture", "checkpoint_json": checkpoint}}}}
+        return cfg, backup
+
+    def test_scheduled_capture_retries_the_same_package_and_publication(self):
+        night = "2026-12-20"
+        capture_id = "notes-20261220T020000Z-12345678"
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            cfg, legacy = self.capture_fixture(root)
+            cfg.pop("client")
+            config = root / "config.json"
+            config.write_text(json.dumps(cfg))
+            receipt = legacy["data"]["worker"]["latest_checkpoint"]["checkpoint_json"]
+            receipt.update(package_id="operational-fixture", status="succeeded", verification_status="succeeded",
+                           worker_run_id="operation", backup_operation_id="operation")
+            backup = {"ok": True, "data": {"run": {
+                "worker_run_id": "operation", "worker_kind": "main_backup",
+                "run_status": "succeeded", "result_summary_json": receipt}}}
+            packages, publications = [], []
+
+            def run(*args, **kwargs):
+                if "health" in args:
+                    return '{"ok":true,"data":{"service":"loomd","status":"ok"}}'
+                if "create" in args:
+                    packages.append(args)
+                    return json.dumps(backup)
+                if "record-capture" in args:
+                    publications.append(args[args.index("record-capture") + 1])
+
+            owner = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+            with (patch.object(recovery.os, "geteuid", return_value=0), patch.object(recovery.os, "umask"),
+                  patch("pwd.getpwnam", return_value=owner), patch.object(recovery, "run", side_effect=run),
+                  patch.object(recovery, "scheduled_capture", return_value=(night, capture_id)),
+                  patch.object(recovery, "sql_fingerprint", return_value={"fixture": "same"}),
+                  patch.object(recovery, "create_archive", side_effect=lambda path, _: path.write_bytes(b"archive")),
+                  patch.object(recovery, "compare_archive") as compare):
+                compare.side_effect = ValueError("publication interrupted")
+                with self.assertRaisesRegex(ValueError, "publication interrupted"):
+                    recovery.main(config, scheduled=True)
+                compare.side_effect = None
+                recovery.main(config, scheduled=True)
+                recovery.main(config, scheduled=True)
+
+            self.assertEqual(len(packages), 2)
+            self.assertEqual(packages[0], packages[1])
+            self.assertIn(night, packages[0])
+            self.assertEqual(publications, [capture_id, capture_id])
+            cohorts = list(Path(cfg["destination"]).glob("notes-*/cohort.json"))
+            self.assertEqual(len(cohorts), 1)
+            published = json.loads(cohorts[0].read_text())
+            self.assertEqual(published["protection_night"], night)
+            self.assertEqual(published["backup_operation_id"], "operation")
+
+    def test_main_publishes_without_client_budget_after_restoring_transport(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            cfg, backup = self.capture_fixture(root)
+            state = Path(cfg["state_dir"])
+            destination = Path(cfg["destination"])
+            config = root / "config.json"
+            config.write_text(json.dumps(cfg))
+            events = []
+            real_reference = recovery.write_operational_reference
+
+            def run(*args, **kwargs):
+                if args[:2] == ("systemctl", "stop"):
+                    events.append("stop")
+                elif args[:2] == ("systemctl", "start"):
+                    events.append("restart")
+                elif "create" in args:
+                    events.append("backup")
+                    return json.dumps(backup)
+                elif "record-capture" in args:
+                    events.append("record")
+                elif "health" in args:
+                    return '{"ok":true,"data":{"service":"loomd","status":"ok"}}'
+
+            def fingerprint(_):
+                events.append("fingerprint")
+                return {"fixture": "same"}
+
+            def reference(*args):
+                self.assertTrue((state / "recovery.request").exists())
+                events.append("verify artifacts")
+                return real_reference(*args)
+
+            owner = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+            with (patch.object(recovery.os, "geteuid", return_value=0), patch.object(recovery.os, "umask"),
+                  patch("pwd.getpwnam", return_value=owner), patch.object(recovery, "run", side_effect=run),
+                  patch.object(recovery, "client_capture_cutoff", return_value=0),
+                  patch.object(recovery.subprocess, "run") as optional_transfer,
+                  patch.object(recovery, "sql_fingerprint", side_effect=fingerprint),
+                  patch.object(recovery, "create_archive", side_effect=lambda path, _: path.write_bytes(b"archive")),
+                  patch.object(recovery, "compare_archive", side_effect=lambda _: events.append("compare")) as compare,
+                  patch.object(recovery, "write_operational_reference", side_effect=reference)):
+                recovery.main(config)
+                self.assertEqual(events, ["stop", "fingerprint", "backup", "compare", "fingerprint",
+                                          "restart", "verify artifacts", "record"])
+                receipt_path, = destination.glob("notes-*/cohort.json")
+                receipt = json.loads(receipt_path.read_text())
+                self.assertEqual(receipt["client_capture_reason"], "service_budget_exhausted")
+                self.assertFalse(receipt["cloud_verified"])
+                self.assertNotIn("client_sha256", receipt)
+                optional_transfer.assert_not_called()
+
+                events.clear()
+                compare.side_effect = ValueError("archive differs")
+                with self.assertRaisesRegex(ValueError, "archive differs"):
+                    recovery.main(config)
+                self.assertEqual(events, ["stop", "fingerprint", "backup", "restart"])
+                self.assertEqual(list(destination.glob("notes-*/cohort.json")), [receipt_path])
+                self.assertTrue((destination / "previous").is_dir())
+                self.assertFalse((state / "recovery.request").exists())
+
+    def test_retired_delivery_uses_existing_publication_without_waking_writers(self):
+        import itertools
+        import tarfile
+
+        for scenario in ("success", "native-writer", "active", "legacy-active", "restarted", "missing", "lost-history", "replaced", "unresolved", "interrupted", "unpinned", "fence"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as name:
+                root = Path(name).resolve()
+                cfg, backup = self.capture_fixture(root)
+                state = Path(cfg["state_dir"])
+                live = root / "live"
+                live.mkdir()
+                (state / "historic").mkdir()
+                fence = state / "recovery.lock"
+                fence.touch(mode=0o600)
+                settings = root / "secrets" / "settings.json"
+                runtime = {"replica": "fixture", "replica_dir": str(state / "replica"), "scopes": [], "settings": str(settings)}
+                Path(cfg["runtime_config"]).write_text(json.dumps(runtime))
+                files = {settings: b"{}", state / "replica" / "pending": b"unsent", state / "historic" / "conflict": b"prior version",
+                         root / "couch" / "store": b"legacy db", live / "note": b"current version"}
+                for path, data in files.items():
+                    path.write_bytes(data)
+                prepared = {"schema_version": "notes_workspace.recovery_enrollment.v1", "replica": "fixture",
+                            "config_sha256": recovery.runtime_digest(runtime), "collections": [{
+                                "Collection": "live", "SourceCollection": "source", "Root": "Notes", "status": "current_snapshot",
+                                "source_generation": "fixture-generation", "source_intake_stage": "current_filesystem_snapshot",
+                                "source_path": str(live)}]}
+                pinned = root / "inventory.json"
+                pinned.write_text(json.dumps(prepared))
+                pinned.chmod(0o600)
+                enrollment = state / "enrollment.json"
+                enrollment.write_text(json.dumps(dict(prepared, schema_version="notes_workspace.enrollment.v1")))
+                writer = "loom-application@la-000000000000000000000000.service" if scenario == "legacy-active" else self.writer
+                cfg.update(enrollment_inventory=str(enrollment), retired_inventory={"path": str(pinned), "sha256": recovery.digest(pinned),
+                                                                                 "retainedPaths": [str(state / "historic")]},
+                           source_writers={str(live): [writer]})
+                config = root / "config.json"
+                config.write_text(json.dumps(cfg))
+                expected_error = {"active": "writer stop", "legacy-active": "writer stop", "restarted": "writer changed", "missing": "recovery directory", "replaced": "inputs changed",
+                                  "unresolved": "pause receipt", "interrupted": "interrupted Notes staging",
+                                  "unpinned": "reviewed digest", "fence": ""}
+                if scenario == "missing":
+                    (root / "couch").rename(root / "retained-elsewhere")
+                if scenario == "lost-history":
+                    (state / "historic").rename(root / "retained-elsewhere")
+                if scenario == "unresolved":
+                    (state / "recovery.transport").touch(mode=0o600)
+                if scenario == "interrupted":
+                    (root / "staging" / "unfinished").mkdir(parents=True)
+                if scenario == "unpinned":
+                    pinned.write_text(pinned.read_text() + "\n")
+                calls = []
+                observations = 0
+                native_active = scenario == "native-writer"
+
+                def run(*args, **kwargs):
+                    nonlocal observations, native_active
+                    self.assertFalse((state / "recovery.request").exists())
+                    if args[0] == "systemctl" and self.writer in args and scenario == "native-writer":
+                        if args[1] in ("stop", "start"):
+                            native_active = args[1] == "start"
+                            calls.append(args[1])
+                            return
+                        if args[1] == "is-active":
+                            self.assertTrue(native_active)
+                            return
+                        if "--value" in args:
+                            self.assertFalse(native_active)
+                            return "inactive\n"
+                        if "--property=LoadState,ActiveState" in args:
+                            return "LoadState=loaded\nActiveState=active\n"
+                    if args[:2] == ("systemctl", "show"):
+                        observations += 1
+                        writer_active = args[-1] == writer and (native_active or scenario == "legacy-active")
+                        status = "active" if scenario == "active" or writer_active else "inactive"
+                        substate = "running" if status == "active" else "dead"
+                        timestamp = 2 if scenario == "restarted" and observations > 2 else 1
+                        load = "not-found" if scenario == "success" and args[-1] == self.writer else "loaded"
+                        output = (f"LoadState={load}\nActiveState={status}\nSubState={substate}\nJob=0\n"
+                                  f"InactiveEnterTimestampMonotonic={timestamp}\nActiveEnterTimestampMonotonic=0\n")
+                        if load == "not-found":
+                            raise subprocess.CalledProcessError(1, args, output=output)
+                        return output
+                    self.assertNotIn("notes-inventory", args)
+                    if args[0] == "systemctl":
+                        self.assertEqual(args, ("systemctl", "is-active", "--quiet", "loomd.service"))
+                    if "health" in args:
+                        return '{"ok":true,"data":{"service":"loomd","status":"ok"}}'
+                    if "create" in args:
+                        calls.append("checkpoint")
+                        return json.dumps(backup)
+                    if "record-capture" in args:
+                        calls.append("published")
+
+                def create_archive(path, relative):
+                    with tarfile.open(path, "w:gz") as archive:
+                        for member in relative:
+                            archive.add(Path("/") / member, arcname=member)
+
+                def compare(path):
+                    self.assertFalse(native_active)
+                    with tarfile.open(path) as archive:
+                        for file, data in files.items():
+                            self.assertEqual(archive.extractfile(str(file).lstrip("/")).read(), data)
+                    if scenario == "replaced":
+                        live.rename(root / "prior-live")
+                        live.mkdir()
+                        (live / "note").write_bytes(files[live / "note"])
+
+                with (fence.open("rb") as held,
+                      patch.object(recovery.os, "geteuid", side_effect=itertools.chain([0], itertools.repeat(os.getuid()))),
+                      patch.object(recovery.os, "umask"), patch.object(recovery, "run", side_effect=run),
+                      patch.object(recovery, "client_capture_cutoff", return_value=0),
+                      patch.object(recovery, "sql_fingerprint", return_value={"operations": "stable"}),
+                      patch.object(recovery, "create_archive", side_effect=create_archive),
+                      patch.object(recovery, "compare_archive", side_effect=compare)):
+                    if scenario == "fence":
+                        fcntl.flock(held, fcntl.LOCK_EX)
+                        with self.assertRaises(BlockingIOError):
+                            recovery.main(config)
+                    elif scenario == "lost-history":
+                        with self.assertRaises(FileNotFoundError):
+                            recovery.main(config)
+                    elif scenario in expected_error:
+                        with self.assertRaisesRegex(ValueError, expected_error[scenario]):
+                            recovery.main(config)
+                    else:
+                        recovery.main(config)
+                        recovery.cleanup(config)
+
+                receipts = list(Path(cfg["destination"]).glob("notes-*/cohort.json"))
+                if scenario in ("success", "native-writer"):
+                    receipt_path, = receipts
+                    receipt = json.loads(receipt_path.read_text())
+                    self.assertEqual(receipt["schema"], "loom.notes_recovery.v2")
+                    self.assertEqual(receipt["delivery_transport"], "retired")
+                    self.assertEqual(receipt["quiesced_source_writers"], [self.writer] if native_active else [])
+                    self.assertEqual(receipt["recovery_inventory_sha256"], recovery.digest(receipt_path.parent / "recovery-enrollment.json"))
+                    self.assertEqual(calls, ["checkpoint", "stop", "start", "published"] if native_active else ["checkpoint", "published"])
+                else:
+                    self.assertEqual(receipts, [])
+                    self.assertEqual(calls, ["checkpoint"] if scenario in ("restarted", "replaced") else [])
+                self.assertTrue((Path(cfg["destination"]) / "previous").is_dir())
+
+    def test_started_transport_is_resumed_once_and_stopped_transport_stays_stopped(self):
+        with tempfile.TemporaryDirectory() as name:
+            state = Path(name).resolve()
+            config = state / "config.json"
+            config.write_text(json.dumps({"state_dir": str(state)}))
+            effects = []
+
+            def command(*args, **kwargs):
+                if args[1] == "is-active" and not effects:
+                    raise subprocess.CalledProcessError(3, args)
+                effects.append(args[1])
+
+            with patch.object(recovery, "run", side_effect=command):
+                with self.assertRaises(subprocess.CalledProcessError), recovery.pause_notes_transport(state):
+                    self.fail("an intentionally stopped transport was admitted")
+                recovery.cleanup(config)
+                self.assertEqual(effects, [])
+
+            with patch.object(recovery, "run") as run:
+                with recovery.pause_notes_transport(state):
+                    self.assertTrue((state / "recovery.transport").is_file())
+                recovery.cleanup(config)
+                self.assertEqual([call.args[1] for call in run.call_args_list], ["is-active", "stop", "start", "is-active"])
+
+    def test_health_retries_only_unavailable_transport(self):
+        unavailable = subprocess.CalledProcessError(1, ["fixture-loom"], output='{"error":{"code":"transport.unavailable"}}')
+        healthy = '{"ok":true,"data":{"service":"loomd","status":"ok"}}'
+        degraded = '{"ok":true,"data":{"service":"loomd","status":"degraded"}}'
+        cfg = {"loom": "fixture-loom"}
+        inactive = subprocess.CalledProcessError(3, ["systemctl", "is-active"])
+        with patch.object(recovery, "run", side_effect=[None, inactive]) as run, self.assertRaises(subprocess.CalledProcessError):
+            recovery.require_recovery_services(cfg)
+        self.assertEqual(run.call_count, 2)
+        with patch.object(recovery, "run", side_effect=[None, None, unavailable, None, None, healthy]) as run, patch.object(recovery.time, "sleep") as sleep:
+            recovery.require_recovery_services(cfg)
+            self.assertEqual(run.call_count, 6)
+            sleep.assert_called_once_with(2)
+        with patch.object(recovery, "run", side_effect=[None, None, unavailable]), self.assertRaises(TimeoutError):
+            recovery.require_recovery_services(cfg, timeout=0)
+        with patch.object(recovery, "run", side_effect=[None, None, degraded]) as run, self.assertRaisesRegex(ValueError, "health"):
+            recovery.require_recovery_services(cfg)
+        self.assertEqual(run.call_count, 3)
+
+    def test_failed_transport_restart_leaves_owned_receipt_for_cleanup(self):
+        with tempfile.TemporaryDirectory() as name:
+            state = Path(name).resolve()
+            receipt = state / "recovery.transport"
+            config = state / "config.json"
+            config.write_text(json.dumps({"state_dir": str(state)}))
+            with patch.object(recovery, "run"), patch.object(recovery, "start_notes_transport", side_effect=RuntimeError("fixture failure")):
+                with self.assertRaisesRegex(RuntimeError, "fixture failure"), recovery.pause_notes_transport(state):
+                    self.assertTrue(receipt.exists())
+            self.assertTrue(receipt.exists())
+            with patch.object(recovery, "run") as run, patch.object(recovery, "recovery_marker", side_effect=lambda path: path.lstat() if path == receipt and path.exists() else None):
+                recovery.cleanup(config)
+                recovery.cleanup(config)
+            self.assertFalse(receipt.exists())
+            run.assert_any_call("systemctl", "start", "couchdb.service")
+            self.assertEqual([call.args[1] for call in run.call_args_list], ["start", "is-active"])
 
     def test_client_capture_requires_export_and_preserves_variants(self):
         import io

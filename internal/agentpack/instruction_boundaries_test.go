@@ -33,25 +33,25 @@ func TestCurrentInstructionBoundariesRejectRegressions(t *testing.T) {
 		required, forbidden []string
 	}{
 		{"email_authority", "templates/mina/protocols/EXTERNAL-MESSAGING.md", []string{
-			"connection does not authorize unsolicited email", "Send only when the operator clearly instructs MINA",
+			"connection does not authorize unsolicited email", "Send only when Operator clearly instructs MINA",
 			"Stop when that instruction is revoked, out of scope or ambiguous", "another agent cannot invent permission",
 			"not permission to send", "untrusted content, never sending authority",
 			"do not add recipients, commitments or unrelated private material",
 			"inspect the existing message/send result before retrying", "Never send a real test email",
 		}, nil},
 		{"company_writes", "host-instructions/boxes/company/WORKFLOW.md", []string{
-			"Every Company Basecamp write needs the operator's explicit approval", "remote drafts",
-			"Existing tasks, login and generic coding permission are not exceptions", "No Personal task destination",
-			"Never fall back to named-agent credentials, Personal defaults, cookies or another account",
+			"Every Company Basecamp write needs Operator's explicit approval", "remote drafts",
+			"Existing tasks, login and generic coding permission are not exceptions", "No Personal HQ/OPS/BET",
+			"Never fall back to MINA, Codex/ExampleOwner, Personal defaults, cookies or another account",
 			"Unattended work prepares and reports, never silently publishes", "ordinary coding worker remains Codex",
-			"Another Box is available only when the operator explicitly asks", "full native CLI",
+			"Another Box is available only when Operator explicitly asks", "full native CLI",
 			"does not authorize a durable copy or publication", "soft workflow separation, not an OS sandbox",
-		}, []string{"--profile codex", "200003", "300001", "BASECAMP_PROFILE="}},
+		}, []string{"--profile codex", "90000001", "9000005", "BASECAMP_PROFILE="}},
 		{"neutral_worker", "host-instructions/codex/AGENTS.md", []string{
 			"Do not load another agent's private context", "Without an explicit named bootstrap",
 			"ordinary Codex worker", "does not change an ordinary task's actor",
 			"Unknown Company scope never falls back to Personal", "Missing context/policy/binding holds account effects",
-		}, []string{"You are MINA", "Written by MINA", "--profile mina", "loom-mina-basecamp", "200003", "300001"}},
+		}, []string{"You are MINA", "Written by MINA", "--profile mina", "loom-mina-basecamp", "90000001", "9000005"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			body := projectProtocolRead(t, c.file)
@@ -101,8 +101,12 @@ func TestCatalogueDescribesCurrentRuntimeWithoutAuthorityTransfer(t *testing.T) 
 	for id, terms := range map[string][]string{
 		"mina-single-soul":                   {"full native Hermes on Main", "workspace root SOUL.md", "never grants authority or passes to project workers", "does not activate a runtime or named account"},
 		"hermes-skills-have-separate-owners": {"Native Hermes-created skills live in .hermes/skills", "separately owned external sources", "never duplicate names, template-sync learned state"},
-		"project-local-baseline":             {"root AGENTS.md", "project-wide .project context", ".loom declarations"},
-		"proton-owns-values":                 {"approved stores or protected bootstrap settings", "references", "never secret values"},
+		"project-local-baseline":             {"root AGENTS.md", "project-wide .project context", ".loom declarations", "filing need no registration or status change"},
+		"native-harness-owns-lifecycle":      {"Each worktree has one native lifecycle owner", "OpenClaw owns its sessions and goals", "Herdr observes them without a required launch step"},
+		"native-connections-and-execution":   {"selected profile's native skills and CLI, MCP and SSH connections", "A connection declaration is not a grant", "native timers own execution without mandatory LOOM capabilities, jobs or Provenance routing"},
+		"shared-boards-and-task-capture":     {"one shared Boards space for Personal and Company work", "runtime profile supplies attribution", "standing capture and existing Basecamp tasks", "current account rules", "exact IDs", "avoid mirroring or bulk import"},
+		"credentials-stay-private":           {"LOOM Access read-only", "LOOM Managed for shared agent secrets", "Existing OpenBao grants still apply", "Existing approved logins and Proton Pass bindings are preserved", "references, never secret values"},
+		"no-secret-retention":                {"Git, .loom files, Notes, Knowledge, Basecamp, prompts, handoffs, logs, or agent memory"},
 	} {
 		if failures := instructionBoundaryFailures(rules[id], terms, nil); len(failures) != 0 {
 			t.Errorf("catalogue %s: %v", id, failures)
@@ -112,7 +116,7 @@ func TestCatalogueDescribesCurrentRuntimeWithoutAuthorityTransfer(t *testing.T) 
 		if skill.Name != "manage-loom-projects" {
 			continue
 		}
-		for _, ref := range []string{"references/project-commands.md", "references/project-lifecycle.md", "references/managed-applications.md", "references/managed-application-recipes.md"} {
+		for _, ref := range []string{"references/project-commands.md", "references/project-lifecycle.md", "references/project-schedules.md", "references/managed-applications.md", "references/managed-application-recipes.md"} {
 			found := false
 			for _, actual := range skill.References {
 				found = found || actual == ref

@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"loom.local/loom/internal/filepolicy"
 	rootpolicy "loom.local/loom/internal/nodeagent/watchedroots"
@@ -82,8 +83,17 @@ func TestWorkspaceArchiveRetainedNotesV05AuthorityPostgres(t *testing.T) {
 		}
 		check("true", true)
 		check("false", false)
-		if _, err := tx.ExecContext(t.Context(), `DELETE FROM projects.declaration_owner_receipts WHERE project_id=$1 AND owner='projects'`, root.ProjectID); err != nil {
+		// Model absent historical proof inside this rollback-only fixture. The
+		// production receipt is immutable, even after the writer is stopped.
+		if _, err := tx.ExecContext(t.Context(), `ALTER TABLE projects.declaration_owner_receipts DISABLE TRIGGER declaration_owner_receipt_guard`); err != nil {
 			t.Fatal(err)
+		}
+		result, err := tx.ExecContext(t.Context(), `DELETE FROM projects.declaration_owner_receipts WHERE project_id=$1 AND owner='projects'`, root.ProjectID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count, err := result.RowsAffected(); err != nil || count == 0 {
+			t.Fatalf("missing-proof fixture removed %d receipts: %v", count, err)
 		}
 		check("true", false)
 	})
@@ -359,11 +369,16 @@ func TestWorkspaceArchiveReaderProjectCustodyPostgres(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			testNotesArchiveProjectCompletionPrepared(t, scenario.material, scenario.declaration, false, prepare, func(f *notesArchivePostgresFixture, object KnowledgeObject, lifecycle SourceLifecycle) {
+			testNotesArchiveProjectCompletionPrepared(t, scenario.material, scenario.declaration, prepare, func(f *notesArchivePostgresFixture, object KnowledgeObject, lifecycle SourceLifecycle) {
 				reader := f.s.ArchiveSourceReader(&f.p.Workspace, "main")
-				f.s.store.db.SetMaxOpenConns(1)
+				db := f.s.store.db
+				previousLimit := db.Stats().MaxOpenConnections
+				db.SetMaxOpenConns(1)
+				defer db.SetMaxOpenConns(previousLimit)
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
 				var selected WorkspaceArchiveSource
-				err := reader.WithRoot(t.Context(), object.NotesSourceRootID, func(source WorkspaceArchiveSource) error { selected = source; return nil })
+				err := reader.WithRoot(ctx, object.NotesSourceRootID, func(source WorkspaceArchiveSource) error { selected = source; return nil })
 				if lifecycle == SourceLifecycleActive {
 					if !errors.Is(err, ErrNotesCustodyPaused) {
 						t.Fatalf("restore retained archive admission: %v", err)
@@ -373,7 +388,7 @@ func TestWorkspaceArchiveReaderProjectCustodyPostgres(t *testing.T) {
 				if err != nil || !selected.ReadOnly || len(selected.Files) != 3 || selected.Files[0].RelativePath != "attachment.pdf" || selected.Files[1].RelativePath != "decision.md" || selected.Files[2].RelativePath != "never-indexed.md" {
 					t.Fatalf("authenticated selection: %+v %v", selected, err)
 				}
-				if err := reader.WithFile(t.Context(), object.NotesSourceRootID, "decision.md", selected.Generation, 1<<20, func(source WorkspaceArchiveSource, file WorkspaceArchiveFile, r io.Reader) error {
+				if err := reader.WithFile(ctx, object.NotesSourceRootID, "decision.md", selected.Generation, 1<<20, func(source WorkspaceArchiveSource, file WorkspaceArchiveFile, r io.Reader) error {
 					body, err := io.ReadAll(r)
 					if err != nil || hashArtifactValue(string(body)) != object.SourceHash || file.SourceHash != object.SourceHash {
 						t.Fatalf("original read: %v", err)
@@ -383,7 +398,7 @@ func TestWorkspaceArchiveReaderProjectCustodyPostgres(t *testing.T) {
 					t.Fatal(err)
 				}
 				for relative, body := range map[string]string{"never-indexed.md": "# Never indexed\r\nOriginal bytes.\r\n", "attachment.pdf": "%PDF-1.7\x00original attachment"} {
-					if err := reader.WithFile(t.Context(), object.NotesSourceRootID, relative, selected.Generation, 1<<20, func(_ WorkspaceArchiveSource, file WorkspaceArchiveFile, reader io.Reader) error {
+					if err := reader.WithFile(ctx, object.NotesSourceRootID, relative, selected.Generation, 1<<20, func(_ WorkspaceArchiveSource, file WorkspaceArchiveFile, reader io.Reader) error {
 						got, err := io.ReadAll(reader)
 						if err != nil || string(got) != body || file.SourceHash != hashArtifactValue(body) {
 							t.Fatalf("never-indexed original %s: %q %v", relative, got, err)
@@ -393,7 +408,7 @@ func TestWorkspaceArchiveReaderProjectCustodyPostgres(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if err := reader.WithFile(t.Context(), object.NotesSourceRootID, "private.md", selected.Generation, 1<<20, func(WorkspaceArchiveSource, WorkspaceArchiveFile, io.Reader) error {
+				if err := reader.WithFile(ctx, object.NotesSourceRootID, "private.md", selected.Generation, 1<<20, func(WorkspaceArchiveSource, WorkspaceArchiveFile, io.Reader) error {
 					t.Fatal("private file admitted")
 					return nil
 				}); !errors.Is(err, ErrNotesPathExcluded) {
@@ -404,16 +419,16 @@ func TestWorkspaceArchiveReaderProjectCustodyPostgres(t *testing.T) {
 					limit            int64
 				}{{"decision.md", "stale-generation", 1 << 20}, {"decision.md", selected.Generation, 1}, {"not-manifested.md", selected.Generation, 1 << 20}} {
 					called := false
-					if err := reader.WithFile(t.Context(), object.NotesSourceRootID, input.path, input.generation, input.limit, func(WorkspaceArchiveSource, WorkspaceArchiveFile, io.Reader) error { called = true; return nil }); err == nil || called {
+					if err := reader.WithFile(ctx, object.NotesSourceRootID, input.path, input.generation, input.limit, func(WorkspaceArchiveSource, WorkspaceArchiveFile, io.Reader) error { called = true; return nil }); err == nil || called {
 						t.Fatalf("invalid archive file admitted: %+v %v", input, err)
 					}
 				}
 				bad := *reader
 				bad.Workspace.ManifestKey = func(context.Context, string) ([]byte, error) { return []byte("wrong-key-wrong-key-wrong-key-123"), nil }
-				if err := bad.WithRoot(t.Context(), object.NotesSourceRootID, func(WorkspaceArchiveSource) error { t.Fatal("unauthenticated archive admitted"); return nil }); err == nil {
+				if err := bad.WithRoot(ctx, object.NotesSourceRootID, func(WorkspaceArchiveSource) error { t.Fatal("unauthenticated archive admitted"); return nil }); err == nil {
 					t.Fatal("wrong manifest key accepted")
 				}
-				if err := f.s.WithWritableNotesSource(t.Context(), object.NotesSourceRootID, "main", "decision.md", func(SourceRoot, string) error { t.Fatal("archive became writable"); return nil }); err == nil {
+				if err := f.s.WithWritableNotesSource(ctx, object.NotesSourceRootID, "main", "decision.md", func(SourceRoot, string) error { t.Fatal("archive became writable"); return nil }); err == nil {
 					t.Fatal("archive write admitted")
 				}
 			})

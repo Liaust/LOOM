@@ -2,7 +2,6 @@ package projectcontracts
 
 import (
 	"loom.local/loom/internal/automation"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,8 +35,6 @@ func TestScheduleFacetDiscoversValidSchedule(t *testing.T) {
 	if schedule.ActivationStatus != ScheduleActivationStatusPending {
 		t.Fatalf("activation = %q", schedule.ActivationStatus)
 	}
-	assertPlanAction(t, analysis.Plan.Actions, "would_register_schedule", "schedule_smoke__daily_summary")
-	assertPlanAction(t, analysis.Plan.Actions, "would_pause_project_schedule", "schedule_smoke__daily_summary")
 }
 
 func TestScheduleFacetDisabledDoesNotScan(t *testing.T) {
@@ -203,29 +200,6 @@ retry:
 `
 }
 
-func TestScheduleFacetScaffoldIsValid(t *testing.T) {
-	result, err := ScaffoldProject(ScaffoldOptions{
-		Name:      "Schedule Scaffold",
-		Slug:      "schedule-scaffold",
-		OwnerNode: "main",
-		Preset:    PresetAutomation,
-		Directory: t.TempDir(),
-	})
-	if err != nil {
-		t.Fatalf("ScaffoldProject returned error: %v", err)
-	}
-	analysis := Analyze(result.ProjectRoot)
-	if !analysis.Report.OK {
-		t.Fatalf("expected scaffold to validate, diagnostics=%#v", analysis.Report.Diagnostics)
-	}
-	if len(analysis.Report.Schedules) != 1 {
-		t.Fatalf("expected one scaffolded schedule, got %#v", analysis.Report.Schedules)
-	}
-	if _, err := os.Stat(filepath.Join(result.ProjectRoot, "schedules", "example_schedule", "input.example.json")); err != nil {
-		t.Fatalf("expected schedule input fixture: %v", err)
-	}
-}
-
 func TestScheduleFacetCalendarParity(t *testing.T) {
 	root := scheduleProjectFixture(t, true)
 	contract := strings.Replace(validScheduleContract("daily_summary", "main@schedule-smoke.hello_world", "'15 9,13,18 * * *'"), "kind: interval", "kind: cron", 1)
@@ -239,8 +213,6 @@ func TestScheduleFacetCalendarParity(t *testing.T) {
 	if schedule.ScheduleKind != "cron" || schedule.ScheduleExpr != "15 9,13,18 * * *" || schedule.Timezone != "Europe/Amsterdam" || schedule.BackendScheduleKey != "schedule_smoke__daily_summary" || schedule.TargetCapability != "main@schedule-smoke.hello_world" || schedule.RunAs != "owner" || schedule.ActivationStatus != ScheduleActivationStatusPending {
 		t.Fatalf("calendar facet: %+v", schedule)
 	}
-	assertPlanAction(t, analysis.Plan.Actions, "would_register_schedule", "schedule_smoke__daily_summary")
-	assertPlanAction(t, analysis.Plan.Actions, "would_pause_project_schedule", "schedule_smoke__daily_summary")
 	after := time.Date(2026, 9, 10, 7, 15, 0, 0, time.UTC)
 	plan, err := automation.ParseScheduleExpressionInTimezone(schedule.ScheduleKind, schedule.ScheduleExpr, schedule.Timezone, after)
 	if err != nil || !plan.NextFireAt.Equal(time.Date(2026, 9, 10, 11, 15, 0, 0, time.UTC)) {

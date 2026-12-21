@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "New tab",
+  "overlay": { "kind": "popup", "width": 304, "height": 510 },
+  "palette": [
+    { "title": "Start an agent", "command": "mod.open", "args": { "name": "loom-work" }, "group": "Agents", "words": "new tab codex hermes openclaw terminal" }
+  ]
+}

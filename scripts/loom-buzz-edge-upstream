@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# systemd passes the sole socket on fd 3. Preserve LISTEN_PID through exec.
+set -euo pipefail
+export LC_ALL=C
+[[ $EUID == 0 && $# == 1 && $1 == /nix/store/*/lib/systemd/systemd-socket-proxyd ]]
+[[ $LISTEN_PID == "$$" && $LISTEN_FDS == 1 && -S /proc/self/fd/3 ]]
+pid=$(cat /run/loom-buzz-v2/relay.pid)
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+exec 8<"/proc/$pid/ns/net"
+[[ $(cat "/proc/$pid/comm") == buzz-relay &&
+   $(cat "/proc/$pid/cgroup") == '0::/system.slice/loom-buzz-v2.service' &&
+   $(stat -Lc %i /proc/self/fd/8) == "$(stat -Lc %i "/proc/$pid/ns/net")" ]]
+awk -v RS='\0' -v host="$LOOM_BUZZ_HOST" '
+  $0=="BUZZ_DOMAIN="host {domain++}
+  $0=="RELAY_URL=wss://"host {origin++}
+  /^BUZZ_REQUIRE_RELAY_MEMBERSHIP=true$/ {membership++}
+  /^BUZZ_REQUIRE_AUTH_TOKEN=true$/ {auth++}
+  /^BUZZ_ALLOW_NIP_OA_AUTH=false$/ {closed++}
+  /^BUZZ_PUSH_ENABLED=false$/ {quiet++}
+  END {if(domain!=1 || origin!=1 || membership!=1 || auth!=1 || closed!=1 || quiet!=1)exit 1}
+' "/proc/$pid/environ"
+[[ $(nsenter --net=/proc/self/fd/8 -- ip -brief link | awk '{print $1}') == lo ]]
+exec nsenter --net=/proc/self/fd/8 --no-fork -- \
+  setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs --bounding-set=-all -- \
+  "$1" --exit-idle-time=60s 127.0.0.1:3000

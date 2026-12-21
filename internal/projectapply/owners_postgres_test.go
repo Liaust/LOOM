@@ -114,7 +114,7 @@ func TestDeclarationArchivedStatusWithoutLiveRootPostgres(t *testing.T) {
 	}
 	request.ProjectRef = id
 	status, err := s.Status(t.Context(), p, request)
-	if err != nil || status.Lifecycle != "archived" || status.WorkState != "passive" || status.Target.ProjectID != id || status.Target.ProjectRoot != "" || status.Revision != "" {
+	if err != nil || status.Lifecycle != "archived" || status.WorkState != "" || status.Target.ProjectID != id || status.Target.ProjectRoot != "" || status.Revision != "" {
 		t.Fatalf("historical identity required retired source: %+v %v", status, err)
 	}
 	if _, err := s.Plan(t.Context(), p, request); err == nil {

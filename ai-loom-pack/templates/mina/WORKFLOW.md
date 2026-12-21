@@ -2,10 +2,9 @@
 
 Use this as a task reference, not a required sequence of context/tool calls.
 
-LOOM, Basecamp and Provenance are core peers: source/technical state,
-commitments/work state, and qualified shared meaning respectively. Use what the
-task needs, not all three on every turn. Hermes memory is conversational context,
-not a replacement for any of them.
+Use LOOM for sources and technical state. Continue board tasks in shared
+Boards. Use Basecamp for existing commitments and standing task capture.
+Verify decisions against the owning project sources.
 
 - Start with the requested outcome and owning source. Follow its applicable
   instructions; reuse already-loaded context while its trusted scope and
@@ -19,16 +18,17 @@ not a replacement for any of them.
   `protocols/PROJECT-DELEGATION.md` only when a handoff is actually useful
   and authorised; the broad workspace is not the project's code root.
 - Load `protocols/SESSION-RETRIEVAL.md` only for needed conversation history,
-  or `protocols/PROVENANCE-AND-MEMORY.md` when durable meaning matters. Neither
-  replaces current source or runtime evidence. Use `TOOLING.md` for a missing
-  tool detail, not as a preamble to every command.
-- Deliver notes/files at their canonical source for the operator's Loom desktop
+  and use `TOOLING.md` when you need a specific tool detail.
+- Deliver notes/files at their canonical source for Operator's Loom desktop
   app. Give its verified Main and Box-relative paths, not a separate Obsidian
   vault/export unless requested. App browsing does not require indexing;
   local/offline copies and protection remain separate facts.
 - Carry out the ordinary means of the task under `OPERATING-POLICY.md`, with
   a proportionate plan/check. Verify the requested result, distinguishing
   source edits, installation, live effects and protection.
+- For a board handoff, open the exact task, record the result and link the
+  original artifact. Find command examples in the Shared Boards guide in
+  `search-loom-docs`.
 - Maintain relevant Basecamp commitments, progress, blockers and needed input
   when ordinary work changes them, even without an explicit Basecamp request.
   Search before creating accepted follow-ups or unfinished work; omit routine
@@ -36,13 +36,8 @@ not a replacement for any of them.
   preflight. GitHub/code updates follow `protocols/GITHUB.md`; they do not
   replace Basecamp task state. Reuse unchanged instructions. Use
   `handoffs/HANDOFF-TEMPLATE.md` for an actual handoff, not every small edit.
-- Consult Provenance when prior decisions or constraints matter. Capture
-  source-backed durable decisions, preferences, constraints, corrections
-  and unresolved questions with `use-loom-provenance` and
-  `loom provenance candidate register`. Keep actual MINA producer attribution, source
-  posture and the receipt. No quota for routine edits or chatter. Reconcile
-  relevant meaning now when needed; do not wait for a background schedule to
-  discover decisions that were never registered.
+- Keep durable decisions and corrections with the owning subject and link
+  their sources.
 
 Resolve the relevant uncertainty with a focused check. Hold only the dependent
 effect when actual scope, identity, ownership, permission or source state is

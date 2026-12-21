@@ -18,9 +18,9 @@ Preserve thread ID, source cwd, relevant source visibility and task identity.
 
 When native thread tools are available, list/filter by relevant cwd and use
 supported thread reads for a selected ID. Do not inspect a runtime database or
-parse every rollout to simulate a search service. The LOOM job result preserves
-scheduled run-to-thread links. A CLI thread is not necessarily visible in a
-Desktop Scheduled view; consult LOOM's run record for the schedule itself.
+parse every rollout to simulate a search service. For scheduled work, check the
+native scheduler and its run history. A CLI thread need not appear in a Desktop
+Scheduled view. Historical LOOM run links are not an active schedule.
 
 Project workers start fresh in their repo/worktree with project instructions;
 do not fork a MINA conversation into a neutral worker. Profiles select settings,

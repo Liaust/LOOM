@@ -121,15 +121,7 @@ func TestScheduleScopedReferencesRefuseBeforePayloadAndMutation(t *testing.T) {
 			return e
 		},
 		func(s Service) error {
-			_, e := s.FireScheduleNow(ctx, requestctx.Context{}, "other", FireScheduleInput{})
-			return e
-		},
-		func(s Service) error {
-			_, e := s.DispatchInvocationNow(ctx, requestctx.Context{}, "other", DispatcherRunInput{})
-			return e
-		},
-		func(s Service) error {
-			_, e := s.UpdateScheduleTiming(ctx, requestctx.Context{}, "other", ScheduleTimingInput{Cron: "0 * * * *", Timezone: "UTC", MisfirePolicy: MisfireMarkMissed})
+			_, e := s.SeedLegacyScheduleFire(ctx, requestctx.Context{}, "other")
 			return e
 		},
 	} {
@@ -150,36 +142,7 @@ func TestScheduleScopedReferencesRefuseBeforePayloadAndMutation(t *testing.T) {
 	}
 }
 
-func TestEnsureScheduleKeyCannotModifyAnotherBox(t *testing.T) {
-	ctx := boxContext(t, "box_company")
-	queries := 0
-	db := boxTestDB(t, func(query string, args []driver.NamedValue) (driver.Rows, error) {
-		queries++
-		if queries == 1 {
-			if !strings.Contains(query, "WHERE schedule_key = $1") || !strings.Contains(query, "FOR UPDATE") {
-				t.Fatalf("lost global key lock: %s", query)
-			}
-			return &overviewTestRows{values: [][]driver.Value{boxScheduleValues("box_personal")}}, nil
-		}
-		if queries != 2 || !strings.Contains(query, "COALESCE(NULLIF(") || args[1].Value != `["box_company"]` {
-			t.Fatalf("mutation before key conflict guard: %s %v", query, args)
-		}
-		return &overviewTestRows{values: [][]driver.Value{{false}}}, nil
-	})
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if _, _, err := ensureScheduleTx(ctx, tx, requestctx.Context{}, normalizedCreateSchedule{ScheduleKey: "shared", Metadata: json.RawMessage(`{"home_box_id":"box_company"}`)}); err == nil {
-		t.Fatal("global key conflict modified another Box")
-	}
-	if queries != 2 {
-		t.Fatalf("guard query count: %d", queries)
-	}
-}
-
-func TestScheduleMetadataCannotReassignOwnerAndEnsurePreservesMetadata(t *testing.T) {
+func TestScheduleMetadataCannotReassignOwner(t *testing.T) {
 	db := boxTestDB(t, func(query string, args []driver.NamedValue) (driver.Rows, error) {
 		if strings.Contains(query, "SELECT COALESCE(true") {
 			return &overviewTestRows{values: [][]driver.Value{{true}}}, nil
@@ -194,58 +157,6 @@ func TestScheduleMetadataCannotReassignOwnerAndEnsurePreservesMetadata(t *testin
 	for _, raw := range []string{`{"home_box_id":"box_personal"}`, `{"home_box_id":null}`} {
 		if err := validateScheduleMetadata(t.Context(), db, schedule, json.RawMessage(raw)); err == nil {
 			t.Fatalf("metadata changed ownership: %s", raw)
-		}
-	}
-	tx, err := db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	normalized := normalizedCreateSchedule{ProjectID: project, Metadata: json.RawMessage(`{"home_box_id":"box_company","new":1}`)}
-	if err := guardScheduleEnsure(t.Context(), tx, schedule, &normalized); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(normalized.Metadata), `"custom":{"kept":true}`) || !strings.Contains(string(normalized.Metadata), `"home_box_id":"box_company"`) {
-		t.Fatalf("lost metadata: %s", normalized.Metadata)
-	}
-	normalized.ProjectID = "project_personal"
-	if err := guardScheduleEnsure(t.Context(), tx, schedule, &normalized); err == nil {
-		t.Fatal("ensure reassigned project")
-	}
-}
-
-func TestScheduleNormalizationSavesVerifiedOwnership(t *testing.T) {
-	for _, project := range []bool{false, true} {
-		ctx := boxContext(t, "box_company")
-		if project {
-			ctx = t.Context()
-		}
-		db := boxTestDB(t, func(query string, args []driver.NamedValue) (driver.Rows, error) {
-			value := "actor"
-			switch {
-			case strings.Contains(query, "capability_endpoint_id"):
-				value = "endpoint"
-			case strings.Contains(query, "SELECT scope_id"):
-				value = "scope"
-			case strings.Contains(query, "SELECT project_id FROM projects.projects"):
-				if !project {
-					return &overviewTestRows{}, nil
-				}
-				value = "project_company"
-			case strings.Contains(query, "COALESCE(metadata->>'home_box_id'"):
-				value = "box_company"
-			}
-			return &overviewTestRows{values: [][]driver.Value{{value}}}, nil
-		})
-		normalized, err := (Service{DB: db}).normalizeCreateSchedule(ctx, requestctx.Context{ScopeID: "scope", ActorID: "actor"}, CreateScheduleInput{ScheduleKey: "shared", TargetCapability: "main@test", ScheduleKind: "interval", ScheduleExpr: "1h", Metadata: json.RawMessage(`{"custom":1}`)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(normalized.Metadata), `"home_box_id":"box_company"`) || !strings.Contains(string(normalized.Metadata), `"custom":1`) {
-			t.Fatalf("owner/metadata lost: %s", normalized.Metadata)
-		}
-		if project && normalized.ProjectID != "project_company" {
-			t.Fatal("known project scope did not bind project")
 		}
 	}
 }

@@ -52,7 +52,7 @@ func (s *declarationServiceStub) Plan(_ context.Context, p projectapply.Principa
 	s.plan = r
 	return pc.DeclarationPlan{SchemaVersion: pc.DeclarationPlanSchemaV05}, s.err
 }
-func (s *declarationServiceStub) Apply(_ context.Context, p projectapply.Principal, r pc.DeclarationApplyRequest) (pc.DeclarationResult, error) {
+func (s *declarationServiceStub) Resume(_ context.Context, p projectapply.Principal, r pc.DeclarationApplyRequest) (pc.DeclarationResult, error) {
 	s.calls++
 	s.principal = p
 	s.apply = r

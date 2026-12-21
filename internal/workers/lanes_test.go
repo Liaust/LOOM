@@ -42,6 +42,9 @@ func TestSupervisorLaneSelectionAndWakeParity(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	w := NewQueueWakes()
+	if w.channel("jobs") != nil || queueWakeKind(KindJobRunner) || strings.Contains(workerLaneSQL(), "'"+KindJobRunner+"'") {
+		t.Fatal("retired job runner still has a supervisor lane or readiness cadence")
+	}
 	for lane, kinds := range supervisorLaneKinds {
 		for _, kind := range kinds {
 			if seen[kind] || workerLane(kind) != lane || !strings.Contains(workerLaneSQL(), "'"+kind+"'") {

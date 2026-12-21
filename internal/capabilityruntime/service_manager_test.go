@@ -5,15 +5,18 @@ import (
 	"testing"
 )
 
-func TestServiceManagerRuntimeConfigIsClosed(t *testing.T) {
+func TestServiceManagerRuntimeRegistrationIsRetired(t *testing.T) {
 	for _, test := range []struct {
-		name  string
-		raw   string
-		valid bool
-	}{{"valid", `{"allowlist_key":"example","operation":"status"}`, true}, {"command", `{"allowlist_key":"example","operation":"exec"}`, false}, {"unit", `{"allowlist_key":"example","operation":"status","unit":"bad"}`, false}, {"argv", `{"allowlist_key":"example","operation":"status","argv":["sh"]}`, false}} {
+		name string
+		raw  string
+	}{
+		{"status", `{"allowlist_key":"example","operation":"status"}`},
+		{"restart", `{"allowlist_key":"example","operation":"restart"}`},
+		{"logs", `{"allowlist_key":"example","operation":"logs"}`},
+	} {
 		t.Run(test.name, func(t *testing.T) {
-			result := NormalizeAndValidate(KindServiceManager, json.RawMessage(test.raw), ValidationModeRegister)
-			if result.Valid != test.valid {
+			result := ValidateRegistration(KindServiceManager, json.RawMessage(test.raw))
+			if result.Valid || len(result.Errors) != 1 || result.Errors[0].Code != "generic_execution.retired" {
 				t.Fatalf("valid=%v errors=%#v", result.Valid, result.Errors)
 			}
 		})

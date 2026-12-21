@@ -74,12 +74,7 @@ func loadStorageScreen(ctx context.Context, client Client, correlationID string,
 	if fallback.BoxStatus.Lane != nil {
 		data.LaneStatus = fallback.BoxStatus.Lane
 	}
-	if envelope, err := client.MaintenanceDBStatus(ctx, correlationID); err != nil {
-		builder.addPartial("storage_database_status", err)
-	} else {
-		data.DBStatus = envelope.Data
-		data.DBStatusAvailable = true
-	}
+	data.DatabaseOverview = loadDatabaseOverview(ctx, client, correlationID, &builder, "storage_database_overview")
 	if envelope, err := client.MaintenanceBackupStatus(ctx, correlationID); err != nil {
 		builder.addPartial("storage_backup_status", err)
 	} else {

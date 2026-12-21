@@ -135,7 +135,7 @@ func TestBackupContractsPlanUsesMainBackedCoverage(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "--json", "backup", "contracts", "plan")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBackupCommand), "--socket", socketPath, "--json", "backup", "contracts", "plan")
 	if err != nil {
 		t.Fatalf("backup contracts plan returned error: %v stderr=%s", err, stderr)
 	}
@@ -200,7 +200,7 @@ func TestBackupContractsCreateDryRunSendsDaemonRequest(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "--json", "backup", "contracts", "create", "field-data", "--path", "/srv/field-data", "--dry-run")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBackupCommand), "--socket", socketPath, "--json", "backup", "contracts", "create", "field-data", "--path", "/srv/field-data", "--dry-run")
 	if err != nil {
 		t.Fatalf("backup contracts create dry-run returned error: %v stderr=%s", err, stderr)
 	}
@@ -239,7 +239,7 @@ func TestBackupContractsStatusAndPreflightRenderTruthfully(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "backup", "contracts", "status")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBackupCommand), "--socket", socketPath, "backup", "contracts", "status")
 	if err != nil {
 		t.Fatalf("status error=%v stderr=%s", err, stderr)
 	}
@@ -249,7 +249,7 @@ func TestBackupContractsStatusAndPreflightRenderTruthfully(t *testing.T) {
 		}
 	}
 
-	stdout, stderr, err = executeRootCommand("--socket", socketPath, "backup", "contracts", "preflight", "--node", "macbook", "--path", "/Users/test/Photos")
+	stdout, stderr, err = executeOwnerCommand(ownerTestRoot(newBackupCommand), "--socket", socketPath, "backup", "contracts", "preflight", "--node", "macbook", "--path", "/Users/test/Photos")
 	if err != nil {
 		t.Fatalf("preflight error=%v stderr=%s", err, stderr)
 	}
@@ -300,7 +300,7 @@ func TestBackupContractsLifecycleCommandsUseTypedRoutes(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "backup", "contracts", "create", "photos", "--node", "macbook", "--path", "/Users/test/Photos", "--preflight", "backup_preflight_done", "--idempotency-key", "create-photos")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBackupCommand), "--socket", socketPath, "backup", "contracts", "create", "photos", "--node", "macbook", "--path", "/Users/test/Photos", "--preflight", "backup_preflight_done", "--idempotency-key", "create-photos")
 	if err != nil {
 		t.Fatalf("create error=%v stderr=%s", err, stderr)
 	}
@@ -311,14 +311,14 @@ func TestBackupContractsLifecycleCommandsUseTypedRoutes(t *testing.T) {
 	}
 	for _, args := range [][]string{{"enable", "photos"}, {"recheck", "photos"}, {"retry-activation", "photos"}} {
 		commandArgs := append([]string{"--socket", socketPath, "backup", "contracts"}, args...)
-		if _, stderr, err := executeRootCommand(commandArgs...); err != nil {
+		if _, stderr, err := executeOwnerCommand(ownerTestRoot(newBackupCommand), commandArgs...); err != nil {
 			t.Fatalf("%s error=%v stderr=%s", args[0], err, stderr)
 		}
 	}
 }
 
 func TestBackupContractsDeleteRequiresConfirmation(t *testing.T) {
-	_, stderr, err := executeRootCommand("backup", "contracts", "delete", "field-data")
+	_, stderr, err := executeOwnerCommand(ownerTestRoot(newBackupCommand), "backup", "contracts", "delete", "field-data")
 	if err == nil {
 		t.Fatal("expected delete without --yes to fail")
 	}
@@ -353,7 +353,7 @@ func TestBackupContractMigrateIgnorePolicyDryRun(t *testing.T) {
 	})
 	defer shutdown()
 
-	stdout, stderr, err := executeRootCommand("--socket", socketPath, "--json", "backup", "contract", "migrate-ignore-policy", "--dry-run")
+	stdout, stderr, err := executeOwnerCommand(ownerTestRoot(newBackupCommand), "--socket", socketPath, "--json", "backup", "contract", "migrate-ignore-policy", "--dry-run")
 	if err != nil {
 		t.Fatalf("migration dry-run returned error: %v stderr=%s", err, stderr)
 	}
@@ -367,7 +367,7 @@ func TestBackupContractMigrateIgnorePolicyDryRun(t *testing.T) {
 }
 
 func TestBackupContractMigrateIgnorePolicyApplyRequiresYes(t *testing.T) {
-	_, stderr, err := executeRootCommand("backup", "contract", "migrate-ignore-policy", "--apply")
+	_, stderr, err := executeOwnerCommand(ownerTestRoot(newBackupCommand), "backup", "contract", "migrate-ignore-policy", "--apply")
 	if err == nil || !strings.Contains(stderr, "--yes") {
 		t.Fatalf("expected --yes error, err=%v stderr=%s", err, stderr)
 	}
@@ -513,4 +513,34 @@ func findBackupCoverageEntry(entries []backupcoverage.Entry, key string) backupc
 		}
 	}
 	return backupcoverage.Entry{}
+}
+
+func TestBackupProtectionLabelsWholeRootPreview(t *testing.T) {
+	socketPath, shutdown := startStorageCommandServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/backup/coverage" || r.URL.Query().Get("view") != "whole_root_preview" {
+			t.Errorf("unexpected preview request %s %s", r.Method, r.URL.RequestURI())
+		}
+		response.WriteJSON(w, http.StatusOK, response.Success("corr_test", backupcoverage.ProtectionReport{
+			Status: "observed", Selection: "checked", Preview: true,
+		}))
+	})
+	defer shutdown()
+	stdout, stderr, err := executeRootCommand("--socket", socketPath, "backup", "coverage", "--preview-whole-roots")
+	if err != nil || !strings.Contains(stdout, "Proposed whole-root selection checked") || strings.Contains(stdout, "Scheduled selection") {
+		t.Fatalf("preview output=%q stderr=%q err=%v", stdout, stderr, err)
+	}
+}
+
+func TestBackupProtectionUsesScopedReadOnlyPreflight(t *testing.T) {
+	socketPath, shutdown := startStorageCommandServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/backup/coverage" || r.URL.Query().Get("view") != "preflight" || r.Header.Get("X-Loom-Box") != "box_fixture" {
+			t.Errorf("unexpected preflight request %s %s", r.Method, r.URL.RequestURI())
+		}
+		response.WriteJSON(w, http.StatusOK, response.Success("corr_test", backupcoverage.ProtectionReport{Status: "blocked", Selection: "blocked"}))
+	})
+	defer shutdown()
+	stdout, stderr, err := executeRootCommand("--socket", socketPath, "--box", "box_fixture", "--plain", "backup", "coverage", "--preflight")
+	if err != nil || strings.TrimSpace(stdout) != "blocked" {
+		t.Fatalf("preflight output=%q stderr=%q err=%v", stdout, stderr, err)
+	}
 }

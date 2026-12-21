@@ -103,7 +103,7 @@ func TestProjectFacetPreflightCustomizedPolicyRefusesBeforeWrites(t *testing.T) 
 }
 
 // An existing package in a previously disabled facet must still be examined
-// when the candidate also introduces that facet's generated example package.
+// when the candidate enables the facet without providing example packages.
 func TestProjectFacetPreflightExistingPackageRefusesBeforeWrites(t *testing.T) {
 	for _, dryRun := range []bool{true, false} {
 		t.Run(fmt.Sprintf("dry_run_%t", dryRun), func(t *testing.T) {
@@ -152,7 +152,7 @@ func TestProjectFacetPreflightCustomPackagePreserved(t *testing.T) {
 	before := facetPreflightTree(t, scaffold.ProjectRoot)
 	preview, err := AddProjectFacets(AddProjectFacetsOptions{ProjectRoot: scaffold.ProjectRoot, Facets: []string{"scripts"}, DryRun: true})
 	if err != nil || !preview.OK || !preview.Validation.OK {
-		t.Fatalf("candidate must include user and generated packages: result=%#v err=%v", preview.Validation, err)
+		t.Fatalf("candidate must include user packages: result=%#v err=%v", preview.Validation, err)
 	}
 	if !reflect.DeepEqual(before, facetPreflightTree(t, scaffold.ProjectRoot)) {
 		t.Fatal("preview changed source")
@@ -168,8 +168,8 @@ func TestProjectFacetPreflightCustomPackagePreserved(t *testing.T) {
 		}
 	}
 	analysis := Analyze(scaffold.ProjectRoot)
-	if !analysis.Report.OK || len(analysis.Report.Scripts) != 2 {
-		t.Fatalf("must validate both user and generated packages: %#v", analysis.Report)
+	if !analysis.Report.OK || len(analysis.Report.Scripts) != 1 {
+		t.Fatalf("must validate the existing package without adding an example: %#v", analysis.Report)
 	}
 }
 
@@ -277,7 +277,7 @@ func TestProjectFacetPreflightConcurrentSourceEdit(t *testing.T) {
 	}
 }
 
-func TestProjectFacetPreflightGeneratedPackagePublicationRetry(t *testing.T) {
+func TestProjectFacetPreflightScriptFolderPublicationRetry(t *testing.T) {
 	scaffold, err := ScaffoldProject(ScaffoldOptions{Name: "Package Retry", OwnerNode: "main", Facets: []string{"docs"}, Directory: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
@@ -291,21 +291,19 @@ func TestProjectFacetPreflightGeneratedPackagePublicationRetry(t *testing.T) {
 	if err == nil || result.OK {
 		t.Fatal("expected late failure")
 	}
-	for _, file := range result.Files {
-		if strings.HasPrefix(file.Path, "scripts/hello_world/") && file.Action != "created" {
-			t.Fatalf("generated package not published completely: %#v", file)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(scaffold.ProjectRoot, "scripts/hello_world/ancillary.txt"), []byte("user addition"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	assertNoFile(t, scaffold.ProjectRoot, "scripts")
+	assertNoFile(t, scaffold.ProjectRoot, "scripts/hello_world")
+	const script = "scripts/ordinary.sh"
+	const body = "#!/bin/sh\nprintf ordinary\n"
+	mustWriteTestFile(t, scaffold.ProjectRoot, script, body)
 	retry, err := AddProjectFacets(AddProjectFacetsOptions{ProjectRoot: scaffold.ProjectRoot, Facets: []string{"scripts"}})
 	if err != nil || !retry.OK {
-		t.Fatalf("retry must preserve complete package and ancillary data: %v", err)
+		t.Fatalf("retry must preserve an ordinary script: %v", err)
 	}
-	if got := readFile(t, scaffold.ProjectRoot, "scripts/hello_world/ancillary.txt"); got != "user addition" {
-		t.Fatal("ancillary data changed")
+	if got := readFile(t, scaffold.ProjectRoot, script); got != body {
+		t.Fatal("ordinary script changed")
 	}
+	assertNoFile(t, scaffold.ProjectRoot, "scripts/hello_world")
 }
 
 func TestProjectFacetPreflightMetadataOnlyAndGuidance(t *testing.T) {
@@ -423,6 +421,7 @@ func TestProjectFacetPreflightConcurrentPackageEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeLegacyScaffoldPackages(t, scaffold.ProjectRoot, "scripts/hello_world")
 	path := filepath.Join(scaffold.ProjectRoot, "scripts/hello_world/run.sh")
 	_, err = addProjectFacets(AddProjectFacetsOptions{ProjectRoot: scaffold.ProjectRoot, Facets: []string{"docs"}}, scaffoldCandidateHooks{beforePublication: func() error { return os.WriteFile(path, []byte("#!/bin/sh\nprintf user-edit\n"), 0o755) }})
 	if err == nil || !strings.Contains(err.Error(), "package or declaration") {

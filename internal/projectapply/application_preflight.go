@@ -5,8 +5,6 @@ import (
 	"strings"
 
 	pc "loom.local/loom/internal/projectcontracts"
-	"loom.local/loom/internal/projectquiescence"
-	sr "loom.local/loom/internal/serviceregistry"
 )
 
 var applicationPreflightMessages = map[string]struct{ state, message string }{
@@ -30,55 +28,6 @@ var applicationPreflightMessages = map[string]struct{ state, message string }{
 	"application_credential_unavailable":           {"unavailable", "An existing credential binding is unavailable. Restore the approved credential source before applying."},
 }
 
-func managedApplicationPreflight(target pc.DeclarationTarget, key pc.ResourceKey, d pc.ApplicationDeclaration, repo string, m sr.ApplicationManifest, f *sr.ApplicationPrerequisiteSnapshot) []pc.DeclarationPreflightIssue {
-	out := []pc.DeclarationPreflightIssue{}
-	credentialIssue := false
-	sourcesValid := len(d.CredentialSources) == len(d.Credentials)
-	for _, ref := range d.Credentials {
-		_, _, ok := pc.ApplicationCredentialSourceShare(d.CredentialSources[ref])
-		sourcesValid = sourcesValid && ok
-	}
-	for _, issue := range applicationPreflight(target, key, d, repo, m, f) {
-		switch issue.Code {
-		case "application_grant_required", "application_publication_required", "application_publication_mismatch", "application_service_registration_required":
-			continue
-		case "application_data_set_mismatch":
-			if len(d.Data) == len(m.Data) {
-				if issue.Field == "data" {
-					continue
-				}
-				if _, ok := m.Data[pc.ResourceKey(strings.TrimPrefix(issue.Field, "data."))]; ok {
-					continue
-				}
-			}
-		case "application_data_binding_required":
-			k := pc.ResourceKey(strings.TrimPrefix(issue.Field, "data."))
-			v := d.Data[k]
-			if f != nil {
-				if _, exists := f.Data[string(k)]; !exists && v.Path == "" && v.BindingRef != "" {
-					continue
-				}
-			}
-		case "application_credential_binding_required":
-			if sourcesValid {
-				continue
-			}
-			credentialIssue = true
-		case "application_credential_unavailable":
-			// The helper materializes missing inputs during apply, not preflight.
-			// Existing unreadable/corrupt files still fail at that exact owner.
-			if sourcesValid {
-				continue
-			}
-		}
-		out = append(out, issue)
-	}
-	if len(d.Credentials) > 0 && !credentialIssue && !sourcesValid {
-		out = append(out, applicationPreflightIssue("application_credential_binding_required", key, "credentials"))
-	}
-	return out
-}
-
 func applicationPreflightIssue(code string, resource pc.ResourceKey, field string) pc.DeclarationPreflightIssue {
 	definition := applicationPreflightMessages[code]
 	return pc.DeclarationPreflightIssue{Resource: resource, Field: field, State: definition.state, Code: code, Message: definition.message}
@@ -99,91 +48,6 @@ func (f *Failure) PublicPreflight() []pc.DeclarationPreflightIssue {
 			return nil
 		}
 		out = append(out, applicationPreflightIssue(issue.Code, issue.Resource, field))
-	}
-	return out
-}
-
-// Evaluate independent requirements even when the first host prerequisite is
-// missing. Nil facts mean unavailable evidence, not an empty installation.
-func applicationPreflight(target pc.DeclarationTarget, key pc.ResourceKey, d pc.ApplicationDeclaration, repo string, m sr.ApplicationManifest, f *sr.ApplicationPrerequisiteSnapshot) []pc.DeclarationPreflightIssue {
-	out := []pc.DeclarationPreflightIssue{}
-	add := func(code, field string) { out = append(out, applicationPreflightIssue(code, key, field)) }
-	if repo == "" {
-		add("application_repository_required", "repository")
-	}
-	if !managedApplicationEndpoint(d) {
-		add("application_loopback_adapter_only", "endpoint")
-	}
-	if len(d.Data) != len(m.Data) {
-		add("application_data_set_mismatch", "data")
-	}
-	keys := make([]pc.ResourceKey, 0, len(d.Data))
-	for k := range d.Data {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		data := d.Data[k]
-		field := "data." + string(k)
-		requirement, exists := m.Data[k]
-		if !exists {
-			add("application_data_set_mismatch", field)
-		}
-		if data.Protection != "" {
-			add("application_data_protection_adapter_required", field)
-		}
-		if requirement.QuotaBytes != 0 {
-			add("application_quota_not_supported", field)
-		}
-	}
-	if f == nil {
-		add("application_runtime_unavailable", "runtime")
-		return out
-	}
-	owner := sr.ApplicationOwner{ProjectID: target.ProjectID, NodeID: target.OwnerNodeID, Resource: string(key)}
-	if f.SchemaVersion != sr.ApplicationPrerequisiteSchema || f.Owner != owner || (!f.GrantMissing && (f.RepositoryID != repo || f.LocationRevision != target.LocationRevision)) {
-		add("application_project_binding_changed", "grant")
-		return out
-	}
-	if f.GrantMissing {
-		add("application_grant_required", "grant")
-	}
-	p := f.Publication
-	if !p.Present || p.Artifact == nil {
-		add("application_publication_required", "publication")
-	} else if !f.GrantMissing && (p.GrantMatches == nil || !*p.GrantMatches || p.Artifact.RepositoryID != repo || p.Artifact.Artifact != m.Artifact || f.Platform != m.Artifact.Platform || p.Artifact.ConfigurationSchema != m.Config.Schema || p.PolicyRevision != f.PolicyRevision || p.LocationRevision != f.LocationRevision) {
-		add("application_publication_mismatch", "publication")
-	}
-	if p.ArchiveTarget == nil || projectquiescence.ValidateTarget(*p.ArchiveTarget) != nil || p.ArchiveTarget.Kind != projectquiescence.TargetKindService || p.ArchiveTarget.Unit != owner.Unit() || p.ArchiveTarget.AllowlistKey != owner.AllowlistKey() || p.ArchiveTarget.Manager != "systemd" {
-		add("application_service_registration_required", "service")
-	}
-	if f.Installation.Present && (f.Installation.Fenced == nil || *f.Installation.Fenced || f.Installation.Retired == nil || *f.Installation.Retired) {
-		add("application_installation_fenced", "installation")
-	}
-	if !f.GrantMissing && len(d.Data) != len(f.Data) {
-		add("application_data_set_mismatch", "data")
-	}
-	for _, k := range keys {
-		data := d.Data[k]
-		fact, exists := f.Data[string(k)]
-		field := "data." + string(k)
-		if !exists || data.Path != "" || data.BindingRef == "" || data.BindingRef != fact.BindingRef {
-			add("application_data_binding_required", field)
-		} else if fact.Availability == "unavailable" || fact.Custody == "conflict" {
-			add("application_data_unavailable", field)
-		}
-	}
-	missing, unavailable := len(d.Credentials) != len(f.Credentials), false
-	for _, ref := range d.Credentials {
-		c, exists := f.Credentials[ref]
-		missing = missing || !exists
-		unavailable = unavailable || (exists && (c.Availability != "available" || c.Revision == ""))
-	}
-	if missing {
-		add("application_credential_binding_required", "credentials")
-	}
-	if unavailable {
-		add("application_credential_unavailable", "credentials")
 	}
 	return out
 }

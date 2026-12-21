@@ -31,13 +31,16 @@ func TestBoxWorkspaceReviewRoundTripKeepsSignedRootsAndIdentity(t *testing.T) {
 			if review.BoxID != id || review.Source.Root != WorkspaceRootBox || review.Destination.Root != WorkspaceRootStorage {
 				t.Fatalf("logical refs or identity lost: %+v", review)
 			}
-			replanned, err := f.service.ReplanReviewed(t.Context(), roundTrip)
-			if err != nil || replanned.PlanDigest != plan.PlanDigest || replanned.BoxID != id {
+			if _, err := f.service.ApplyArchive(t.Context(), plan, plan.PlanDigest); err != nil {
+				t.Fatal(err)
+			}
+			replay, err := f.service.InspectReviewedOperation(t.Context(), roundTrip)
+			if err != nil || replay.Operation.PlanDigest != plan.PlanDigest || replay.Operation.BoxID != id {
 				t.Fatal("signed digest changed after review round trip", err)
 			}
 			if id != "" {
 				roundTrip.BoxID = "box_foreign"
-				if _, err := f.service.ReplanReviewed(t.Context(), roundTrip); err == nil {
+				if _, err := f.service.InspectReviewedOperation(t.Context(), roundTrip); err == nil {
 					t.Fatal("review identity substitution accepted")
 				}
 			}

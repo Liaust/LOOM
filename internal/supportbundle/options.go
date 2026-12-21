@@ -14,31 +14,30 @@ const (
 const DefaultTimeout = 30 * time.Second
 
 type Options struct {
-	OutputPath               string
-	Profile                  Profile
-	IncludeLogs              bool
-	IncludeLive              bool
-	IncludeProjects          bool
-	Projects                 []string
-	IncludeAbsolutePaths     bool
-	LogPaths                 []string
-	MaxItems                 int
-	MaxBytes                 int64
-	Timeout                  time.Duration
-	DryRun                   bool
-	Now                      time.Time
-	Runtime                  RuntimeInfo
-	SafeConfigFields         map[string]string
-	Command                  []string
-	CorrelationID            string
-	CoreClient               CoreClient
-	DoctorDataProvider       DoctorDataProvider
-	CloudStatusProvider      CloudStatusProvider
-	LiveDiagnosticsProvider  LiveDiagnosticsProvider
-	ProvenanceHealthProvider ProvenanceHealthProvider
-	RedactionProfile         string
-	PathAliases              []PathAlias
-	UserFileContentsAllowed  bool
+	OutputPath              string
+	Profile                 Profile
+	IncludeLogs             bool
+	IncludeLive             bool
+	IncludeProjects         bool
+	Projects                []string
+	IncludeAbsolutePaths    bool
+	LogPaths                []string
+	MaxItems                int
+	MaxBytes                int64
+	Timeout                 time.Duration
+	DryRun                  bool
+	Now                     time.Time
+	Runtime                 RuntimeInfo
+	SafeConfigFields        map[string]string
+	Command                 []string
+	CorrelationID           string
+	CoreClient              CoreClient
+	DoctorDataProvider      DoctorDataProvider
+	CloudStatusProvider     CloudStatusProvider
+	LiveDiagnosticsProvider LiveDiagnosticsProvider
+	RedactionProfile        string
+	PathAliases             []PathAlias
+	UserFileContentsAllowed bool
 }
 
 func DefaultOptions() Options {

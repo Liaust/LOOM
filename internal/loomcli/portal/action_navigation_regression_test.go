@@ -10,7 +10,7 @@ import (
 func TestProtectedFolderSelectionMapsToRenderedRecord(t *testing.T) {
 	record := backupcontracts.ProtectedFolderRecord{
 		Key: "research", Lifecycle: backupcontracts.ProtectedFolderStatusProtected, Status: backupcontracts.ProtectedFolderStatusProtected, OwnerNodeKey: "workspace",
-		Contract: backupcontracts.Contract{Key: "research", DisplayName: "Research Archive", OwnerNode: "workspace", Target: backupcontracts.TargetSpec{Scope: backupcontracts.TargetScopeOwnerNodeAbsolute, Path: "/Users/leonardo/Research"}},
+		Contract: backupcontracts.Contract{Key: "research", DisplayName: "Research Archive", OwnerNode: "workspace", Target: backupcontracts.TargetSpec{Scope: backupcontracts.TargetScopeOwnerNodeAbsolute, Path: "/Users/operator/Research"}},
 	}
 	state := ScreenState{Screen: ScreenNodes, Status: ScreenLoadLoaded, Data: ScreenData{Nodes: NodesData{
 		Nodes:            []nodes.Node{{NodeKey: "workspace", DisplayName: "Studio Mac", Status: "active"}},

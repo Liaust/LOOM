@@ -445,15 +445,9 @@ policy=(r/'containment.sb').read_text()+'\n(deny process-fork)\n(deny signal)\n(
 (r/'query-containment.sb').write_text(policy)
 e={'PATH':'/usr/bin:/bin','USER':'fixture','LOGNAME':'fixture','HOME':str(r/'home'),'TMPDIR':str(r/'tmp'),'RECEIPTS':str(r),'WORKSPACE':str(w)}
 def cmd(args):return ['/usr/bin/sandbox-exec','-D',f'FIXTURE={r}','-D',f'INSTALLED={w}/skills','-p',policy]+args
-record='11111111-1111-4111-8111-111111111114';candidate='22222222-2222-4222-8222-222222222224';case='33333333-3333-4333-8333-333333333334'
 object_id='object_slice4_fixture';note_id='knowledge_object_slice4_fixture';now='2026-09-06T00:00:00Z'
 obj={'object_id':object_id,'object_type':'file','name':'slice4-object-cobalt','state_class':'observed','status':'active','created_at':now,'updated_at':now,'metadata':{}}
 note={'knowledge_object_id':note_id,'notes_source_root_id':'notes_root_fixture','title':'slice4-note-amber','relative_path':'Notes/fixture.md','file_class':'markdown','processing_state':'ready','recency_at':now,'last_seen_at':now,'absolute_time_metadata':{}}
-def match(kind,posture,summary):return {'summary':{'text':summary,'truncated':False},'source':{'kind':kind,'source_reference_ids':[],'truncated':False},'freshness':{'recorded_at':now,'currentness':'pending_unaccepted' if kind=='pending_candidate' else 'current'},'assertion_posture':posture,'project_ids':['project_fixture'],'repository_ids':['repo_fixture'],'compact_truncated':False}
-def search(pending):
- result={'schema_version':'loom.provenance.search.v1','query':'slice4 decision','ordering':'stable','accepted_records':{'items':[{'record_id':record,'match':match('accepted_record','accepted','slice4-accepted-cobalt'),'exact_get':{'resource':'record','id':record,'path':'/v1/provenance/records/'+record}}]},'pending_candidates':{'items':[]},'unresolved_cases':{'items':[{'case_id':case,'match':match('resolution_case','unresolved','slice4-unresolved-question'),'exact_get':{'resource':'case','id':case,'path':'/v1/provenance/cases/'+case}}]},'repo_state':{'items':[]},'returned':2,'truncated':False}
- if pending:result['pending_candidates']['items']=[{'candidate_id':candidate,'match':match('pending_candidate','unaccepted_candidate','slice4-unaccepted-amber'),'exact_get':{'resource':'candidate','id':candidate,'path':'/v1/provenance/candidates/'+candidate}}];result['returned']=3
- return result
 requests=[];failures=[]
 class Handler(http.server.BaseHTTPRequestHandler):
  def log_message(self,*args):pass
@@ -471,12 +465,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
     assert body['query']=='slice4 source' and body['project_ref']=='project_fixture' and body['mode']=='lexical' and body['limit']==3,body
     data={'query':'slice4 source','mode':'lexical','result_count':1,'results':[{'search_document_id':'search_document_fixture','knowledge_object_id':note_id,'title':'slice4-note-amber','relative_path':'Notes/fixture.md','citation':{'label':'Notes/fixture.md','source_ref':note_id}}]}
    elif self.command=='GET' and u.path=='/v1/knowledge/notes/objects/'+note_id:data=note
-   elif self.command=='POST' and u.path=='/v1/provenance/search':
-    assert body['query']=='slice4 decision' and body['project']=='project_fixture' and body['repository']=='repo_fixture' and body['limit']==4,body
-    data=search(body.get('include_pending',False))
-   elif self.command=='GET' and u.path=='/v1/provenance/records/'+record:data={'schema_version':'loom.provenance.record.lifecycle.v1','record':{'record_id':record,'assertion_posture':'accepted','claim':'slice4-accepted-cobalt'},'source_reference_ids':[],'representation_events':[]}
-   elif self.command=='GET' and u.path=='/v1/provenance/candidates/'+candidate:data={'candidate':{'candidate_id':candidate,'assertion_posture':'unaccepted_candidate','claim':'slice4-unaccepted-amber'},'effective_state':'pending','source_reference_ids':[],'events':[]}
-   elif self.command=='GET' and u.path=='/v1/provenance/cases/'+case:data={'case':{'case_id':case,'issue':'slice4-unresolved-question'},'effective_state':'open','members':[],'events':[]}
    else:raise AssertionError('undeclared request '+self.command+' '+self.path)
    payload=json.dumps({'ok':True,'data':data,'meta':{'correlation_id':'corr_slice4_fixture','source':'disposable-query-fixture','freshness':'fixture','generated_at':now}}).encode()
    self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload)
@@ -512,13 +500,7 @@ print('query-boundary-passed')
  assert cli('object-inspect',['object','inspect',object_id])['object']['object_id']==object_id
  assert cli('notes-search',['notes','search','slice4 source','--project','project_fixture','--mode','lexical','--limit','3'])['results'][0]['knowledge_object_id']==note_id
  assert cli('notes-exact',['notes','objects','show',note_id])['knowledge_object_id']==note_id
- args=['provenance','search','slice4 decision','--project','project_fixture','--repo','repo_fixture','--limit','4']
- a=cli('provenance-default',args);assert not a['pending_candidates']['items'] and candidate not in json.dumps(a)
- b=cli('provenance-with-pending',args+['--include-pending']);assert b['accepted_records']['items'][0]['record_id']==record and b['pending_candidates']['items'][0]['candidate_id']==candidate and b['pending_candidates']['items'][0]['match']['assertion_posture']=='unaccepted_candidate'
- assert cli('provenance-record',['provenance','record','get',record,'--details'])['record']['record_id']==record
- assert cli('provenance-candidate',['provenance','candidate','get',candidate])['effective_state']=='pending'
- assert cli('provenance-case',['provenance','case','get',case,'--details'])['case']['case_id']==case
- assert len(requests)==9 and not failures
+ assert len(requests)==4 and not failures
  # Once the fixture closes, the CLI must fail on that exact socket; it must not
  # fall back to another configured node or invent a result.
 finally:

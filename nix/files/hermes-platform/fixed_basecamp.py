@@ -16,7 +16,7 @@ def prepare(binding, args, run=subprocess.run):
             raise ValueError("absolute native account paths required")
     if (binding["profile"] != "codex" or type(binding["identity_id"]) is not int
             or type(binding["account_id"]) is not int
-            or binding["identity_id"] <= 0 or binding["account_id"] <= 0):
+            or binding["identity_id"] != 90000001 or binding["account_id"] != 9000005):
         raise ValueError("unapproved Personal account binding")
     if args[:2] != ["--profile", "codex"] or len(args) < 3:
         raise ValueError("explicit --profile codex prefix required")
@@ -33,7 +33,7 @@ def prepare(binding, args, run=subprocess.run):
         raise ValueError("authentication/configuration remain operator-owned")
     env = dict(HOME=binding["home"], XDG_CONFIG_HOME=binding["config_home"],
                XDG_CACHE_HOME=binding["cache_home"], PATH="/run/current-system/sw/bin",
-               LANG="C.UTF-8", BASECAMP_ACCOUNT_ID=str(binding["account_id"]), BASECAMP_NO_KEYRING="1",
+               LANG="C.UTF-8", BASECAMP_ACCOUNT_ID="9000005", BASECAMP_NO_KEYRING="1",
                BASECAMP_NO_UPDATE_CHECK="1", DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null")
     argv = [binding["binary"], "--profile", "codex"]
     result = run(argv + ["me", "--agent"], env=env, cwd=binding["home"],

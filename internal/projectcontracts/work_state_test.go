@@ -58,7 +58,7 @@ func TestProjectWorkStateValidationAndRoundTrip(t *testing.T) {
 				var output bytes.Buffer
 				RenderValidation(&output, a.Report)
 				RenderPlan(&output, a.Plan, false)
-				if (strings.Contains(output.String(), "Work state: "+state+" (metadata only)")) != (state != "") {
+				if strings.Contains(output.String(), "Work state:") {
 					t.Fatal(output.String())
 				}
 			})

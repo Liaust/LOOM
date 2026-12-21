@@ -61,16 +61,3 @@ func newDisposablePostgres(t *testing.T, purpose string) (*pgxpool.Pool, string)
 	})
 	return pool, name
 }
-
-func migratedStore(t *testing.T, purpose string) (*pgxpool.Pool, *Store, string) {
-	t.Helper()
-	pool, name := newDisposablePostgres(t, purpose)
-	if _, err := ApplyMigrations(context.Background(), pool, name); err != nil {
-		t.Fatalf("apply provenance migrations: %v", err)
-	}
-	store, err := NewStore(pool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pool, store, name
-}

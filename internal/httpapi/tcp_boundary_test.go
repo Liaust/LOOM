@@ -31,7 +31,7 @@ func testTCPBoundary(store filetransfer.TransferStore, next http.Handler) http.H
 func TestTCPBoundaryDeniesAdministrationAndPathBypasses(t *testing.T) {
 	for _, path := range []string{
 		"/v1/status", "/v1/projects", "/v1/files/roots", "/v1/capabilities",
-		"/v1/file-transfers", "/v1/node-agent/future-admin",
+		"/v1/file-transfers", "/v1/node-agent/future-admin", "/v1/node-agent/providers/advertise",
 		"/v1/node-agent/../projects", "/v1//node-agent/heartbeat",
 		"/v1/node-agent/heartbeat/", "/v1/node-agent/%68eartbeat",
 		"/v1/file-transfers/id/complete/extra",
@@ -63,7 +63,7 @@ func TestTCPBoundaryLeavesLocalAndTypedNodeProtocolAvailable(t *testing.T) {
 		t.Fatalf("local administration was blocked: %d", result.Code)
 	}
 	for _, path := range []string{
-		"enroll", "heartbeat", "poll", "ack", "providers/advertise", "capability-result",
+		"enroll", "heartbeat", "poll", "ack", "capability-result",
 		"sync/batches", "sync/object-upload", "sync/private-backup", "sync/deletion-request",
 		"watched-roots/report", "watched-roots/backup-batches",
 	} {

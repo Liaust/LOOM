@@ -5,9 +5,9 @@
 | Projects and repositories | LOOM project registry and owning repository contracts |
 | Technical file identity/version or extraction state | LOOM Objects |
 | Source wording | LOOM Notes |
-| Qualified decisions, constraints, relationships and unresolved cases | LOOM Provenance |
+| Qualified decisions, constraints, relationships and unresolved cases | Owning project records and cited sources |
 | Jobs, workers and permissioned actions | LOOM capability and worker surfaces |
-| Interactive folder/worktree/task/terminal lifecycle | Current harness's native controls; ORCA is retired, never a fallback |
+| Interactive folder/worktree/task/terminal lifecycle | Installed release-matched ORCA tools |
 | Model execution and conversation retrieval | Pinned Hermes runtime and session-search tools |
 | Conversational continuity | Hermes memory, with pilot write approval |
 | Native/created skills | Hermes `skill_manage`, with `category="created"` for new skills and write approval |
@@ -34,8 +34,7 @@ installed skills in both gateway and TUI.
 
 Use `loom-morathustra-gh` and `loom-morathustra-basecamp` with literal
 `--profile morathustra` for named account work, following the corresponding protocol preflight against
-the configured deployment's operator binding. Missing binding holds account work.
-Put the command first (after Basecamp's
+operator binding documented in release-matched ORCA Main Operations. Put the command first (after Basecamp's
 literal profile pair), then its options. The wrappers select only the pinned
 native CLI and protected auth HOME/config/cache inside the child. Ordinary `gh`
 and `basecamp` retain their normal behavior for other coding agents. Never set
@@ -75,7 +74,7 @@ permissions and approval rules. A managed config refusal does not prohibit
 that work. Keep `skills.write_approval=true`, `memory.write_approval=true` and
 `skills.guard_agent_created=true`; the guard is heuristic review, not a
 security guarantee. Use the native pending/diff/approve/reject flow with
-the operator; never approve your own pending changes on his behalf.
+Operator; never approve your own pending changes on his behalf.
 
 For a required managed change that is blocked, send a short handoff with the
 intent, exact non-secret failure, current and desired setting, and source

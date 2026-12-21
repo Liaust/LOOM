@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import smtplib
 import ssl
@@ -15,17 +14,6 @@ import tomlkit
 from tyler_mail_tls import private_write
 
 
-def sender_identity(binding):
-    address = binding.get("priority_address")
-    name = binding.get("display_name")
-    if (not isinstance(address, str) or len(address) > 320
-            or not re.fullmatch(r'[^@\s"<>]+@[^@\s"<>]+\.[^@\s"<>]+', address)
-            or not isinstance(name, str) or not name.strip() or len(name) > 256
-            or any(ord(char) < 32 for char in name)):
-        raise ValueError("explicit operator-verified mail sender identity required")
-    return address, name
-
-
 def configuration(binding):
     path = Path(binding["environment"]["XDG_CONFIG_HOME"]) / "himalaya/config.toml"
     info = path.lstat()
@@ -36,11 +24,8 @@ def configuration(binding):
 
 
 def prepare_sender(binding):
-    address, _ = sender_identity(binding)
     path, raw, document = configuration(binding)
     account = document["accounts"]["tyler"]
-    if account.get("email") != address:
-        raise ValueError("saved sender differs from the selected identity; preserve and review")
     sender = account["message"]["send"]["backend"]
     private = Path(binding["private"])
     command = shlex.join([binding["msmtp"], "--file=" + str(private / "msmtp.conf"), "--account=tyler", "--read-recipients"])
@@ -55,7 +40,7 @@ def prepare_sender(binding):
     quoted = json.dumps
     config = ("defaults\nauth on\ntls on\ntls_starttls on\ntls_certcheck on\n"
               "tls_trust_file " + quoted(str(private / "bridge-cert.pem")) + "\n"
-              "account tyler\nhost 127.0.0.1\nport 1025\nfrom " + quoted(address) + "\n"
+              "account tyler\nhost 127.0.0.1\nport 1025\nfrom company@example.invalid\n"
               "user " + quoted(expected["login"]) + "\npasswordeval " + quoted(secret_command) + "\n")
     sender_path = private / "msmtp.conf"
     if sender_path.exists() or sender_path.is_symlink():

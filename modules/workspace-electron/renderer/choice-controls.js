@@ -70,6 +70,7 @@ export function selectControl({ name, label, items, value, required = true }) {
   button.onclick = () => choiceMenu(button, choices.map(item => ({ ...item, selected: item.value === input.value })), choose, { label });
   button.onkeydown = event => { if (['ArrowDown', 'ArrowUp'].includes(event.key)) { event.preventDefault(); button.click(); } };
   holder.validate = () => !required || choices.some(item => item.value === input.value && !item.disabled);
+  holder.setValue = value => { input.value=String(value);render(); };
   holder.focus = () => button.focus(); holder.append(input, button); render(); return holder;
 }
 

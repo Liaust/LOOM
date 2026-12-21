@@ -11,7 +11,6 @@ import (
 	"loom.local/loom/internal/db"
 	"loom.local/loom/internal/events"
 	"loom.local/loom/internal/nodeprofiles"
-	"loom.local/loom/internal/requestctx"
 )
 
 const (
@@ -383,15 +382,10 @@ func (s Service) EnsureProductionBootstrap(ctx context.Context, input Production
 		return ProductionSummary{}, err
 	}
 
-	eventID, eventCount, eventCreated, err := ensureProductionBootstrapEvent(ctx, tx, input, serviceActor.ID, mainNode.ID, systemScope.ID)
-	if err != nil {
-		return ProductionSummary{}, err
-	}
-
 	created := ownerCreated || serviceCreated || schedulerCreated || nodeCreated ||
 		systemCreated || nodeScopeCreated || ownerScopeCreated ||
 		authOwnerCreated || authServiceCreated || authSchedulerCreated ||
-		profileChanged || eventCreated
+		profileChanged
 
 	if err := tx.Commit(); err != nil {
 		return ProductionSummary{}, err
@@ -402,10 +396,6 @@ func (s Service) EnsureProductionBootstrap(ctx context.Context, input Production
 		return ProductionSummary{}, err
 	}
 	status.Created = created
-	if eventID != "" {
-		status.BootstrapEventID = eventID
-		status.BootstrapEventCount = eventCount
-	}
 	return status, nil
 }
 
@@ -468,14 +458,11 @@ func (s Service) ProductionBootstrapStatus(ctx context.Context, input Production
 	}
 	summary.BootstrapEventID = eventID
 	summary.BootstrapEventCount = eventCount
-	if eventCount == 0 {
-		summary.Missing = append(summary.Missing, "production system.bootstrapped event")
-	}
 	if eventCount > 1 {
 		summary.Warnings = append(summary.Warnings, "multiple production bootstrap events exist for node "+input.NodeKey)
 	}
 
-	summary.Ready = len(summary.Missing) == 0 && eventCount >= 1
+	summary.Ready = len(summary.Missing) == 0
 	return summary, nil
 }
 
@@ -592,7 +579,7 @@ func updateBootstrapHomes(ctx context.Context, tx *sql.Tx, mainNodeID, ownerID, 
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE identity.actors
 			SET home_node_id = $1, default_scope_id = $2, updated_at = now()
-			WHERE actor_id = $3
+			WHERE actor_id = $3 AND (home_node_id, default_scope_id) IS DISTINCT FROM ($1, $2)
 		`, mainNodeID, update.scopeID, update.actorID); err != nil {
 			return err
 		}
@@ -600,7 +587,7 @@ func updateBootstrapHomes(ctx context.Context, tx *sql.Tx, mainNodeID, ownerID, 
 	_, err := tx.ExecContext(ctx, `
 		UPDATE nodes.nodes
 		SET home_scope_id = $1, updated_at = now()
-		WHERE node_id = $2
+		WHERE node_id = $2 AND home_scope_id IS DISTINCT FROM $1
 	`, nodeScopeID, mainNodeID)
 	return err
 }
@@ -689,50 +676,7 @@ func ensureProductionProfileAssignment(ctx context.Context, tx *sql.Tx, nodeID, 
 	return true, nil
 }
 
-func ensureProductionBootstrapEvent(ctx context.Context, tx *sql.Tx, input ProductionInput, serviceActorID, mainNodeID, systemScopeID string) (string, int, bool, error) {
-	eventID, eventCount, err := productionBootstrapEventStatus(ctx, tx, input.NodeKey)
-	if err != nil {
-		return "", 0, false, err
-	}
-	if eventCount > 0 {
-		return eventID, eventCount, false, nil
-	}
-
-	req := requestctx.Context{
-		ActorID:       serviceActorID,
-		ActorKey:      input.ServiceActorKey,
-		OriginNodeID:  mainNodeID,
-		OriginNodeKey: input.NodeKey,
-		ScopeID:       systemScopeID,
-		ScopeKey:      input.SystemScopeKey,
-		CorrelationID: input.CorrelationID,
-		FreshnessMode: "live_required",
-		Source:        input.Source,
-	}
-
-	event, err := events.AppendTx(ctx, tx, events.AppendInput{
-		EventType:       events.TypeSystemBootstrapped,
-		EventLevel:      "audit",
-		Request:         req,
-		ScopeID:         systemScopeID,
-		TargetKind:      "system",
-		TargetID:        systemScopeID,
-		Status:          "created",
-		Result:          "ok",
-		Payload:         productionBootstrapPayload(input),
-		VisibilityClass: "internal",
-	})
-	if err != nil {
-		return "", 0, false, fmt.Errorf("append production bootstrap event: %w", err)
-	}
-	return event.EventID, 1, true, nil
-}
-
-type productionEventQuerier interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-func productionBootstrapEventStatus(ctx context.Context, q productionEventQuerier, nodeKey string) (string, int, error) {
+func productionBootstrapEventStatus(ctx context.Context, q *sql.DB, nodeKey string) (string, int, error) {
 	var count int
 	var eventID sql.NullString
 	err := q.QueryRowContext(ctx, `
@@ -746,30 +690,6 @@ func productionBootstrapEventStatus(ctx context.Context, q productionEventQuerie
 		return "", 0, err
 	}
 	return eventID.String, count, nil
-}
-
-func productionBootstrapPayload(input ProductionInput) map[string]any {
-	payload := map[string]any{
-		"mode":                "production",
-		"node_key":            input.NodeKey,
-		"node_kind":           input.NodeKind,
-		"node_role":           input.NodeRole,
-		"runtime_class":       input.RuntimeClass,
-		"owner_actor_key":     input.OwnerActorKey,
-		"service_actor_key":   input.ServiceActorKey,
-		"scheduler_actor_key": input.SchedulerActorKey,
-		"system_scope_key":    input.SystemScopeKey,
-	}
-	if input.InstallID != "" {
-		payload["setup_install_id"] = input.InstallID
-	}
-	if input.PlanHash != "" {
-		payload["setup_plan_hash"] = input.PlanHash
-	}
-	if len(input.Metadata) > 0 {
-		payload["metadata"] = input.Metadata
-	}
-	return payload
 }
 
 func productionMetadata(input ProductionInput, values map[string]any) map[string]any {
